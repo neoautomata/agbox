@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"agbox/internal/remoteproto"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"golang.org/x/sys/unix"
 )
 
 // makeMinimalStaticELF builds a minimal valid 64-bit little-endian static ELF header (no PT_INTERP).
@@ -409,6 +411,139 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 	if err := os.Remove(reqPath); err != nil {
 		t.Fatalf("unlink req failed: %v", err)
 	}
+
+	// Verify msb v0.7.0 PassthroughFs create sequence: openat(O_CREAT|O_EXCL|O_WRONLY),
+	// close empty fd, lookup via O_PATH, reopen via /proc/self/fd, pwrite, dup+close flush.
+	go func() {
+		typ, payload, _, err := remoteproto.ReadFrame(conn, remoteproto.PostAuthMaxFrameBytes)
+		if err != nil || typ != "bridge" {
+			return
+		}
+		var msg remoteproto.BridgeMessage
+		if err := remoteproto.DecodeStrict(payload, &msg); err != nil || msg.Op != "req" {
+			return
+		}
+		resp := remoteproto.ExecResponse{
+			ReqID:     msg.SlotID,
+			Status:    remoteproto.StatusCompleted,
+			ExitCode:  0,
+			StdoutB64: base64.StdEncoding.EncodeToString([]byte("hello-reopen\n")),
+		}
+		_, _ = remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
+			Op:       "resp",
+			SlotID:   msg.SlotID,
+			Response: &resp,
+		}, remoteproto.PostAuthMaxFrameBytes)
+	}()
+
+	slot2 := "fedcba9876543210fedcba9876543210"
+	reqDirFD, err := unix.Open(filepath.Join(mntDir, "req"), unix.O_PATH|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open req dir O_PATH failed: %v", err)
+	}
+	defer unix.Close(reqDirFD)
+
+	createFD, err := unix.Openat(reqDirFD, slot2, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		t.Fatalf("openat O_CREAT failed: %v", err)
+	}
+	// Concurrent write-only reopen while initial fd is still open must fail with EPERM.
+	if dupOpen, err := unix.Openat(reqDirFD, slot2, unix.O_WRONLY|unix.O_CLOEXEC, 0); err == nil {
+		_ = unix.Close(dupOpen)
+		_ = unix.Close(createFD)
+		t.Fatal("expected EPERM for concurrent O_WRONLY open before initial close")
+	} else if !errors.Is(err, syscall.EPERM) {
+		_ = unix.Close(createFD)
+		t.Fatalf("expected EPERM for concurrent O_WRONLY open, got %v", err)
+	}
+	if err := unix.Close(createFD); err != nil {
+		t.Fatalf("close empty O_CREAT fd failed: %v", err)
+	}
+
+	pathFD, err := unix.Openat(reqDirFD, slot2, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("openat O_PATH after empty close failed: %v", err)
+	}
+	defer unix.Close(pathFD)
+
+	procPath := fmt.Sprintf("/proc/self/fd/%d", pathFD)
+	// Read-only reopen of a closed empty draft must still fail with EPERM.
+	if roFD, err := unix.Open(procPath, unix.O_RDONLY|unix.O_CLOEXEC, 0); err == nil {
+		_ = unix.Close(roFD)
+		t.Fatal("expected EPERM for O_RDONLY reopen of draft slot")
+	} else if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("expected EPERM for O_RDONLY reopen, got %v", err)
+	}
+
+	reopenFD, err := unix.Open(procPath, unix.O_WRONLY|unix.O_EXCL|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("reopen empty draft via /proc/self/fd failed: %v", err)
+	}
+	// Second write-only reopen must fail with EPERM.
+	if secondFD, err := unix.Open(procPath, unix.O_WRONLY|unix.O_CLOEXEC, 0); err == nil {
+		_ = unix.Close(secondFD)
+		_ = unix.Close(reopenFD)
+		t.Fatal("expected EPERM for second reopen of draft slot")
+	} else if !errors.Is(err, syscall.EPERM) {
+		_ = unix.Close(reopenFD)
+		t.Fatalf("expected EPERM for second reopen, got %v", err)
+	}
+
+	if n, err := unix.Pwrite(reopenFD, rawReq, 0); err != nil || n != len(rawReq) {
+		_ = unix.Close(reopenFD)
+		t.Fatalf("pwrite on reopened draft failed: n=%d err=%v", n, err)
+	}
+	// Simulate PassthroughFs::do_flush (dup + close) followed by release (close).
+	dupFD, err := unix.Dup(reopenFD)
+	if err != nil {
+		_ = unix.Close(reopenFD)
+		t.Fatalf("dup reopened fd failed: %v", err)
+	}
+	if err := unix.Close(dupFD); err != nil {
+		_ = unix.Close(reopenFD)
+		t.Fatalf("close dup fd (flush) failed: %v", err)
+	}
+	if err := unix.Close(reopenFD); err != nil {
+		t.Fatalf("close reopened fd (release) failed: %v", err)
+	}
+	// Post-flush reopen must fail with EPERM.
+	if postFD, err := unix.Open(procPath, unix.O_WRONLY|unix.O_CLOEXEC, 0); err == nil {
+		_ = unix.Close(postFD)
+		t.Fatal("expected EPERM for reopen after flush")
+	} else if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("expected EPERM for reopen after flush, got %v", err)
+	}
+
+	found2 := false
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		entries, err := os.ReadDir(filepath.Join(mntDir, "done"))
+		if err != nil {
+			t.Fatalf("readdir done (reopen) failed: %v", err)
+		}
+		for _, e := range entries {
+			if e.Name() == slot2 {
+				found2 = true
+				break
+			}
+		}
+		if found2 {
+			break
+		}
+	}
+	if !found2 {
+		t.Fatal("reopened slot did not appear in done/")
+	}
+	rawResp2, err := os.ReadFile(filepath.Join(mntDir, "resp", slot2))
+	if err != nil {
+		t.Fatalf("read resp (reopen) failed: %v", err)
+	}
+	var got2 remoteproto.ExecResponse
+	if err := json.Unmarshal(rawResp2, &got2); err != nil || got2.Status != remoteproto.StatusCompleted {
+		t.Fatalf("unexpected reopened resp: %+v, err=%v", got2, err)
+	}
+	if err := os.Remove(filepath.Join(mntDir, "req", slot2)); err != nil {
+		t.Fatalf("unlink reopened req failed: %v", err)
+	}
 }
 
 func TestBridgeRateLimitMemoryCapDoneTTLAndMonotonicMtime(t *testing.T) {
@@ -732,8 +867,48 @@ func TestBridgeControlSocketNoFUSEAndDirectNodeErrors(t *testing.T) {
 		t.Fatalf("expected EPERM for Rename, got %v", errno)
 	}
 	if _, _, errno := (&reqFileNode{b: b, id: slotB}).Open(context.Background(), syscall.O_RDONLY); errno != syscall.EPERM {
-		t.Fatalf("expected EPERM for reqFileNode.Open, got %v", errno)
+		t.Fatalf("expected EPERM for reqFileNode.Open O_RDONLY, got %v", errno)
 	}
+	if _, _, errno := (&reqFileNode{b: b, id: slotB}).Open(context.Background(), syscall.O_WRONLY); errno != syscall.EPERM {
+		t.Fatalf("expected EPERM for reqFileNode.Open on completed slot, got %v", errno)
+	}
+	// Direct unit check for empty-close + single O_WRONLY reopen + second-reopen rejection.
+	slotC := "cccccccccccccccccccccccccccccccc"
+	_, fhC, errno := b.createSlot(slotC)
+	if errno != 0 {
+		t.Fatalf("createSlot(slotC): %v", errno)
+	}
+	if _, _, errno := (&reqFileNode{b: b, id: slotC}).Open(context.Background(), syscall.O_WRONLY); errno != syscall.EPERM {
+		t.Fatalf("expected EPERM before empty close, got %v", errno)
+	}
+	if errno := b.flushSlot(fhC); errno != 0 {
+		t.Fatalf("empty flushSlot(fhC): %v", errno)
+	}
+	if errno := b.flushSlot(fhC); errno != 0 {
+		t.Fatalf("second empty flushSlot(fhC) should be idempotent, got %v", errno)
+	}
+	if _, _, errno := (&reqFileNode{b: b, id: slotC}).Open(context.Background(), syscall.O_WRONLY|syscall.O_APPEND); errno != syscall.EPERM {
+		t.Fatalf("expected EPERM for O_APPEND reopen, got %v", errno)
+	}
+	rawFHC2, _, errno := (&reqFileNode{b: b, id: slotC}).Open(context.Background(), syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("single O_WRONLY reopen of empty draft failed: %v", errno)
+	}
+	fhC2 := rawFHC2.(*reqFileHandle)
+	if _, _, errno := (&reqFileNode{b: b, id: slotC}).Open(context.Background(), syscall.O_WRONLY); errno != syscall.EPERM {
+		t.Fatalf("expected EPERM for second reopen, got %v", errno)
+	}
+	// Closing the reopened handle with 0 bytes commits and denies instead of staying draft.
+	if errno := b.flushSlot(fhC2); errno != 0 {
+		t.Fatalf("empty flushSlot(fhC2): %v", errno)
+	}
+	b.mu.Lock()
+	cState := b.slots[slotC].state
+	b.mu.Unlock()
+	if cState != slotPending && cState != slotDone {
+		t.Fatalf("expected reopened empty flush to commit slotC, got state=%v", cState)
+	}
+	_ = b.unlinkSlot(slotC)
 	if _, _, errno := (&staticFileNode{b: b, rdr: bytes.NewReader(nil), mode: 0o444}).Open(context.Background(), syscall.O_WRONLY); errno != syscall.EROFS {
 		t.Fatalf("expected EROFS for writable staticFileNode.Open, got %v", errno)
 	}

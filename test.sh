@@ -3340,7 +3340,9 @@ check_08b_remote_bridge_and_loopback() {
   [[ "${deny_rc}" -eq 126 ]] || { echo "Expected exit 126 when unattached, got ${deny_rc}: ${deny_out}" >&2; return 1; }
   assert_contains "${deny_out}" "agbox-remote: command denied" "unattached deny stderr"
 
-  # Verify msb PassthroughFs stat-virt=off create contract (openat + fchmod + fstat) over live FUSE.
+  # Verify msb PassthroughFs stat-virt=off create contracts over live FUSE:
+  # 1) openat + fchmod + fstat (msb main)
+  # 2) openat + empty close + O_PATH + /proc/self/fd O_WRONLY reopen + dup/close flush (msb v0.7.0)
   python3 -c '
 import errno, os, stat, sys
 
@@ -3369,7 +3371,31 @@ try:
         assert e.errno == errno.EROFS, e
 finally:
     os.unlink(req_path)
-' "${mnt}" || { echo "Remote bridge stat-virt=off fchmod contract check failed" >&2; return 1; }
+
+slot2 = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1"
+req_path2 = os.path.join(mnt, "req", slot2)
+fd1 = os.open(req_path2, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+os.close(fd1)
+pfd = os.open(req_path2, os.O_PATH | os.O_NOFOLLOW)
+try:
+    proc_fd = f"/proc/self/fd/{pfd}"
+    fd2 = os.open(proc_fd, os.O_WRONLY | os.O_EXCL)
+    try:
+        try:
+            fd3 = os.open(proc_fd, os.O_WRONLY)
+            os.close(fd3)
+            raise AssertionError("expected second reopen to fail")
+        except OSError as e:
+            assert e.errno == errno.EPERM, e
+        os.pwrite(fd2, b"{\"version\":1,\"executable\":\"true\"}", 0)
+        dfd = os.dup(fd2)
+        os.close(dfd)
+    finally:
+        os.close(fd2)
+finally:
+    os.close(pfd)
+    os.unlink(req_path2)
+' "${mnt}" || { echo "Remote bridge stat-virt=off create contract check failed" >&2; return 1; }
 
   # Initialize and check starter policy.
   AGBOX_DATA_DIR="${rdata}" with_timeout 15 agbox_exec "${TEST_BIN}" remote policy init --output "${pol}" >/dev/null
@@ -4229,7 +4255,8 @@ try:
 
     os.write(brk_fd, b"q\n")
     brk_p.wait(timeout=10)
-except Exception:
+except Exception as exc:
+    guest_diag = ""
     if p_guest is not None:
         g_rc = p_guest.poll()
         g_out_d, g_err_d = "", ""
@@ -4238,9 +4265,9 @@ except Exception:
                 g_out_d, g_err_d = p_guest.communicate(timeout=2)
             except Exception:
                 pass
-        sys.stderr.write(f"--- GUEST (rc={g_rc}) ---\nstdout: {g_out_d!r}\nstderr: {g_err_d!r}\n")
+        guest_diag = f"guest rc={g_rc} out={g_out_d!r} err={g_err_d!r}"
     sys.stderr.write(f"--- SRV ---\n{srv_buf}\n")
-    raise
+    raise RuntimeError(f"{exc} | {guest_diag}") from exc
 finally:
     if p_guest is not None and p_guest.poll() is None:
         try:

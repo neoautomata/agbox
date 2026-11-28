@@ -127,16 +127,18 @@ const (
 )
 
 type reqSlot struct {
-	id        string
-	ino       uint64
-	doneIno   uint64
-	respIno   uint64
-	state     slotState
-	createdAt time.Time
-	doneAt    time.Time
-	reqBuf    []byte
-	respBuf   []byte
-	revoked   bool
+	id          string
+	ino         uint64
+	doneIno     uint64
+	respIno     uint64
+	state       slotState
+	closedEmpty bool
+	reopened    bool
+	createdAt   time.Time
+	doneAt      time.Time
+	reqBuf      []byte
+	respBuf     []byte
+	revoked     bool
 
 	reqHandles  map[*reqFileHandle]struct{}
 	respHandles map[*respFileHandle]struct{}
@@ -561,8 +563,30 @@ func decodeGuestRequest(rawReq []byte) (remoteproto.GuestRequest, bool) {
 	return greq, true
 }
 
+func (b *Bridge) openDraftSlot(id string) (*reqFileHandle, uint32, syscall.Errno) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	sl, ok := b.slots[id]
+	if !ok || sl.revoked {
+		return nil, 0, syscall.ESTALE
+	}
+	// Allow one write-only reopen of a closed empty draft for virtiofs backends
+	// that close the O_CREAT descriptor before reopening it via /proc/self/fd.
+	if sl.state != slotDraft || !sl.closedEmpty || sl.reopened || len(sl.reqBuf) != 0 || len(sl.reqHandles) != 0 {
+		return nil, 0, syscall.EPERM
+	}
+	sl.reopened = true
+	fh := &reqFileHandle{b: b, slot: sl}
+	sl.reqHandles[fh] = struct{}{}
+	return fh, fuse.FOPEN_DIRECT_IO, 0
+}
+
 func (b *Bridge) flushSlot(h *reqFileHandle) syscall.Errno {
 	b.mu.Lock()
+	if h.closedEmpty {
+		b.mu.Unlock()
+		return 0
+	}
 	if h.revoked || h.slot == nil || h.slot.revoked {
 		b.mu.Unlock()
 		return syscall.ESTALE
@@ -570,6 +594,18 @@ func (b *Bridge) flushSlot(h *reqFileHandle) syscall.Errno {
 	sl := h.slot
 	// Subsequent Flush calls from dup()ed FDs are idempotent no-ops.
 	if sl.state != slotDraft {
+		b.mu.Unlock()
+		return 0
+	}
+	// Keep an untouched initial draft open for a single write-only reopen when
+	// virtiofs closes the O_CREAT fd before reopening it. Detach h synchronously
+	// so asynchronous FUSE_RELEASE cannot race with the reopen.
+	if len(sl.reqBuf) == 0 && !sl.reopened {
+		sl.closedEmpty = true
+		h.closedEmpty = true
+		h.revoked = true
+		delete(sl.reqHandles, h)
+		h.slot = nil
 		b.mu.Unlock()
 		return 0
 	}
@@ -1033,15 +1069,19 @@ func (n *reqFileNode) Setattr(_ context.Context, f fs.FileHandle, in *fuse.SetAt
 	return n.b.setattrSlot(n.id, fh, in, out)
 }
 
-func (n *reqFileNode) Open(_ context.Context, _ uint32) (fs.FileHandle, uint32, syscall.Errno) {
-	// Reject re-opening an existing req/<id> file.
-	return nil, 0, syscall.EPERM
+func (n *reqFileNode) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	accMode := flags & syscall.O_ACCMODE
+	if accMode != syscall.O_WRONLY || (flags&syscall.O_APPEND) != 0 {
+		return nil, 0, syscall.EPERM
+	}
+	return n.b.openDraftSlot(n.id)
 }
 
 type reqFileHandle struct {
-	b       *Bridge
-	slot    *reqSlot
-	revoked bool
+	b           *Bridge
+	slot        *reqSlot
+	revoked     bool
+	closedEmpty bool
 }
 
 var _ = (fs.FileSetattrer)((*reqFileHandle)(nil))
