@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -97,31 +99,58 @@ func mountWorkspaceHub(mntDir, sockPath string, initial []HubShareConfig, dataDi
 	})
 }
 
+// initTestNodeFS attaches root to an in-memory FUSE tree for direct node calls.
+func initTestNodeFS(root fs.InodeEmbedder) {
+	// NewNodeFS initializes the embedded inode on root for direct unit calls.
+	_ = fs.NewNodeFS(root, &fs.Options{})
+}
+
+// releaseIgnoreErr releases a test FUSE handle during cleanup or after revocation checks.
+// The helper ignores release errno because callers already checked prior handle state.
+func releaseIgnoreErr(ctx context.Context, r fs.FileReleaser) {
+	if r != nil {
+		// Cleanup ignores release errno after test assertions finish.
+		_ = r.Release(ctx)
+	}
+}
+
+// mustRelease releases a test FUSE handle and fails the test on non-zero errno.
+func mustRelease(t *testing.T, ctx context.Context, r fs.FileReleaser) {
+	t.Helper()
+	if errNo := r.Release(ctx); errNo != 0 {
+		t.Fatalf("Release handle failed: %v", errNo)
+	}
+}
+
+// unmountIgnoreErr unmounts a test FUSE server during cleanup.
+// The helper ignores unmount errors because teardown may run after explicit unmount.
+func unmountIgnoreErr(server *fuse.Server) {
+	if server != nil {
+		// Cleanup ignores unmount errors when the mount already exited.
+		_ = server.Unmount()
+	}
+}
+
 func newTestFilteredRoot(t *testing.T) (srcDir string, root *filteredNode) {
 	t.Helper()
 	srcDir = filepath.Join(t.TempDir(), "share")
 	if err := os.MkdirAll(srcDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	pr, st, err := newPinnedRoot(srcDir)
+	pr, _, err := newPinnedRoot(srcDir)
 	if err != nil {
 		t.Fatalf("newPinnedRoot: %v", err)
 	}
 	t.Cleanup(pr.Close)
 
 	hidden := buildHiddenSet(defaultHiddenEntries())
-	rootData := &fs.LoopbackRoot{
-		Path: srcDir,
-		Dev:  uint64(st.Dev),
-	}
 	root = &filteredNode{
-		LoopbackNode: &fs.LoopbackNode{RootData: rootData},
-		root:         pr,
-		hidden:       hidden,
-		isRoot:       true,
+		root:   pr,
+		hidden: hidden,
+		isRoot: true,
 	}
-	rootData.RootNode = root
-	_ = fs.NewNodeFS(root, &fs.Options{})
+	root.rootNode = root
+	initTestNodeFS(root)
 	return srcDir, root
 }
 
@@ -299,7 +328,7 @@ func TestFilteredNodeKernelSyscallsAndSecurityBoundaries(t *testing.T) {
 		t.Error("safeFile must not expose FileIoctler")
 	}
 	if relCaller, ok := fh.(fs.FileReleaser); ok {
-		_ = relCaller.Release(ctx)
+		mustRelease(t, ctx, relCaller)
 	}
 	root.AddChild("created.txt", createdIno, true)
 	createdNode := createdIno.Operations().(*filteredNode)
@@ -477,7 +506,7 @@ func TestFilteredNodeKernelSyscallsAndSecurityBoundaries(t *testing.T) {
 		t.Errorf("safeFile.Setattr(cross-UID) = %v, want EPERM", errNo)
 	}
 	if relCaller, ok := openFH.(fs.FileReleaser); ok {
-		_ = relCaller.Release(ctx)
+		mustRelease(t, ctx, relCaller)
 	}
 
 	// Symlink nodes reject xattr operations and return 0 bytes for Listxattr.
@@ -487,18 +516,6 @@ func TestFilteredNodeKernelSyscallsAndSecurityBoundaries(t *testing.T) {
 	}
 	if sz, xErr := safeNode.Listxattr(ctx, nil); xErr != 0 || sz != 0 {
 		t.Errorf("Listxattr on symlink = (%d, %v), want (0, 0)", sz, xErr)
-	}
-}
-
-func TestMountValidationErrors(t *testing.T) {
-	if _, err := mount("", "/tmp/mnt", nil); err == nil {
-		t.Fatal("expected error for empty srcDir")
-	}
-	if _, err := mount("/tmp/src", "", nil); err == nil {
-		t.Fatal("expected error for empty mntDir")
-	}
-	if _, err := mount("/nonexistent-agbox-src-dir", t.TempDir(), nil); err == nil {
-		t.Fatal("expected error for nonexistent srcDir")
 	}
 }
 
@@ -524,7 +541,7 @@ func mountTestFS(t *testing.T) (srcDir, mntDir string) {
 		t.Skipf("FUSE mount not permitted in test environment: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = server.Unmount()
+		unmountIgnoreErr(server)
 		server.Wait()
 	})
 
@@ -682,7 +699,7 @@ func TestDirectoryFDLifecycleAndSeekdir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(mntDir): %v", err)
 	}
-	defer dirFile.Close()
+	defer closeIgnoreErr(dirFile)
 
 	firstPass, err := dirFile.Readdirnames(-1)
 	if err != nil {
@@ -771,7 +788,7 @@ func TestUnmountAndClean(t *testing.T) {
 		t.Skipf("FUSE mount not permitted: %v", err)
 	}
 	defer func() {
-		_ = server.Unmount()
+		unmountIgnoreErr(server)
 	}()
 
 	if err := mounttab.TeardownFilterDir(filterRoot, nil); err != nil {
@@ -863,7 +880,7 @@ func TestProjectSkillsAndRulesPassThroughFUSEWhileVCSRemainsMasked(t *testing.T)
 		return
 	}
 	defer func() {
-		_ = server.Unmount()
+		unmountIgnoreErr(server)
 		server.Wait()
 	}()
 
@@ -991,16 +1008,26 @@ func TestWorkspaceHubControlSocketPermissionsAndRevocation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_ = os.WriteFile(filepath.Join(roDir, "readme.md"), []byte("read-only doc\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(roDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(vcsDir, "main.go"), []byte("package main\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(vcsDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(vcsDir, ".git", "hooks", "pre-commit"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
-	_ = os.WriteFile(filepath.Join(hooksDir, ".git", "hooks", "pre-commit"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
-	_ = os.WriteFile(filepath.Join(hotDir, "hello.txt"), []byte("hot\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(hotDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
-	_ = os.WriteFile(cfgFile, []byte("port: 8080\n"), 0o600)
-	_ = os.WriteFile(hardFile, []byte("linked\n"), 0o600)
+	for _, wf := range []struct {
+		path string
+		data string
+		mode os.FileMode
+	}{
+		{filepath.Join(roDir, "readme.md"), "read-only doc\n", 0o644},
+		{filepath.Join(roDir, ".git", "HEAD"), "ref: refs/heads/main\n", 0o644},
+		{filepath.Join(vcsDir, "main.go"), "package main\n", 0o644},
+		{filepath.Join(vcsDir, ".git", "HEAD"), "ref: refs/heads/main\n", 0o644},
+		{filepath.Join(vcsDir, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 0\n", 0o755},
+		{filepath.Join(hooksDir, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 0\n", 0o755},
+		{filepath.Join(hotDir, "hello.txt"), "hot\n", 0o644},
+		{filepath.Join(hotDir, ".git", "HEAD"), "ref: refs/heads/main\n", 0o644},
+		{cfgFile, "port: 8080\n", 0o600},
+		{hardFile, "linked\n", 0o600},
+	} {
+		if err := os.WriteFile(wf.path, []byte(wf.data), wf.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.Link(hardFile, hardPeer); err != nil {
 		t.Fatal(err)
 	}
@@ -1025,7 +1052,7 @@ func TestWorkspaceHubControlSocketPermissionsAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listenVerifiedUnixSocket: %v", err)
 	}
-	defer ln.Close()
+	defer closeIgnoreErr(ln)
 
 	if err := pingHub(sockPath); err != nil {
 		t.Fatalf("PingHub: %v", err)
@@ -1071,10 +1098,7 @@ func TestWorkspaceHubControlSocketPermissionsAndRevocation(t *testing.T) {
 
 	// Verify in-process slot enforcement for docs (ro,mask) and repo (rw,vcs).
 	docsSlot := hub.slots["docs"]
-	docsSt, _ := os.Stat(roDir)
-	var sySt syscall.Stat_t
-	_ = syscall.Stat(roDir, &sySt)
-	docsRoot := buildRootFilteredNode(roDir, docsSlot.root, sySt, docsSlot)
+	docsRoot := buildRootFilteredNode(docsSlot.root, docsSlot)
 	fs.NewNodeFS(docsRoot, &fs.Options{})
 	if _, errNo := docsRoot.Lookup(ctx, ".git", &eOut); errNo != syscall.ENOENT {
 		t.Errorf("docs(ro,mask) Lookup(.git) = %v, want ENOENT", errNo)
@@ -1084,8 +1108,7 @@ func TestWorkspaceHubControlSocketPermissionsAndRevocation(t *testing.T) {
 	}
 
 	repoSlot := hub.slots["repo"]
-	_ = syscall.Stat(vcsDir, &sySt)
-	repoRoot := buildRootFilteredNode(vcsDir, repoSlot.root, sySt, repoSlot)
+	repoRoot := buildRootFilteredNode(repoSlot.root, repoSlot)
 	fs.NewNodeFS(repoRoot, &fs.Options{})
 	gitIno, errNo := repoRoot.Lookup(ctx, ".git", &eOut)
 	if errNo != 0 {
@@ -1098,15 +1121,15 @@ func TestWorkspaceHubControlSocketPermissionsAndRevocation(t *testing.T) {
 	if errNo != 0 {
 		t.Fatalf("repo(rw,vcs) Create(.git/index.lock) = %v, want 0", errNo)
 	}
-	_ = idxFH.(fs.FileReleaser).Release(ctx)
+	mustRelease(t, ctx, idxFH.(fs.FileReleaser))
 
 	hooksIno, errNo := gitNode.Lookup(ctx, "hooks", &eOut)
 	if errNo != 0 {
 		t.Fatalf("repo(rw,vcs) Lookup(.git/hooks) = %v, want 0", errNo)
 	}
 	gitNode.AddChild("hooks", hooksIno, true)
-	if eOut.Attr.Mode&0o222 != 0 {
-		t.Errorf("expected .git/hooks mode bits to have write bits masked under VCSAllow, got %o", eOut.Attr.Mode)
+	if eOut.Mode&0o222 != 0 {
+		t.Errorf("expected .git/hooks mode bits to have write bits masked under VCSAllow, got %o", eOut.Mode)
 	}
 	hooksNode := hooksIno.Operations().(*filteredNode)
 	if _, _, _, cErr := hooksNode.Create(ctx, "post-commit", syscall.O_RDWR, 0o755, &eOut); cErr != syscall.EPERM {
@@ -1115,7 +1138,7 @@ func TestWorkspaceHubControlSocketPermissionsAndRevocation(t *testing.T) {
 	if uErr := hooksNode.Unlink(ctx, "pre-commit"); uErr != syscall.EPERM {
 		t.Errorf("repo(rw,vcs) Unlink(.git/hooks/pre-commit) = %v, want EPERM", uErr)
 	}
-	// Removing or renaming top-level .git under VCSAllow is also blocked with EPERM.
+	// Deleting or renaming top-level .git under VCSAllow is also blocked with EPERM.
 	if rErr := repoRoot.Rename(ctx, ".git", repoRoot, ".git-bak", 0); rErr != syscall.EPERM {
 		t.Errorf("repo(rw,vcs) Rename(.git) = %v, want EPERM", rErr)
 	}
@@ -1130,10 +1153,8 @@ func TestWorkspaceHubControlSocketPermissionsAndRevocation(t *testing.T) {
 	if err != nil || hotStatus.GuestName != "hot" {
 		t.Fatalf("AddHubShare(hot) = (%+v, %v)", hotStatus, err)
 	}
-	_ = docsSt
 	hotSlot := hub.slots["hot"]
-	_ = syscall.Stat(hotDir, &sySt)
-	hotRoot := buildRootFilteredNode(hotDir, hotSlot.root, sySt, hotSlot)
+	hotRoot := buildRootFilteredNode(hotSlot.root, hotSlot)
 	fs.NewNodeFS(hotRoot, &fs.Options{})
 	_, openHotFH, _, errNo := hotRoot.Create(ctx, "active.txt", syscall.O_RDWR, 0o644, &eOut)
 	if errNo != 0 {
@@ -1161,7 +1182,7 @@ func TestWorkspaceHubControlSocketPermissionsAndRevocation(t *testing.T) {
 	if _, wErr := sfHot.Write(ctx, []byte("after"), 0); wErr != syscall.EROFS {
 		t.Errorf("sfHot.Write after forced ro downgrade = %v, want EROFS", wErr)
 	}
-	_ = sfHot.Release(ctx)
+	releaseIgnoreErr(ctx, sfHot)
 
 	// Open a read handle and call RemoveHubShare. Subsequent Read calls return ESTALE.
 	helloIno, errNo := hotRoot.Lookup(ctx, "hello.txt", &eOut)
@@ -1180,7 +1201,7 @@ func TestWorkspaceHubControlSocketPermissionsAndRevocation(t *testing.T) {
 	if _, rErr := helloFH.(*safeFile).Read(ctx, buf, 0); rErr != syscall.ESTALE {
 		t.Errorf("Read after RemoveHubShare = %v, want ESTALE", rErr)
 	}
-	_ = helloFH.(*safeFile).Release(ctx)
+	releaseIgnoreErr(ctx, helloFH.(*safeFile))
 
 	// Optional end-to-end kernel FUSE mount test when /dev/fuse is available.
 	if _, err := os.Stat("/dev/fuse"); err != nil {
@@ -1197,10 +1218,8 @@ func TestWorkspaceHubControlSocketPermissionsAndRevocation(t *testing.T) {
 		return
 	}
 	defer func() {
-		if ln2 != nil {
-			_ = ln2.Close()
-		}
-		_ = server2.Unmount()
+		closeIgnoreErr(ln2)
+		unmountIgnoreErr(server2)
 		server2.Wait()
 		hub2.CloseAll()
 	}()
@@ -1292,7 +1311,7 @@ func TestWorkspaceHubXattrAndGuestIDMapping(t *testing.T) {
 		t.Fatalf("NewWorkspaceHubWithIDMap: %v", err)
 	}
 	defer hub.CloseAll()
-	_ = fs.NewNodeFS(hub, &fs.Options{})
+	initTestNodeFS(hub)
 
 	// Hub root reports mapped IDs, ENODATA on Getxattr, 0 on Listxattr, and EROFS on Setxattr.
 	var hubAttr fuse.AttrOut
@@ -1317,15 +1336,15 @@ func TestWorkspaceHubXattrAndGuestIDMapping(t *testing.T) {
 	if errno != 0 {
 		t.Fatalf("hub.Lookup(proj) = %v", errno)
 	}
-	if eOut.Attr.Uid != mappedUID || eOut.Attr.Gid != mappedGID {
-		t.Errorf("hub.Lookup(proj) uid:gid = %d:%d, want %d:%d", eOut.Attr.Uid, eOut.Attr.Gid, mappedUID, mappedGID)
+	if eOut.Uid != mappedUID || eOut.Gid != mappedGID {
+		t.Errorf("hub.Lookup(proj) uid:gid = %d:%d, want %d:%d", eOut.Uid, eOut.Gid, mappedUID, mappedGID)
 	}
 	cfgIno, errno := hub.Lookup(ctx, "config.yml", &eOut)
 	if errno != 0 {
 		t.Fatalf("hub.Lookup(config.yml) = %v", errno)
 	}
-	if eOut.Attr.Uid != mappedUID || eOut.Attr.Gid != mappedGID {
-		t.Errorf("hub.Lookup(config.yml) uid:gid = %d:%d, want %d:%d", eOut.Attr.Uid, eOut.Attr.Gid, mappedUID, mappedGID)
+	if eOut.Uid != mappedUID || eOut.Gid != mappedGID {
+		t.Errorf("hub.Lookup(config.yml) uid:gid = %d:%d, want %d:%d", eOut.Uid, eOut.Gid, mappedUID, mappedGID)
 	}
 
 	// fileShareNode Lookup/Getattr/Statx/Setattr all report mapped IDs and accept mapped UID/GID in Setattr.
@@ -1341,8 +1360,8 @@ func TestWorkspaceHubXattrAndGuestIDMapping(t *testing.T) {
 	if errno := cfgNode.Statx(ctx, nil, 0, unix.STATX_BASIC_STATS, &sxOut); errno != 0 {
 		t.Fatalf("fileShareNode.Statx = %v", errno)
 	}
-	if sxOut.Statx.Uid != mappedUID || sxOut.Statx.Gid != mappedGID {
-		t.Errorf("fileShareNode.Statx uid:gid = %d:%d, want %d:%d", sxOut.Statx.Uid, sxOut.Statx.Gid, mappedUID, mappedGID)
+	if sxOut.Uid != mappedUID || sxOut.Gid != mappedGID {
+		t.Errorf("fileShareNode.Statx uid:gid = %d:%d, want %d:%d", sxOut.Uid, sxOut.Gid, mappedUID, mappedGID)
 	}
 	chownMappedIn := &fuse.SetAttrIn{}
 	chownMappedIn.Valid = fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MODE
@@ -1368,27 +1387,27 @@ func TestWorkspaceHubXattrAndGuestIDMapping(t *testing.T) {
 	if _, errno := projRoot.Lookup(ctx, "main.go", &eOut); errno != 0 {
 		t.Fatalf("projRoot.Lookup(main.go) = %v", errno)
 	}
-	if eOut.Attr.Uid != mappedUID || eOut.Attr.Gid != mappedGID {
-		t.Errorf("projRoot.Lookup uid:gid = %d:%d, want %d:%d", eOut.Attr.Uid, eOut.Attr.Gid, mappedUID, mappedGID)
+	if eOut.Uid != mappedUID || eOut.Gid != mappedGID {
+		t.Errorf("projRoot.Lookup uid:gid = %d:%d, want %d:%d", eOut.Uid, eOut.Gid, mappedUID, mappedGID)
 	}
 	if _, errno := projRoot.Mkdir(ctx, "sub", 0o755, &eOut); errno != 0 {
 		t.Fatalf("projRoot.Mkdir = %v", errno)
 	}
-	if eOut.Attr.Uid != mappedUID || eOut.Attr.Gid != mappedGID {
-		t.Errorf("projRoot.Mkdir uid:gid = %d:%d, want %d:%d", eOut.Attr.Uid, eOut.Attr.Gid, mappedUID, mappedGID)
+	if eOut.Uid != mappedUID || eOut.Gid != mappedGID {
+		t.Errorf("projRoot.Mkdir uid:gid = %d:%d, want %d:%d", eOut.Uid, eOut.Gid, mappedUID, mappedGID)
 	}
 	if _, errno := projRoot.Symlink(ctx, "main.go", "main-link.go", &eOut); errno != 0 {
 		t.Fatalf("projRoot.Symlink = %v", errno)
 	}
-	if eOut.Attr.Uid != mappedUID || eOut.Attr.Gid != mappedGID {
-		t.Errorf("projRoot.Symlink uid:gid = %d:%d, want %d:%d", eOut.Attr.Uid, eOut.Attr.Gid, mappedUID, mappedGID)
+	if eOut.Uid != mappedUID || eOut.Gid != mappedGID {
+		t.Errorf("projRoot.Symlink uid:gid = %d:%d, want %d:%d", eOut.Uid, eOut.Gid, mappedUID, mappedGID)
 	}
 	_, createdFH, _, errno := projRoot.Create(ctx, "created.txt", syscall.O_RDWR, 0o644, &eOut)
 	if errno != 0 {
 		t.Fatalf("projRoot.Create = %v", errno)
 	}
-	if eOut.Attr.Uid != mappedUID || eOut.Attr.Gid != mappedGID {
-		t.Errorf("projRoot.Create uid:gid = %d:%d, want %d:%d", eOut.Attr.Uid, eOut.Attr.Gid, mappedUID, mappedGID)
+	if eOut.Uid != mappedUID || eOut.Gid != mappedGID {
+		t.Errorf("projRoot.Create uid:gid = %d:%d, want %d:%d", eOut.Uid, eOut.Gid, mappedUID, mappedGID)
 	}
 	sf := createdFH.(*safeFile)
 	if errno := sf.Getattr(ctx, &aOut); errno != 0 {
@@ -1406,13 +1425,13 @@ func TestWorkspaceHubXattrAndGuestIDMapping(t *testing.T) {
 	if errno := sf.Setattr(ctx, chownBadIn, &aOut); errno != syscall.EPERM {
 		t.Errorf("safeFile.Setattr(9999) = %v, want EPERM", errno)
 	}
-	_ = sf.Release(ctx)
+	mustRelease(t, ctx, sf)
 
 	if errno := projRoot.Statx(ctx, nil, 0, unix.STATX_BASIC_STATS, &sxOut); errno != 0 {
 		t.Fatalf("projRoot.Statx = %v", errno)
 	}
-	if sxOut.Statx.Uid != mappedUID || sxOut.Statx.Gid != mappedGID {
-		t.Errorf("projRoot.Statx uid:gid = %d:%d, want %d:%d", sxOut.Statx.Uid, sxOut.Statx.Gid, mappedUID, mappedGID)
+	if sxOut.Uid != mappedUID || sxOut.Gid != mappedGID {
+		t.Errorf("projRoot.Statx uid:gid = %d:%d, want %d:%d", sxOut.Uid, sxOut.Gid, mappedUID, mappedGID)
 	}
 
 	// Dynamically added share inherits mapped IDs.
@@ -1421,7 +1440,7 @@ func TestWorkspaceHubXattrAndGuestIDMapping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ServeControlSocket: %v", err)
 	}
-	defer ln.Close()
+	defer closeIgnoreErr(ln)
 	if _, err := AddHubShare(sockPath, HubShareConfig{
 		GuestName: "dyn",
 		HostPath:  dynDir,
@@ -1433,8 +1452,8 @@ func TestWorkspaceHubXattrAndGuestIDMapping(t *testing.T) {
 	if _, errno := hub.Lookup(ctx, "dyn", &eOut); errno != 0 {
 		t.Fatalf("hub.Lookup(dyn) = %v", errno)
 	}
-	if eOut.Attr.Uid != mappedUID || eOut.Attr.Gid != mappedGID {
-		t.Errorf("hub.Lookup(dyn) uid:gid = %d:%d, want %d:%d", eOut.Attr.Uid, eOut.Attr.Gid, mappedUID, mappedGID)
+	if eOut.Uid != mappedUID || eOut.Gid != mappedGID {
+		t.Errorf("hub.Lookup(dyn) uid:gid = %d:%d, want %d:%d", eOut.Uid, eOut.Gid, mappedUID, mappedGID)
 	}
 }
 
@@ -1546,7 +1565,9 @@ func TestStartHubAndFilterSubprocessDoNotLeakCallerStderrPipe(t *testing.T) {
 			if pErr != nil || pid <= 0 {
 				return
 			}
+			// Cleanup ignores kill errors when the helper process already exited.
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			// Cleanup ignores kill errors when the helper process already exited.
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 			deadline := time.Now().Add(500 * time.Millisecond)
 			for time.Now().Before(deadline) {
@@ -1613,19 +1634,17 @@ func TestVCSPolicyDowngrade(t *testing.T) {
 		t.Fatalf("NewWorkspaceHubWithOptions: %v", err)
 	}
 	defer hub.CloseAll()
-	_ = fs.NewNodeFS(hub, &fs.Options{})
+	initTestNodeFS(hub)
 
 	sockPath := filepath.Join(base, "ws.sock")
 	ln, err := listenVerifiedUnixSocket(sockPath, hub)
 	if err != nil {
 		t.Fatalf("listenVerifiedUnixSocket: %v", err)
 	}
-	defer ln.Close()
+	defer closeIgnoreErr(ln)
 
 	slot := hub.slots["repo"]
-	var sySt syscall.Stat_t
-	_ = syscall.Stat(repoDir, &sySt)
-	repoRoot := buildRootFilteredNode(repoDir, slot.root, sySt, slot)
+	repoRoot := buildRootFilteredNode(slot.root, slot)
 	fs.NewNodeFS(repoRoot, &fs.Options{})
 
 	var eOut fuse.EntryOut
@@ -1641,7 +1660,7 @@ func TestVCSPolicyDowngrade(t *testing.T) {
 		t.Fatalf("mainNode.Open(O_RDWR): %v", errNo)
 	}
 	mainSF := mainFH.(*safeFile)
-	defer mainSF.Release(ctx)
+	defer releaseIgnoreErr(ctx, mainSF)
 
 	if _, wErr := mainSF.Write(ctx, []byte("// initial edit\n"), 0); wErr != 0 {
 		t.Fatalf("mainSF.Write initial failed: %v", wErr)
@@ -1703,7 +1722,7 @@ func TestVCSPolicyDowngrade(t *testing.T) {
 	if _, wErr := hookSF.Write(ctx, []byte("hook update"), 0); wErr != syscall.EROFS {
 		t.Errorf("hookSF.Write after downgrade = %v, want EROFS", wErr)
 	}
-	_ = hookSF.Release(ctx)
+	releaseIgnoreErr(ctx, hookSF)
 
 	// Verify (b): main.go stays open and writable across VCSAllowHooks -> VCSAllow downgrade.
 	if _, wErr := mainSF.Write(ctx, []byte("// edit after hook revocation\n"), 0); wErr != 0 {
@@ -1775,12 +1794,12 @@ func TestVCSPolicyDowngrade(t *testing.T) {
 	if _, wErr := headW_SF.Write(ctx, []byte("blocked"), 0); wErr != syscall.ESTALE {
 		t.Errorf("headW_SF.Write after downgrade = %v, want ESTALE", wErr)
 	}
-	_ = headW_SF.Release(ctx)
+	releaseIgnoreErr(ctx, headW_SF)
 
 	if _, rErrAfter := roSF.Read(ctx, readBuf, 0); rErrAfter != syscall.ESTALE {
 		t.Errorf("roSF.Read after downgrade = %v, want ESTALE", rErrAfter)
 	}
-	_ = roSF.Release(ctx)
+	releaseIgnoreErr(ctx, roSF)
 
 	if _, dErrAfter := gitDir.Readdirent(ctx); dErrAfter != syscall.ESTALE {
 		t.Errorf("gitDir.Readdirent after downgrade = %v, want ESTALE", dErrAfter)
@@ -1793,56 +1812,6 @@ func TestVCSPolicyDowngrade(t *testing.T) {
 	// Verify (b): main.go stays open and writable across VCSAllow -> VCSMask downgrade.
 	if _, wErr := mainSF.Write(ctx, []byte("// edit after vcsMask downgrade\n"), 0); wErr != 0 {
 		t.Fatalf("mainSF.Write after vcsMask downgrade failed: %v", wErr)
-	}
-
-}
-
-// TestTopLevelVCSAdminDirProtectionBzrAndSl verifies that Bazaar and Sapling admin dirs cannot be removed.
-func TestTopLevelVCSAdminDirProtectionBzrAndSl(t *testing.T) {
-	ctx := context.Background()
-	base := t.TempDir()
-	dataDir := filepath.Join(base, "data")
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	repoDir := filepath.Join(base, "repo")
-	if err := os.MkdirAll(filepath.Join(repoDir, ".bzr"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(repoDir, ".sl"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	initial := []HubShareConfig{
-		{GuestName: "repo", HostPath: repoDir, ReadOnly: false, VCSPolicy: config.VCSAllow},
-	}
-	hub, err := NewWorkspaceHubWithOptions(initial, HubOptions{HomeReal: base, DataDir: dataDir})
-	if err != nil {
-		t.Fatalf("NewWorkspaceHubWithOptions: %v", err)
-	}
-	defer hub.CloseAll()
-
-	slot := hub.slots["repo"]
-	var sySt syscall.Stat_t
-	_ = syscall.Stat(repoDir, &sySt)
-	repoRoot := buildRootFilteredNode(repoDir, slot.root, sySt, slot)
-	fs.NewNodeFS(repoRoot, &fs.Options{})
-
-	var eOut fuse.EntryOut
-	for _, adminDir := range []string{".bzr", ".sl"} {
-		if _, errNo := repoRoot.Lookup(ctx, adminDir, &eOut); errNo != 0 {
-			t.Fatalf("Lookup(%q) = %v, want 0", adminDir, errNo)
-		}
-		if errNo := repoRoot.Unlink(ctx, adminDir); errNo != syscall.EPERM {
-			t.Errorf("Unlink(%q) = %v, want EPERM", adminDir, errNo)
-		}
-		if errNo := repoRoot.Rmdir(ctx, adminDir); errNo != syscall.EPERM {
-			t.Errorf("Rmdir(%q) = %v, want EPERM", adminDir, errNo)
-		}
-		if errNo := repoRoot.Rename(ctx, adminDir, repoRoot, adminDir+"-bak", 0); errNo != syscall.EPERM {
-			t.Errorf("Rename(%q) = %v, want EPERM", adminDir, errNo)
-		}
 	}
 }
 
@@ -1868,7 +1837,7 @@ func TestFileShareNodeOperations(t *testing.T) {
 		t.Fatalf("NewWorkspaceHubWithOptions: %v", err)
 	}
 	defer hub.CloseAll()
-	_ = fs.NewNodeFS(hub, &fs.Options{})
+	initTestNodeFS(hub)
 
 	slot := hub.slots["doc.txt"]
 	node := &fileShareNode{slot: slot}
@@ -1882,7 +1851,7 @@ func TestFileShareNodeOperations(t *testing.T) {
 	if errNo != 0 {
 		t.Fatalf("node.Open(O_RDONLY) = %v, want 0", errNo)
 	}
-	_ = fh.(fs.FileReleaser).Release(ctx)
+	mustRelease(t, ctx, fh.(fs.FileReleaser))
 
 	if _, _, errNo := node.Open(ctx, syscall.O_RDWR); errNo != syscall.EROFS {
 		t.Errorf("node.Open(O_RDWR) on read-only share = %v, want EROFS", errNo)
@@ -1900,8 +1869,8 @@ func TestFileShareNodeOperations(t *testing.T) {
 	if errNo := node.Statx(ctx, nil, 0, unix.STATX_ALL, &sxOut); errNo != 0 {
 		t.Errorf("node.Statx = %v, want 0", errNo)
 	}
-	if sxOut.Statx.Size != 8 {
-		t.Errorf("node.Statx size = %d, want 8", sxOut.Statx.Size)
+	if sxOut.Size != 8 {
+		t.Errorf("node.Statx size = %d, want 8", sxOut.Size)
 	}
 
 	var setIn fuse.SetAttrIn
@@ -1923,7 +1892,31 @@ func TestFileShareNodeOperations(t *testing.T) {
 	}
 
 	var dest [256]byte
-	_, _ = node.Listxattr(ctx, dest[:])
+	if _, lErr := node.Listxattr(ctx, dest[:]); lErr != 0 && lErr != syscall.EOPNOTSUPP && lErr != unix.ENOTSUP {
+		t.Errorf("node.Listxattr = %v, want 0 or EOPNOTSUPP", lErr)
+	}
+
+	// Verify fileShareNode.Getattr and Statx dispatch through an open safeFile handle.
+	fhAttr, _, oAttrErr := node.Open(ctx, syscall.O_RDONLY)
+	if oAttrErr != 0 {
+		t.Fatalf("node.Open(O_RDONLY) for handle stat: %v", oAttrErr)
+	}
+	sfAttr := fhAttr.(*safeFile)
+	var hAttrOut fuse.AttrOut
+	if gErr := node.Getattr(ctx, sfAttr, &hAttrOut); gErr != 0 {
+		t.Errorf("node.Getattr(non-nil handle) = %v, want 0", gErr)
+	}
+	if hAttrOut.Mode&0o222 != 0 {
+		t.Errorf("node.Getattr(non-nil handle) on read-only share kept write bits: %o", hAttrOut.Mode)
+	}
+	var hStatxOut fuse.StatxOut
+	if sxErr := node.Statx(ctx, sfAttr, 0, unix.STATX_BASIC_STATS, &hStatxOut); sxErr != 0 {
+		t.Errorf("node.Statx(non-nil handle) = %v, want 0", sxErr)
+	}
+	if hStatxOut.Mode&0o222 != 0 {
+		t.Errorf("node.Statx(non-nil handle) on read-only share kept write bits: %o", hStatxOut.Mode)
+	}
+	mustRelease(t, ctx, sfAttr)
 
 	slot.setReadOnly(false)
 	if errNo := node.Setattr(ctx, nil, &setIn, &setOut); errNo != 0 {
@@ -1963,9 +1956,11 @@ func TestFileShareNodeOperations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listenVerifiedUnixSocket: %v", err)
 	}
-	defer ln.Close()
+	defer closeIgnoreErr(ln)
 
-	_ = os.Remove(filePath)
+	if err := os.Remove(filePath); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(filePath, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -2027,15 +2022,14 @@ func TestFilteredNodeTmpfileCopyFileRangeStatfs(t *testing.T) {
 	}
 	root.slot.setReadOnly(false)
 
-	_, tmpFH, _, tmpErr := root.Tmpfile(ctx, syscall.O_RDWR, 0o600, &eOut)
-	if tmpErr == 0 && tmpFH != nil {
-		_ = tmpFH.(fs.FileReleaser).Release(ctx)
-	}
-
 	file1 := filepath.Join(srcDir, "source.txt")
 	file2 := filepath.Join(srcDir, "dest.txt")
-	_ = os.WriteFile(file1, []byte("copy-data-here\n"), 0o644)
-	_ = os.WriteFile(file2, []byte("old-data-overwritten\n"), 0o644)
+	if err := os.WriteFile(file1, []byte("copy-data-here\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file2, []byte("old-data-overwritten\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	srcIno, errNo := root.Lookup(ctx, "source.txt", &eOut)
 	if errNo != 0 {
@@ -2058,13 +2052,134 @@ func TestFilteredNodeTmpfileCopyFileRangeStatfs(t *testing.T) {
 	if errNo != 0 {
 		t.Fatalf("Open source.txt: %v", errNo)
 	}
-	defer srcFH.(fs.FileReleaser).Release(ctx)
+	defer releaseIgnoreErr(ctx, srcFH.(fs.FileReleaser))
 
 	dstFH, _, errNo := dstNode.Open(ctx, syscall.O_RDWR)
 	if errNo != 0 {
 		t.Fatalf("Open dest.txt: %v", errNo)
 	}
-	defer dstFH.(fs.FileReleaser).Release(ctx)
+	defer releaseIgnoreErr(ctx, dstFH.(fs.FileReleaser))
+
+	// Happy path: copy 9 bytes from source.txt into dest.txt at offset 0.
+	copied, cErr := root.CopyFileRange(ctx, srcFH, 0, dstIno, dstFH, 0, 9, 0)
+	if cErr != 0 || copied != 9 {
+		t.Fatalf("CopyFileRange happy path = (%d, %v), want (9, 0)", copied, cErr)
+	}
+	gotDst, err := os.ReadFile(file2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(gotDst), "copy-data") {
+		t.Errorf("dest.txt after CopyFileRange = %q, want prefix %q", string(gotDst), "copy-data")
+	}
+
+	// Same-file CopyFileRange (sfIn == sfOut) on non-overlapping offsets.
+	sameCopied, sameErr := root.CopyFileRange(ctx, dstFH, 0, dstIno, dstFH, 10, 4, 0)
+	if sameErr != 0 || sameCopied != 4 {
+		t.Errorf("CopyFileRange same file = (%d, %v), want (4, 0)", sameCopied, sameErr)
+	}
+
+	// Non-safeFile handles return ENOTSUP, invalid offsets return EINVAL, and read-only destination handle returns EBADF.
+	if _, e := root.CopyFileRange(ctx, struct{}{}, 0, dstIno, dstFH, 0, 4, 0); e != unix.ENOTSUP {
+		t.Errorf("CopyFileRange invalid src handle = %v, want ENOTSUP", e)
+	}
+	if _, e := root.CopyFileRange(ctx, srcFH, 0, dstIno, struct{}{}, 0, 4, 0); e != unix.ENOTSUP {
+		t.Errorf("CopyFileRange invalid dst handle = %v, want ENOTSUP", e)
+	}
+	if _, e := root.CopyFileRange(ctx, srcFH, uint64(math.MaxInt64)+1, dstIno, dstFH, 0, 4, 0); e != syscall.EINVAL {
+		t.Errorf("CopyFileRange overflow offIn = %v, want EINVAL", e)
+	}
+	if _, e := root.CopyFileRange(ctx, srcFH, 0, srcIno, srcFH, 0, 4, 0); e != syscall.EBADF {
+		t.Errorf("CopyFileRange read-only destination handle = %v, want EBADF", e)
+	}
+
+	// Unlinked open handle destination succeeds without failing on path lookup.
+	unlinkedPath := filepath.Join(srcDir, "unlinked_dst.txt")
+	if err := os.WriteFile(unlinkedPath, []byte("xxxxxxxxx"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ulIno, ulErr := root.Lookup(ctx, "unlinked_dst.txt", &eOut)
+	if ulErr != 0 {
+		t.Fatalf("Lookup unlinked_dst.txt: %v", ulErr)
+	}
+	root.AddChild("unlinked_dst.txt", ulIno, true)
+	ulNode := ulIno.Operations().(*filteredNode)
+	ulFH, _, ulOpenErr := ulNode.Open(ctx, syscall.O_RDWR)
+	if ulOpenErr != 0 {
+		t.Fatalf("Open unlinked_dst.txt: %v", ulOpenErr)
+	}
+	defer releaseIgnoreErr(ctx, ulFH.(fs.FileReleaser))
+	if uErr := root.Unlink(ctx, "unlinked_dst.txt"); uErr != 0 {
+		t.Fatalf("Unlink unlinked_dst.txt: %v", uErr)
+	}
+	root.RmChild("unlinked_dst.txt")
+	if nUl, cUlErr := root.CopyFileRange(ctx, srcFH, 0, ulIno, ulFH, 0, 9, 0); cUlErr != 0 || nUl != 9 {
+		t.Errorf("CopyFileRange to unlinked handle = (%d, %v), want (9, 0)", nUl, cUlErr)
+	}
+	ulBuf := make([]byte, 9)
+	if res, rErr := ulFH.(*safeFile).Read(ctx, ulBuf, 0); rErr != 0 {
+		t.Errorf("Read unlinked handle after CopyFileRange: %v", rErr)
+	} else {
+		got, st := res.Bytes(ulBuf)
+		if st != fuse.OK {
+			t.Fatalf("read result Bytes failed: %v", st)
+		}
+		if string(got) != "copy-data" {
+			t.Errorf("unlinked handle content = %q, want %q", string(got), "copy-data")
+		}
+	}
+
+	// O_TMPFILE destination succeeds when supported by the host filesystem.
+	tmpIno, tmpFH, _, tmpErr := root.Tmpfile(ctx, syscall.O_RDWR, 0o600, &eOut)
+	if tmpErr == 0 {
+		defer releaseIgnoreErr(ctx, tmpFH.(fs.FileReleaser))
+		if nTmp, cTmpErr := root.CopyFileRange(ctx, srcFH, 0, tmpIno, tmpFH, 0, 9, 0); cTmpErr != 0 || nTmp != 9 {
+			t.Errorf("CopyFileRange to O_TMPFILE handle = (%d, %v), want (9, 0)", nTmp, cTmpErr)
+		}
+	} else if tmpErr != syscall.EOPNOTSUPP && tmpErr != syscall.EISDIR {
+		t.Errorf("Tmpfile failed unexpectedly: %v", tmpErr)
+	}
+
+	// Single-file share destination enforces Nlink == 1 on CopyFileRange.
+	singleBase, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleDataDir := filepath.Join(singleBase, "data")
+	if err := os.MkdirAll(singleDataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	singlePath := filepath.Join(singleBase, "solo.txt")
+	if err := os.WriteFile(singlePath, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	singleHub, err := NewWorkspaceHubWithOptions([]HubShareConfig{
+		{GuestName: "solo.txt", HostPath: singlePath, ReadOnly: false, VCSPolicy: config.VCSMask},
+	}, HubOptions{HomeReal: singleBase, DataDir: singleDataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer singleHub.CloseAll()
+	singleNode := &fileShareNode{slot: singleHub.slots["solo.txt"]}
+	singleFH, _, sOpenErr := singleNode.Open(ctx, syscall.O_RDWR)
+	if sOpenErr != 0 {
+		t.Fatalf("singleNode.Open(O_RDWR): %v", sOpenErr)
+	}
+	defer releaseIgnoreErr(ctx, singleFH.(fs.FileReleaser))
+
+	if nSingle, cSingleErr := root.CopyFileRange(ctx, srcFH, 0, nil, singleFH, 0, 4, 0); cSingleErr != 0 || nSingle != 4 {
+		t.Errorf("CopyFileRange to single-file share (Nlink=1) = (%d, %v), want (4, 0)", nSingle, cSingleErr)
+	}
+	singleHardPeer := filepath.Join(singleBase, "solo-peer.txt")
+	if err := os.Link(singlePath, singleHardPeer); err != nil {
+		t.Fatal(err)
+	}
+	if _, cHardErr := root.CopyFileRange(ctx, srcFH, 0, nil, singleFH, 0, 4, 0); cHardErr != syscall.EPERM {
+		t.Errorf("CopyFileRange to single-file share (Nlink=2) = %v, want EPERM", cHardErr)
+	}
+	if err := os.Remove(singleHardPeer); err != nil {
+		t.Fatal(err)
+	}
 
 	dstNode.slot.setReadOnly(true)
 	if _, cErr := root.CopyFileRange(ctx, srcFH, 0, dstIno, dstFH, 0, 8, 0); cErr != syscall.EROFS {
@@ -2090,8 +2205,12 @@ func TestWorkspaceHubRootMutationsAndReaddir(t *testing.T) {
 
 	dir1 := filepath.Join(base, "share1")
 	dir2 := filepath.Join(base, "share2")
-	_ = os.MkdirAll(dir1, 0o755)
-	_ = os.MkdirAll(dir2, 0o755)
+	if err := os.MkdirAll(dir1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	initial := []HubShareConfig{
 		{GuestName: "share1", HostPath: dir1, ReadOnly: true, VCSPolicy: config.VCSMask},
@@ -2148,7 +2267,7 @@ func TestWorkspaceHubRootMutationsAndReaddir(t *testing.T) {
 	}
 }
 
-// TestSafeFileOperations verifies safeFile operations including read-only Allocate rejection.
+// TestSafeFileOperations verifies safeFile operations including Allocate, locking, and revocation.
 func TestSafeFileOperations(t *testing.T) {
 	ctx := context.Background()
 	srcDir, root := newTestFilteredRoot(t)
@@ -2158,7 +2277,9 @@ func TestSafeFileOperations(t *testing.T) {
 	root.slot = slot
 
 	file := filepath.Join(srcDir, "testfile.txt")
-	_ = os.WriteFile(file, []byte("hello world data here\n"), 0o644)
+	if err := os.WriteFile(file, []byte("hello world data here\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	var eOut fuse.EntryOut
 	ino, errNo := root.Lookup(ctx, "testfile.txt", &eOut)
@@ -2189,24 +2310,88 @@ func TestSafeFileOperations(t *testing.T) {
 		t.Errorf("sfRO.Lseek = (%d, %v), want (5, 0)", n, err)
 	}
 
-	var lkIn fuse.FileLock
+	// Verify POSIX lock acquire, Getlk probe, Setlkw, and unlock using real fcntl locks.
+	rdLock := fuse.FileLock{Start: 0, End: 10, Typ: syscall.F_RDLCK}
 	var lkOut fuse.FileLock
-	_ = sfRO.Getlk(ctx, 1, &lkIn, 0, &lkOut)
-	_ = sfRO.Setlk(ctx, 1, &lkIn, 0)
-	_ = sfRO.Setlkw(ctx, 1, &lkIn, 0)
+	if lErr := sfRO.Setlk(ctx, 1, &rdLock, 0); lErr != 0 {
+		t.Fatalf("sfRO.Setlk(F_RDLCK) = %v, want 0", lErr)
+	}
+	if gErr := sfRO.Getlk(ctx, 1, &rdLock, 0, &lkOut); gErr != 0 {
+		t.Fatalf("sfRO.Getlk(F_RDLCK) = %v, want 0", gErr)
+	}
+	if lkOut.Typ != syscall.F_UNLCK {
+		t.Errorf("sfRO.Getlk type = %d, want F_UNLCK (%d)", lkOut.Typ, syscall.F_UNLCK)
+	}
+	if lwErr := sfRO.Setlkw(ctx, 1, &rdLock, 0); lwErr != 0 {
+		t.Errorf("sfRO.Setlkw(F_RDLCK) = %v, want 0", lwErr)
+	}
+	unLock := fuse.FileLock{Start: 0, End: 10, Typ: syscall.F_UNLCK}
+	if uErr := sfRO.Setlk(ctx, 1, &unLock, 0); uErr != 0 {
+		t.Errorf("sfRO.Setlk(F_UNLCK) = %v, want 0", uErr)
+	}
 
-	_ = sfRO.Release(ctx)
+	// Hold an OFD write lock on a separate host FD and verify Getlk detects contention and Setlk returns EAGAIN.
+	holder, err := os.OpenFile(file, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile holder: %v", err)
+	}
+	defer closeIgnoreErr(holder)
+	ofdWr := unix.Flock_t{Type: unix.F_WRLCK, Whence: io.SeekStart, Start: 0, Len: 16}
+	if ofdErr := unix.FcntlFlock(holder.Fd(), unix.F_OFD_SETLK, &ofdWr); ofdErr == nil {
+		probeWr := fuse.FileLock{Start: 0, End: 16, Typ: syscall.F_RDLCK}
+		var conflictOut fuse.FileLock
+		if gErr := sfRO.Getlk(ctx, 2, &probeWr, 0, &conflictOut); gErr != 0 {
+			t.Errorf("sfRO.Getlk under contention = %v, want 0", gErr)
+		} else if conflictOut.Typ != syscall.F_WRLCK {
+			t.Errorf("sfRO.Getlk under contention Typ = %d, want F_WRLCK (%d)", conflictOut.Typ, syscall.F_WRLCK)
+		}
+		if sErr := sfRO.Setlk(ctx, 2, &probeWr, 0); sErr != syscall.EAGAIN && sErr != syscall.EACCES {
+			t.Errorf("sfRO.Setlk under contention = %v, want EAGAIN or EACCES", sErr)
+		}
+	}
+
+	mustRelease(t, ctx, sfRO)
 
 	_, rwFH, _, errNo := root.Create(ctx, "alloc.txt", syscall.O_RDWR, 0o644, &eOut)
 	if errNo != 0 {
 		t.Fatalf("Create alloc.txt: %v", errNo)
 	}
 	sfRW := rwFH.(*safeFile)
+
+	// Happy path for safeFile.Allocate.
+	if allocErr := sfRW.Allocate(ctx, 0, 1024, 0); allocErr != 0 && allocErr != syscall.EOPNOTSUPP {
+		t.Errorf("sfRW.Allocate happy path = %v, want 0", allocErr)
+	} else if allocErr == 0 {
+		info, stErr := os.Stat(filepath.Join(srcDir, "alloc.txt"))
+		if stErr != nil {
+			t.Fatal(stErr)
+		}
+		if info.Size() < 1024 {
+			t.Errorf("alloc.txt size after Allocate = %d, want >= 1024", info.Size())
+		}
+	}
+
 	sfRW.revoke(syscall.EROFS)
 	if allocErr := sfRW.Allocate(ctx, 0, 1024, 0); allocErr != syscall.EROFS {
 		t.Errorf("sfRW.Allocate revoked = %v, want EROFS", allocErr)
 	}
-	_ = sfRW.Release(ctx)
+	var sxOut fuse.StatxOut
+	if sxErr := sfRW.Statx(ctx, 0, unix.STATX_BASIC_STATS, &sxOut); sxErr != syscall.EROFS {
+		t.Errorf("sfRW.Statx revoked (EROFS) = %v, want EROFS", sxErr)
+	}
+	releaseIgnoreErr(ctx, sfRW)
+
+	// Verify safeFile.Statx also returns ESTALE after share revocation.
+	_, rwFH2, _, errNo := root.Create(ctx, "alloc2.txt", syscall.O_RDWR, 0o644, &eOut)
+	if errNo != 0 {
+		t.Fatalf("Create alloc2.txt: %v", errNo)
+	}
+	sfRW2 := rwFH2.(*safeFile)
+	sfRW2.revoke(syscall.ESTALE)
+	if sxErr := sfRW2.Statx(ctx, 0, unix.STATX_BASIC_STATS, &sxOut); sxErr != syscall.ESTALE {
+		t.Errorf("sfRW2.Statx revoked (ESTALE) = %v, want ESTALE", sxErr)
+	}
+	releaseIgnoreErr(ctx, sfRW2)
 }
 
 // TestComputeStableInoZeroSlotID verifies that computeStableIno never returns 0 or 1.
@@ -2244,57 +2429,58 @@ func TestHubControlSocketSecurityAndProtocols(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listenVerifiedUnixSocket: %v", err)
 	}
-	defer ln.Close()
+	defer closeIgnoreErr(ln)
 
-	addr := &net.UnixAddr{Name: sockPath, Net: "unix"}
-	conn, err := net.DialUnix("unix", nil, addr)
-	if err != nil {
-		t.Fatalf("Dial ws.sock: %v", err)
-	}
-	bigBuf := make([]byte, maxHubControlBytes+100)
-	for i := range bigBuf {
-		bigBuf[i] = 'a'
-	}
-	_, _ = conn.Write(bigBuf)
-	_ = conn.CloseWrite()
-	var resp hubControlResponse
-	_ = json.NewDecoder(conn).Decode(&resp)
-	conn.Close()
-	if resp.OK {
-		t.Error("expected oversized payload to be rejected")
+	sendRaw := func(payload []byte) hubControlResponse {
+		t.Helper()
+		addr := &net.UnixAddr{Name: sockPath, Net: "unix"}
+		c, dialErr := net.DialUnix("unix", nil, addr)
+		if dialErr != nil {
+			t.Fatalf("Dial ws.sock: %v", dialErr)
+		}
+		defer closeIgnoreErr(c)
+		if _, wErr := c.Write(payload); wErr != nil {
+			t.Fatalf("Write ws.sock: %v", wErr)
+		}
+		if cwErr := c.CloseWrite(); cwErr != nil {
+			t.Fatalf("CloseWrite ws.sock: %v", cwErr)
+		}
+		var out hubControlResponse
+		if dErr := json.NewDecoder(c).Decode(&out); dErr != nil {
+			t.Fatalf("Decode ws.sock response: %v", dErr)
+		}
+		return out
 	}
 
-	conn2, err := net.DialUnix("unix", nil, addr)
-	if err != nil {
-		t.Fatalf("Dial ws.sock: %v", err)
+	bigBuf := bytes.Repeat([]byte{'a'}, maxHubControlBytes+100)
+	if resp := sendRaw(bigBuf); resp.OK || !strings.Contains(resp.Error, "oversized") {
+		t.Errorf("expected oversized payload rejection, got %+v", resp)
 	}
-	_, _ = conn2.Write([]byte("{invalid json\n"))
-	_ = conn2.CloseWrite()
-	var resp2 hubControlResponse
-	_ = json.NewDecoder(conn2).Decode(&resp2)
-	conn2.Close()
-	if resp2.OK || !strings.Contains(resp2.Error, "invalid JSON") {
+	if resp2 := sendRaw([]byte("{invalid json\n")); resp2.OK || !strings.Contains(resp2.Error, "invalid JSON") {
 		t.Errorf("expected invalid JSON rejection, got %+v", resp2)
 	}
-
-	conn3, err := net.DialUnix("unix", nil, addr)
-	if err != nil {
-		t.Fatalf("Dial ws.sock: %v", err)
-	}
-	_, _ = conn3.Write([]byte(`{"op":"unknown_test_op"}` + "\n"))
-	_ = conn3.CloseWrite()
-	var resp3 hubControlResponse
-	_ = json.NewDecoder(conn3).Decode(&resp3)
-	conn3.Close()
-	if resp3.OK || !strings.Contains(resp3.Error, "unknown hub operation") {
+	if resp3 := sendRaw([]byte(`{"op":"unknown_test_op"}` + "\n")); resp3.OK || !strings.Contains(resp3.Error, "unknown hub operation") {
 		t.Errorf("expected unknown operation rejection, got %+v", resp3)
+	}
+	if resp4 := sendRaw([]byte(`{"op":"add"}` + "\n")); resp4.OK || !strings.Contains(resp4.Error, "missing share configuration") {
+		t.Errorf("expected missing share configuration rejection, got %+v", resp4)
+	}
+	if resp5 := sendRaw([]byte(`{"op":"set","name":"missing"}` + "\n")); resp5.OK || !strings.Contains(resp5.Error, "nothing to update") {
+		t.Errorf("expected nothing-to-update rejection on empty set, got %+v", resp5)
+	}
+	roVal := true
+	if _, sErr := SetHubShare(sockPath, "nonexistent", &roVal, nil, false); sErr == nil || !strings.Contains(sErr.Error(), "not mounted") {
+		t.Errorf("SetHubShare(nonexistent) = %v, want not mounted error", sErr)
+	}
+	if rErr := RemoveHubShare(sockPath, "nonexistent", false); rErr == nil || !strings.Contains(rErr.Error(), "not mounted") {
+		t.Errorf("RemoveHubShare(nonexistent) = %v, want not mounted error", rErr)
 	}
 
 	uConn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sockPath, Net: "unix"})
 	if err != nil {
 		t.Fatalf("DialUnix: %v", err)
 	}
-	defer uConn.Close()
+	defer closeIgnoreErr(uConn)
 
 	if err := verifyPeerUID(uConn, uint32(os.Geteuid())); err != nil {
 		t.Errorf("verifyPeerUID matching UID failed: %v", err)
@@ -2317,7 +2503,9 @@ func TestWorkspaceHubConcurrentSharesAndIO(t *testing.T) {
 	if err := os.MkdirAll(projDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(projDir, "main.go"), []byte("package main\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(projDir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	initial := []HubShareConfig{
 		{GuestName: "proj", HostPath: projDir, ReadOnly: false, VCSPolicy: config.VCSMask},
@@ -2327,27 +2515,38 @@ func TestWorkspaceHubConcurrentSharesAndIO(t *testing.T) {
 		t.Fatalf("NewWorkspaceHubWithOptions: %v", err)
 	}
 	defer hub.CloseAll()
-	_ = fs.NewNodeFS(hub, &fs.Options{})
+	initTestNodeFS(hub)
 
 	sockPath := filepath.Join(base, "ws.sock")
 	ln, err := listenVerifiedUnixSocket(sockPath, hub)
 	if err != nil {
 		t.Fatalf("listenVerifiedUnixSocket: %v", err)
 	}
-	defer ln.Close()
+	defer closeIgnoreErr(ln)
 
-	var wg sync.WaitGroup
+	var dynDirs [3]string
+	for i := range dynDirs {
+		dynDirs[i] = filepath.Join(base, fmt.Sprintf("dyn%d", i))
+		if err := os.MkdirAll(dynDirs[i], 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dynDirs[i], "data.txt"), []byte("hello\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var (
+		wg      sync.WaitGroup
+		adds    atomic.Int64
+		lookups atomic.Int64
+	)
 	stop := make(chan struct{})
 
-	for i := 0; i < 3; i++ {
+	for i := 0; i < len(dynDirs); i++ {
 		wg.Add(1)
-		go func(id int) {
+		go func(id int, dir string) {
 			defer wg.Done()
 			shareName := fmt.Sprintf("dyn%d", id)
-			dir := filepath.Join(base, shareName)
-			_ = os.MkdirAll(dir, 0o755)
-			_ = os.WriteFile(filepath.Join(dir, "data.txt"), []byte("hello\n"), 0o644)
-
 			ro := true
 			rw := false
 			vcsAllow := config.VCSAllow
@@ -2359,19 +2558,25 @@ func TestWorkspaceHubConcurrentSharesAndIO(t *testing.T) {
 					return
 				default:
 				}
-				_, _ = AddHubShare(sockPath, HubShareConfig{
+				if _, aErr := AddHubShare(sockPath, HubShareConfig{
 					GuestName: shareName,
 					HostPath:  dir,
 					ReadOnly:  false,
 					VCSPolicy: config.VCSMask,
-				})
+				}); aErr == nil {
+					adds.Add(1)
+				}
+				// Race stress loop ignores expected concurrent mutation errors.
 				_, _ = SetHubShare(sockPath, shareName, &ro, nil, true)
+				// Race stress loop ignores expected concurrent mutation errors.
 				_, _ = SetHubShare(sockPath, shareName, &rw, &vcsAllow, true)
+				// Race stress loop ignores expected concurrent mutation errors.
 				_, _ = SetHubShare(sockPath, shareName, nil, &vcsMask, true)
+				// Race stress loop ignores expected concurrent removal errors.
 				_ = RemoveHubShare(sockPath, shareName, true)
 				time.Sleep(2 * time.Millisecond)
 			}
-		}(i)
+		}(i, dynDirs[i])
 	}
 
 	for i := 0; i < 3; i++ {
@@ -2385,14 +2590,18 @@ func TestWorkspaceHubConcurrentSharesAndIO(t *testing.T) {
 					return
 				default:
 				}
+				// Race stress loop reads share list to exercise hub locking.
 				_ = hub.listShares()
 				stream, errNo := hub.Readdir(ctx)
 				if errNo == 0 && stream != nil {
 					for stream.HasNext() {
+						// Race stress loop drains directory entries while shares change.
 						_, _ = stream.Next()
 					}
 				}
-				_, _ = hub.Lookup(ctx, "proj", &eOut)
+				if _, lErr := hub.Lookup(ctx, "proj", &eOut); lErr == 0 {
+					lookups.Add(1)
+				}
 				time.Sleep(2 * time.Millisecond)
 			}
 		}()
@@ -2401,22 +2610,27 @@ func TestWorkspaceHubConcurrentSharesAndIO(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	close(stop)
 	wg.Wait()
+
+	if adds.Load() == 0 {
+		t.Error("expected at least one successful AddHubShare during concurrent stress test")
+	}
+	if lookups.Load() == 0 {
+		t.Error("expected at least one successful hub.Lookup during concurrent stress test")
+	}
 }
 
-// TestCheckHostSupport verifies FUSE host support checks including error paths.
+// TestCheckHostSupport verifies FUSE host support checks and mount input validation.
 func TestCheckHostSupport(t *testing.T) {
 	base := t.TempDir()
 
 	t.Run("empty directory path", func(t *testing.T) {
-		err := CheckHostSupport("")
-		if err == nil {
+		if err := CheckHostSupport(""); err == nil {
 			t.Fatal("expected error for empty parent directory")
 		}
 	})
 
 	t.Run("missing directory path", func(t *testing.T) {
-		err := CheckHostSupport(filepath.Join(base, "missing-dir"))
-		if err == nil {
+		if err := CheckHostSupport(filepath.Join(base, "missing-dir")); err == nil {
 			t.Fatal("expected error for missing parent directory")
 		}
 	})
@@ -2426,18 +2640,92 @@ func TestCheckHostSupport(t *testing.T) {
 		if err := os.WriteFile(filePath, []byte("probe"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		err := CheckHostSupport(filePath)
-		if err == nil {
+		if err := CheckHostSupport(filePath); err == nil {
 			t.Fatal("expected error for non-directory parent path")
 		}
 	})
 
-	t.Run("invalid mount point", func(t *testing.T) {
-		if _, err := mount("", "", nil); err == nil {
-			t.Fatal("expected error for empty mount paths")
+	t.Run("symlinked parent directory", func(t *testing.T) {
+		realParent := filepath.Join(base, "real-parent")
+		if err := os.MkdirAll(realParent, 0o700); err != nil {
+			t.Fatal(err)
 		}
-		if _, err := mount(base, filepath.Join(base, "non-existent-mnt"), nil); err == nil {
-			t.Fatal("expected error for non-existent mountpoint")
+		symParent := filepath.Join(base, "sym-parent")
+		if err := os.Symlink(realParent, symParent); err != nil {
+			t.Fatal(err)
+		}
+		err := checkHostSupportWith(symParent, func() int { return 1000 }, exec.LookPath)
+		if err == nil || !strings.Contains(err.Error(), "symlinked") {
+			t.Fatalf("checkHostSupportWith(symlink) = %v, want symlink error", err)
+		}
+	})
+
+	t.Run("non-root missing fusermount3 and fusermount", func(t *testing.T) {
+		validDir := filepath.Join(base, "missing-helper-parent")
+		if err := os.MkdirAll(validDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var looked []string
+		err := checkHostSupportWithDeps(
+			validDir,
+			func() error { return nil },
+			func() int { return 1000 },
+			func(bin string) (string, error) {
+				looked = append(looked, bin)
+				return "", exec.ErrNotFound
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "fusermount3 is missing") {
+			t.Fatalf("checkHostSupportWithDeps(missing helpers) = %v, want fusermount3 missing error", err)
+		}
+		if !slices.Equal(looked, []string{"fusermount3", "fusermount"}) {
+			t.Errorf("lookPath order = %v, want [fusermount3 fusermount]", looked)
+		}
+	})
+
+	t.Run("non-root fallback to fusermount", func(t *testing.T) {
+		validDir := filepath.Join(base, "fallback-helper-parent")
+		if err := os.MkdirAll(validDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var looked []string
+		err := checkHostSupportWithDeps(
+			validDir,
+			func() error { return nil },
+			func() int { return 1000 },
+			func(bin string) (string, error) {
+				looked = append(looked, bin)
+				if bin == "fusermount3" {
+					return "", exec.ErrNotFound
+				}
+				return "/usr/bin/fusermount", nil
+			},
+		)
+		if !slices.Equal(looked, []string{"fusermount3", "fusermount"}) {
+			t.Errorf("lookPath fallback order = %v, want [fusermount3 fusermount]", looked)
+		}
+		if err != nil && strings.Contains(err.Error(), "fusermount3 is missing") {
+			t.Fatalf("fallback to fusermount failed helper check: %v", err)
+		}
+	})
+
+	t.Run("mount validation errors", func(t *testing.T) {
+		validMnt := t.TempDir()
+		cases := []struct {
+			name string
+			src  string
+			mnt  string
+		}{
+			{"both empty", "", ""},
+			{"empty srcDir", "", validMnt},
+			{"empty mntDir", base, ""},
+			{"nonexistent srcDir", filepath.Join(base, "missing-src"), validMnt},
+			{"nonexistent mntDir", base, filepath.Join(base, "non-existent-mnt")},
+		}
+		for _, tc := range cases {
+			if _, err := mount(tc.src, tc.mnt, nil); err == nil {
+				t.Errorf("mount(%s: src=%q, mnt=%q) succeeded, want error", tc.name, tc.src, tc.mnt)
+			}
 		}
 	})
 
@@ -2515,7 +2803,9 @@ func TestFilteredNodeGetattrSetattrFsyncdir(t *testing.T) {
 	fDir := dirFH.(*filteredDir)
 
 	// Call Fsyncdir on active directory handle.
-	_ = fDir.Fsyncdir(ctx, 0)
+	if fErr := fDir.Fsyncdir(ctx, 0); fErr != 0 && fErr != syscall.ENOTSUP && fErr != syscall.EINVAL {
+		t.Errorf("fDir.Fsyncdir active = %v, want 0 or ENOTSUP", fErr)
+	}
 
 	// Revoke directory handle and verify Fsyncdir returns revocation error.
 	fDir.revoke(syscall.ESTALE)
@@ -2525,30 +2815,56 @@ func TestFilteredNodeGetattrSetattrFsyncdir(t *testing.T) {
 	fDir.Releasedir(ctx, 0)
 }
 
-func TestCopyUnixStatAndStatxFallback(t *testing.T) {
-	u := unix.Stat_t{
-		Dev:     42,
-		Ino:     12345,
-		Nlink:   2,
-		Mode:    syscall.S_IFREG | 0o640,
-		Uid:     1000,
-		Gid:     1000,
-		Rdev:    7,
-		Size:    8192,
-		Blksize: 4096,
-		Blocks:  16,
-		Atim:    unix.Timespec{Sec: 100, Nsec: 200},
-		Mtim:    unix.Timespec{Sec: 300, Nsec: 400},
-		Ctim:    unix.Timespec{Sec: 500, Nsec: 600},
+func TestStatAtNoFollow(t *testing.T) {
+	dir := t.TempDir()
+	regPath := filepath.Join(dir, "reg.txt")
+	if err := os.WriteFile(regPath, []byte("payload"), 0o640); err != nil {
+		t.Fatal(err)
 	}
+	subDir := filepath.Join(dir, "sub")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symPath := filepath.Join(dir, "link.txt")
+	if err := os.Symlink("reg.txt", symPath); err != nil {
+		t.Fatal(err)
+	}
+
+	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFD(dirFD)
+
 	var st syscall.Stat_t
-	copyUnixStat(&u, &st)
-	if st.Dev != 42 || st.Ino != 12345 || st.Nlink != 2 || st.Mode != u.Mode || st.Size != 8192 || st.Mtim.Sec != 300 || st.Mtim.Nsec != 400 {
-		t.Fatalf("copyUnixStat mismatch: got %+v", st)
+	var btime syscall.Timespec
+	if err := statAtNoFollow(dirFD, "reg.txt", &st, &btime); err != nil {
+		t.Fatalf("statAtNoFollow(reg.txt): %v", err)
+	}
+	if (st.Mode&syscall.S_IFMT) != syscall.S_IFREG || st.Size != 7 {
+		t.Errorf("reg.txt stat = (mode=%#o size=%d), want regular size 7", st.Mode, st.Size)
+	}
+
+	if err := statAtNoFollow(dirFD, "link.txt", &st, &btime); err != nil {
+		t.Fatalf("statAtNoFollow(link.txt): %v", err)
+	}
+	if (st.Mode & syscall.S_IFMT) != syscall.S_IFLNK {
+		t.Errorf("link.txt mode = %#o, want S_IFLNK (no follow)", st.Mode)
+	}
+
+	if err := statAtNoFollow(dirFD, "", &st, &btime); err != nil {
+		t.Fatalf("statAtNoFollow(empty path): %v", err)
+	}
+	if (st.Mode & syscall.S_IFMT) != syscall.S_IFDIR {
+		t.Errorf("dir empty-path mode = %#o, want S_IFDIR", st.Mode)
+	}
+
+	if err := statAtNoFollow(dirFD, "missing.txt", &st, &btime); !errors.Is(err, syscall.ENOENT) {
+		t.Errorf("statAtNoFollow(missing) = %v, want ENOENT", err)
 	}
 }
 
-func TestH1VCSAllowConfigPointerSubtreeAndWhiteoutProtection(t *testing.T) {
+func TestVCSAllowConfigPointerSubtreeAndWhiteoutProtection(t *testing.T) {
 	ctx := context.Background()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -2605,10 +2921,8 @@ func TestH1VCSAllowConfigPointerSubtreeAndWhiteoutProtection(t *testing.T) {
 	defer hub.CloseAll()
 
 	slot := hub.slots["repo"]
-	var sySt syscall.Stat_t
-	_ = syscall.Stat(repoDir, &sySt)
-	repoRoot := buildRootFilteredNode(repoDir, slot.root, sySt, slot)
-	_ = fs.NewNodeFS(repoRoot, &fs.Options{})
+	repoRoot := buildRootFilteredNode(slot.root, slot)
+	initTestNodeFS(repoRoot)
 
 	lookupAttach := func(parent *filteredNode, parts ...string) *filteredNode {
 		t.Helper()
@@ -2631,7 +2945,7 @@ func TestH1VCSAllowConfigPointerSubtreeAndWhiteoutProtection(t *testing.T) {
 	if dOpenErr != 0 {
 		t.Fatalf("Open(.deleted-note.txt) = %v, want 0", dOpenErr)
 	}
-	_ = delFH.(fs.FileReleaser).Release(ctx)
+	mustRelease(t, ctx, delFH.(fs.FileReleaser))
 
 	// 1. Executable VCS config files are write-protected under VCSAllow, and safeFile.Getattr masks 0o222.
 	for _, cfgParts := range [][]string{
@@ -2674,7 +2988,7 @@ func TestH1VCSAllowConfigPointerSubtreeAndWhiteoutProtection(t *testing.T) {
 		if sOut.Mode&0o222 != 0 {
 			t.Errorf("safeFile.Getattr(%v) mode = %o, want write bits masked", cfgParts, sOut.Mode)
 		}
-		_ = sf.Release(ctx)
+		mustRelease(t, ctx, sf)
 	}
 
 	// 2. Create, Mknod, Link, and Symlink of nested .git pointer files fail with EPERM under VCSAllow.
@@ -2716,7 +3030,7 @@ func TestH1VCSAllowConfigPointerSubtreeAndWhiteoutProtection(t *testing.T) {
 	}
 }
 
-func TestH2SymlinkDepthReductionAndExchangeRename(t *testing.T) {
+func TestSymlinkDepthReductionAndExchangeRename(t *testing.T) {
 	ctx := context.Background()
 	srcDir, root := newTestFilteredRoot(t)
 
@@ -2797,7 +3111,7 @@ func TestH2SymlinkDepthReductionAndExchangeRename(t *testing.T) {
 	}
 }
 
-func TestH4RegisterRaceAndOpenFDRenameRevocation(t *testing.T) {
+func TestRegisterRaceAndOpenFDRenameRevocation(t *testing.T) {
 	ctx := context.Background()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -2828,7 +3142,7 @@ func TestH4RegisterRaceAndOpenFDRenameRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer closeIgnoreErr(ln)
 
 	slot := hub.slots["repo"]
 
@@ -2853,10 +3167,8 @@ func TestH4RegisterRaceAndOpenFDRenameRevocation(t *testing.T) {
 	}
 
 	// 2. Open normal.txt writable (isVCS=false), rename to .git/HEAD, then downgrade to VCSMask.
-	var sySt syscall.Stat_t
-	_ = syscall.Stat(repoDir, &sySt)
-	repoRoot := buildRootFilteredNode(repoDir, slot.root, sySt, slot)
-	_ = fs.NewNodeFS(repoRoot, &fs.Options{})
+	repoRoot := buildRootFilteredNode(slot.root, slot)
+	initTestNodeFS(repoRoot)
 
 	var eOut fuse.EntryOut
 	normIno, errNo := repoRoot.Lookup(ctx, "normal.txt", &eOut)
@@ -2878,7 +3190,7 @@ func TestH4RegisterRaceAndOpenFDRenameRevocation(t *testing.T) {
 		t.Fatalf("Open(normal.txt): %v", errNo)
 	}
 	sf := fh.(*safeFile)
-	defer sf.Release(ctx)
+	defer releaseIgnoreErr(ctx, sf)
 
 	if slot.openWritableVCSCount() != 0 {
 		t.Fatalf("expected 0 writable VCS handles before rename, got %d", slot.openWritableVCSCount())
@@ -2919,7 +3231,7 @@ func TestH4RegisterRaceAndOpenFDRenameRevocation(t *testing.T) {
 		t.Fatalf("Create(.git/config.lock): %v", cErr)
 	}
 	lockSF := lockFH.(*safeFile)
-	defer lockSF.Release(ctx)
+	defer releaseIgnoreErr(ctx, lockSF)
 
 	if slot.openWritableHookCount() != 0 {
 		t.Fatalf("expected 0 writable hook handles before rename, got %d", slot.openWritableHookCount())
@@ -2941,7 +3253,7 @@ func TestH4RegisterRaceAndOpenFDRenameRevocation(t *testing.T) {
 	}
 }
 
-func TestH7NonBlockingFIFOSetattrAndXattrOnSpecialNodes(t *testing.T) {
+func TestNonBlockingFIFOSetattrAndXattrOnSpecialNodes(t *testing.T) {
 	ctx := context.Background()
 	srcDir, root := newTestFilteredRoot(t)
 
@@ -3010,7 +3322,7 @@ func TestH7NonBlockingFIFOSetattrAndXattrOnSpecialNodes(t *testing.T) {
 	}
 }
 
-func TestH8AndM4ConcurrentRevokeReaddirentAndCopyFileRange(t *testing.T) {
+func TestConcurrentRevokeReaddirentAndCopyFileRange(t *testing.T) {
 	ctx := context.Background()
 	srcDir, root := newTestFilteredRoot(t)
 	slot := newShareSlot(1, "race", srcDir, false, "", root.root, root.hidden, false, config.VCSMask)
@@ -3035,8 +3347,11 @@ func TestH8AndM4ConcurrentRevokeReaddirentAndCopyFileRange(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for k := 0; k < 10; k++ {
+					// Race probe ignores ESTALE returned during concurrent revoke.
 					_, _ = d.Readdirent(ctx)
+					// Race probe ignores ESTALE returned during concurrent revoke.
 					_ = d.Seekdir(ctx, 0)
+					// Race probe ignores ESTALE returned during concurrent revoke.
 					_ = d.Fsyncdir(ctx, 0)
 				}
 			}()
@@ -3086,12 +3401,14 @@ func TestH8AndM4ConcurrentRevokeReaddirentAndCopyFileRange(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 30; i++ {
+				// Race probe ignores ESTALE returned during concurrent revoke.
 				_, _ = root.CopyFileRange(ctx, sfA, 0, inoB, sfB, 0, 4, 0)
 			}
 		}()
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 30; i++ {
+				// Race probe ignores ESTALE returned during concurrent revoke.
 				_, _ = root.CopyFileRange(ctx, sfB, 0, inoA, sfA, 0, 4, 0)
 			}
 		}()
@@ -3110,11 +3427,11 @@ func TestH8AndM4ConcurrentRevokeReaddirentAndCopyFileRange(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("CopyFileRange deadlocked under concurrent opposite-direction copies and revoke")
 	}
-	_ = sfA.Release(ctx)
-	_ = sfB.Release(ctx)
+	releaseIgnoreErr(ctx, sfA)
+	releaseIgnoreErr(ctx, sfB)
 }
 
-func TestM1M2HubContainmentDecodeSpecAndNodeOperations(t *testing.T) {
+func TestHubContainmentDecodeSpecAndNodeOperations(t *testing.T) {
 	ctx := context.Background()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -3147,12 +3464,22 @@ func TestM1M2HubContainmentDecodeSpecAndNodeOperations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_ = os.WriteFile(filepath.Join(repoDir, ".GIT", "HEAD"), []byte("ref: main\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir, "sub", ".git", "HEAD"), []byte("ref: sub\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir, "sub", ".gitignore"), []byte("*.tmp\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir, "file.txt"), []byte("hello world\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir2, "second.txt"), []byte("v2\n"), 0o644)
-	_ = os.WriteFile(hardA, []byte("hard\n"), 0o600)
+	for _, wf := range []struct {
+		path string
+		data string
+		mode os.FileMode
+	}{
+		{filepath.Join(repoDir, ".GIT", "HEAD"), "ref: main\n", 0o644},
+		{filepath.Join(repoDir, "sub", ".git", "HEAD"), "ref: sub\n", 0o644},
+		{filepath.Join(repoDir, "sub", ".gitignore"), "*.tmp\n", 0o644},
+		{filepath.Join(repoDir, "file.txt"), "hello world\n", 0o644},
+		{filepath.Join(repoDir2, "second.txt"), "v2\n", 0o644},
+		{hardA, "hard\n", 0o600},
+	} {
+		if err := os.WriteFile(wf.path, []byte(wf.data), wf.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.Link(hardA, hardB); err != nil {
 		t.Fatal(err)
 	}
@@ -3173,18 +3500,20 @@ func TestM1M2HubContainmentDecodeSpecAndNodeOperations(t *testing.T) {
 		t.Fatalf("NewWorkspaceHubWithOptions: %v", err)
 	}
 	defer hub.CloseAll()
-	_ = fs.NewNodeFS(hub, &fs.Options{})
+	initTestNodeFS(hub)
 
 	sockPath := filepath.Join(base, "sockdir", "ws.sock")
 	ln, err := listenVerifiedUnixSocket(sockPath, hub)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer closeIgnoreErr(ln)
 
 	// Reject non-socket path and already-active socket in listenVerifiedUnixSocket.
 	nonSock := filepath.Join(base, "not-a-sock")
-	_ = os.WriteFile(nonSock, []byte("x"), 0o600)
+	if err := os.WriteFile(nonSock, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := listenVerifiedUnixSocket(nonSock, hub); err == nil {
 		t.Error("expected listenVerifiedUnixSocket to reject regular file")
 	}
@@ -3209,7 +3538,10 @@ func TestM1M2HubContainmentDecodeSpecAndNodeOperations(t *testing.T) {
 	}
 	var readdirIno uint64
 	for rdStream.HasNext() {
-		de, _ := rdStream.Next()
+		de, nextErr := rdStream.Next()
+		if nextErr != 0 {
+			t.Fatalf("rdStream.Next: %v", nextErr)
+		}
 		if de.Name == "repo" {
 			readdirIno = de.Ino
 		}
@@ -3357,7 +3689,7 @@ func TestM1M2HubContainmentDecodeSpecAndNodeOperations(t *testing.T) {
 	if errNo := sf.Allocate(ctx, 0, 16, 0); errNo != syscall.ESTALE {
 		t.Errorf("revoked sf.Allocate = %v, want ESTALE", errNo)
 	}
-	_ = sf.Release(ctx)
+	releaseIgnoreErr(ctx, sf)
 
 	// Read-only share rejects Rename, Unlink, Rmdir, and Link with EROFS.
 	roTrue := true
@@ -3404,24 +3736,34 @@ func TestM1M2HubContainmentDecodeSpecAndNodeOperations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = pwPipe.Write([]byte(validSpecJSON))
-	_ = pwPipe.Close()
-	dupSpecFD, err := unix.Dup(int(prPipe.Fd()))
-	if err != nil {
-		_ = prPipe.Close()
+	if _, err := pwPipe.Write([]byte(validSpecJSON)); err != nil {
 		t.Fatal(err)
 	}
-	_ = prPipe.Close()
+	if err := pwPipe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dupSpecFD, err := unix.Dup(int(prPipe.Fd()))
+	if err != nil {
+		closeIgnoreErr(prPipe)
+		t.Fatal(err)
+	}
+	closeIgnoreErr(prPipe)
 	if _, err := decodeHubBootstrapSpec("/mnt/ws", "/mnt/ws.sock", dupSpecFD, ""); err != nil {
 		t.Errorf("decodeHubBootstrapSpec(pipe fd) failed: %v", err)
 	}
 
 	symSpec := filepath.Join(base, "sym-spec.json")
-	_ = os.Symlink(specPath, symSpec)
+	if err := os.Symlink(specPath, symSpec); err != nil {
+		t.Fatal(err)
+	}
 	bigSpec := filepath.Join(base, "big-spec.json")
-	_ = os.WriteFile(bigSpec, bytes.Repeat([]byte(" "), maxHubControlBytes+10), 0o600)
+	if err := os.WriteFile(bigSpec, bytes.Repeat([]byte(" "), maxHubControlBytes+10), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	badJSONSpec := filepath.Join(base, "bad.json")
-	_ = os.WriteFile(badJSONSpec, []byte("{bad"), 0o600)
+	if err := os.WriteFile(badJSONSpec, []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, badCase := range []struct {
 		mnt  string
@@ -3450,18 +3792,32 @@ func TestM1M2HubContainmentDecodeSpecAndNodeOperations(t *testing.T) {
 	if rc := RunMain([]string{"-hub", "-mnt", base, "-sock", filepath.Join(base, "x.sock"), "unexpected-arg"}); rc != 2 {
 		t.Errorf("RunMain(positional arg) = %d, want 2", rc)
 	}
+	if rc := RunMain([]string{"-hub", "-mnt", base, "-sock", filepath.Join(base, "x.sock"), "-spec-fd", "3", "-spec", specPath}); rc != 2 {
+		t.Errorf("RunMain(-hub both -spec-fd and -spec) = %d, want 2", rc)
+	}
+	if strconv.IntSize >= 64 {
+		overU32 := strconv.FormatUint(uint64(math.MaxUint32)+1, 10)
+		if rc := RunMain([]string{"-src", base, "-mnt", base, "-guest-uid", overU32}); rc != 2 {
+			t.Errorf("RunMain(guest-uid > uint32) = %d, want 2", rc)
+		}
+		if rc := RunMain([]string{"-src", base, "-mnt", base, "-guest-gid", overU32}); rc != 2 {
+			t.Errorf("RunMain(guest-gid > uint32) = %d, want 2", rc)
+		}
+	}
 	if rc := RunMain([]string{"-hub", "-mnt", base, "-sock", filepath.Join(base, "x.sock"), "-spec", symSpec}); rc != 1 {
 		t.Errorf("RunMain(symlink -spec) = %d, want 1", rc)
 	}
 
 	symPID := filepath.Join(base, "sym.pid")
-	_ = os.Symlink(filepath.Join(base, "target.pid"), symPID)
+	if err := os.Symlink(filepath.Join(base, "target.pid"), symPID); err != nil {
+		t.Fatal(err)
+	}
 	if err := writePIDFileNoFollow(symPID, 1234); err == nil {
 		t.Error("expected writePIDFileNoFollow to reject symlinked pidfile")
 	}
 }
 
-func TestLiveKernelFUSESecurityFixesAndOnAddFailClosed(t *testing.T) {
+func TestLiveKernelFUSEConfinementAndOnAddFailClosed(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -3483,9 +3839,13 @@ func TestLiveKernelFUSESecurityFixesAndOnAddFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer hubOnAdd.CloseAll()
-	_ = os.Remove(badFile)
-	_ = os.MkdirAll(badFile, 0o700)
-	_ = fs.NewNodeFS(hubOnAdd, &fs.Options{})
+	if err := os.Remove(badFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(badFile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initTestNodeFS(hubOnAdd)
 	if len(hubOnAdd.listShares()) != 0 {
 		t.Errorf("expected OnAdd to revoke and remove corrupted file share, got %+v", hubOnAdd.listShares())
 	}
@@ -3508,11 +3868,23 @@ func TestLiveKernelFUSESecurityFixesAndOnAddFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_ = os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir, ".git", "config"), []byte("[core]\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir, "stage", "hooks", "pre-commit"), []byte("#!/bin/sh\nid\n"), 0o755)
-	_ = syscall.Mkfifo(filepath.Join(repoDir, "live.fifo"), 0o600)
+	for _, wf := range []struct {
+		path string
+		data string
+		mode os.FileMode
+	}{
+		{filepath.Join(repoDir, "main.go"), "package main\n", 0o644},
+		{filepath.Join(repoDir, ".git", "config"), "[core]\n", 0o644},
+		{filepath.Join(repoDir, ".git", "HEAD"), "ref: refs/heads/main\n", 0o644},
+		{filepath.Join(repoDir, "stage", "hooks", "pre-commit"), "#!/bin/sh\nid\n", 0o755},
+	} {
+		if err := os.WriteFile(wf.path, []byte(wf.data), wf.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := syscall.Mkfifo(filepath.Join(repoDir, "live.fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	hub, server, ln, mErr := mountWorkspaceHubWithOptions(mntDir, sockPath, []HubShareConfig{
 		{GuestName: "repo", HostPath: repoDir, ReadOnly: false, VCSPolicy: config.VCSAllow},
@@ -3521,10 +3893,8 @@ func TestLiveKernelFUSESecurityFixesAndOnAddFailClosed(t *testing.T) {
 		t.Skipf("live FUSE mount unavailable: %v", mErr)
 	}
 	defer func() {
-		if ln != nil {
-			_ = ln.Close()
-		}
-		_ = server.Unmount()
+		closeIgnoreErr(ln)
+		unmountIgnoreErr(server)
 		server.Wait()
 		hub.CloseAll()
 	}()
@@ -3567,16 +3937,16 @@ func TestLiveKernelFUSESecurityFixesAndOnAddFailClosed(t *testing.T) {
 	if _, err := os.Stat(raceMnt); err != nil {
 		t.Fatalf("live Stat(race.txt): %v", err)
 	}
-	_ = os.Remove(raceHost)
+	if err := os.Remove(raceHost); err != nil {
+		t.Fatal(err)
+	}
 	if err := syscall.Mkfifo(raceHost, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	fifoDone := make(chan error, 1)
 	go func() {
 		f, oErr := os.Open(raceMnt)
-		if f != nil {
-			_ = f.Close()
-		}
+		closeIgnoreErr(f)
 		fifoDone <- oErr
 	}()
 	select {
@@ -3642,7 +4012,7 @@ func TestLiveKernelFUSESecurityFixesAndOnAddFailClosed(t *testing.T) {
 		t.Fatalf("live OpenFile(movestage/custom_ref): %v", err)
 	}
 	if err := os.Rename(moveStageMnt, filepath.Join(mountedRepo, ".git", "moved_refs")); err != nil {
-		_ = stageRefF.Close()
+		closeIgnoreErr(stageRefF)
 		t.Fatalf("live Rename(movestage -> .git/moved_refs): %v", err)
 	}
 	if _, err := SetHubShare(sockPath, "repo", nil, &vcsMask, false); err == nil {
@@ -3654,12 +4024,12 @@ func TestLiveKernelFUSESecurityFixesAndOnAddFailClosed(t *testing.T) {
 	if _, wErr := stageRefF.Write([]byte("after-mask\n")); !errors.Is(wErr, syscall.ESTALE) {
 		t.Errorf("live Write on moved VCS handle after mask downgrade = %v, want ESTALE", wErr)
 	}
-	_ = stageRefF.Close()
+	closeIgnoreErr(stageRefF)
 }
 
-// TestRH1LinkAndDirectoryRenameHandlePromotion checks cross-boundary hardlink and multi-link
+// TestLinkAndDirectoryRenameHandlePromotion checks cross-boundary hardlink and multi-link
 // rename rejection alongside open-FD and filteredDir promotion across subtree renames and RENAME_EXCHANGE.
-func TestRH1LinkAndDirectoryRenameHandlePromotion(t *testing.T) {
+func TestLinkAndDirectoryRenameHandlePromotion(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")
@@ -3676,13 +4046,23 @@ func TestRH1LinkAndDirectoryRenameHandlePromotion(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_ = os.WriteFile(filepath.Join(repoDir, "normal.txt"), []byte("v1\n"), 0o755)
-	_ = os.WriteFile(filepath.Join(repoDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir, ".git", "hooks", "h1"), []byte("#!/bin/sh\n"), 0o755)
-	_ = os.WriteFile(filepath.Join(repoDir, "staging", "sub", "pre-commit"), []byte("#!/bin/sh\n"), 0o755)
-	_ = os.WriteFile(filepath.Join(repoDir, "multidir", "linked.txt"), []byte("shared\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir, "exch_plain", "item.txt"), []byte("plain\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir, ".git", "exch_vcs", "meta.txt"), []byte("meta\n"), 0o644)
+	for _, wf := range []struct {
+		path string
+		data string
+		mode os.FileMode
+	}{
+		{filepath.Join(repoDir, "normal.txt"), "v1\n", 0o755},
+		{filepath.Join(repoDir, ".git", "HEAD"), "ref: refs/heads/main\n", 0o644},
+		{filepath.Join(repoDir, ".git", "hooks", "h1"), "#!/bin/sh\n", 0o755},
+		{filepath.Join(repoDir, "staging", "sub", "pre-commit"), "#!/bin/sh\n", 0o755},
+		{filepath.Join(repoDir, "multidir", "linked.txt"), "shared\n", 0o644},
+		{filepath.Join(repoDir, "exch_plain", "item.txt"), "plain\n", 0o644},
+		{filepath.Join(repoDir, ".git", "exch_vcs", "meta.txt"), "meta\n", 0o644},
+	} {
+		if err := os.WriteFile(wf.path, []byte(wf.data), wf.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	hub, err := NewWorkspaceHubWithOptions([]HubShareConfig{
 		{GuestName: "repo", HostPath: repoDir, ReadOnly: false, VCSPolicy: config.VCSAllowHooks},
@@ -3691,20 +4071,18 @@ func TestRH1LinkAndDirectoryRenameHandlePromotion(t *testing.T) {
 		t.Fatalf("NewWorkspaceHubWithOptions: %v", err)
 	}
 	defer hub.CloseAll()
-	_ = fs.NewNodeFS(hub, &fs.Options{})
+	initTestNodeFS(hub)
 
 	sockPath := filepath.Join(base, "ws.sock")
 	ln, err := listenVerifiedUnixSocket(sockPath, hub)
 	if err != nil {
 		t.Fatalf("listenVerifiedUnixSocket: %v", err)
 	}
-	defer ln.Close()
+	defer closeIgnoreErr(ln)
 
 	slot := hub.slots["repo"]
-	var sySt syscall.Stat_t
-	_ = syscall.Stat(repoDir, &sySt)
-	repoRoot := buildRootFilteredNode(repoDir, slot.root, sySt, slot)
-	fs.NewNodeFS(repoRoot, &fs.Options{})
+	repoRoot := buildRootFilteredNode(slot.root, slot)
+	initTestNodeFS(repoRoot)
 
 	lookupAttach := func(parent *filteredNode, parts ...string) *filteredNode {
 		cur := parent
@@ -3778,7 +4156,9 @@ func TestRH1LinkAndDirectoryRenameHandlePromotion(t *testing.T) {
 	if rErr := repoRoot.Rename(ctx, "normal_alias.txt", gitNode, "HEAD", unix.RENAME_EXCHANGE); rErr != syscall.EPERM {
 		t.Errorf("Rename(RENAME_EXCHANGE multi-link src -> .git/HEAD) = %v, want EPERM", rErr)
 	}
-	_ = os.WriteFile(filepath.Join(repoDir, "single_out.txt"), []byte("s\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(repoDir, "single_out.txt"), []byte("s\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if rErr := repoRoot.Rename(ctx, "single_out.txt", gitNode, "ORIG_HEAD", unix.RENAME_EXCHANGE); rErr != syscall.EPERM {
 		t.Errorf("Rename(RENAME_EXCHANGE single src <-> multi-link .git/ORIG_HEAD) = %v, want EPERM", rErr)
 	}
@@ -3803,7 +4183,7 @@ func TestRH1LinkAndDirectoryRenameHandlePromotion(t *testing.T) {
 	if _, wErr := hookSF.Write(ctx, []byte("blocked"), 0); wErr != syscall.EROFS {
 		t.Errorf("hookSF.Write after hook downgrade = %v, want EROFS", wErr)
 	}
-	_ = hookSF.Release(ctx)
+	releaseIgnoreErr(ctx, hookSF)
 
 	// 2. Subtree Rename staging -> .git/hooks/staged promotes descendant safeFile and filteredDir handles.
 	if _, err := SetHubShare(sockPath, "repo", nil, &vcsHooks, true); err != nil {
@@ -3838,7 +4218,7 @@ func TestRH1LinkAndDirectoryRenameHandlePromotion(t *testing.T) {
 	if _, wErr := subSF.Write(ctx, []byte("blocked"), 0); wErr != syscall.EROFS {
 		t.Errorf("subSF.Write after hook downgrade = %v, want EROFS", wErr)
 	}
-	_ = subSF.Release(ctx)
+	releaseIgnoreErr(ctx, subSF)
 
 	// Downgrade to VCSMask revokes the promoted directory handle on stagingDir.
 	if _, err := SetHubShare(sockPath, "repo", nil, &vcsMask, true); err != nil {
@@ -3863,11 +4243,11 @@ func TestRH1LinkAndDirectoryRenameHandlePromotion(t *testing.T) {
 
 	exErr := repoRoot.Rename(ctx, "exch_plain", gitNode, "exch_vcs", unix.RENAME_EXCHANGE)
 	if exErr == syscall.EINVAL || exErr == syscall.ENOSYS {
-		_ = exchSF.Release(ctx)
+		releaseIgnoreErr(ctx, exchSF)
 		t.Skipf("RENAME_EXCHANGE unsupported on filesystem: %v", exErr)
 	}
 	if exErr != 0 {
-		_ = exchSF.Release(ctx)
+		releaseIgnoreErr(ctx, exchSF)
 		t.Fatalf("Rename(RENAME_EXCHANGE): %v", exErr)
 	}
 	if _, err := SetHubShare(sockPath, "repo", nil, &vcsMask, false); err == nil {
@@ -3879,7 +4259,7 @@ func TestRH1LinkAndDirectoryRenameHandlePromotion(t *testing.T) {
 	if _, wErr := exchSF.Write(ctx, []byte("blocked"), 0); wErr != syscall.ESTALE {
 		t.Errorf("exchSF.Write after mask downgrade = %v, want ESTALE", wErr)
 	}
-	_ = exchSF.Release(ctx)
+	releaseIgnoreErr(ctx, exchSF)
 
 	// 4. Concurrent Open/Create and directory Rename under -race.
 	if _, err := SetHubShare(sockPath, "repo", nil, &vcsHooks, true); err != nil {
@@ -3898,20 +4278,21 @@ func TestRH1LinkAndDirectoryRenameHandlePromotion(t *testing.T) {
 			var ce fuse.EntryOut
 			_, fh, _, cErr := raceNode.Create(ctx, fmt.Sprintf("f%d.txt", i), syscall.O_RDWR, 0o644, &ce)
 			if cErr == 0 && fh != nil {
-				_ = fh.(*safeFile).Release(ctx)
+				releaseIgnoreErr(ctx, fh.(*safeFile))
 			}
 		}
 	}()
 	go func() {
 		defer wg.Done()
+		// Race probe ignores rename errno while concurrent Create runs.
 		_ = repoRoot.Rename(ctx, "racedir", gitNode, "racedir_in_git", 0)
 	}()
 	wg.Wait()
 }
 
-// TestRM1WorktreeConfigAndSubmoduleNamesAndMkdirVCSAllow checks Git worktree and submodule config
+// TestWorktreeConfigAndSubmoduleNamesAndMkdirVCSAllow checks Git worktree and submodule config
 // protection, Mkdir under VCSAllow, single-file Setattr nlink checks, and non-blocking FIFO opens.
-func TestRM1WorktreeConfigAndSubmoduleNamesAndMkdirVCSAllow(t *testing.T) {
+func TestWorktreeConfigAndSubmoduleNamesAndMkdirVCSAllow(t *testing.T) {
 	// 1. Table-driven checks of .git/config.worktree and modules/worktrees named refs/logs/objects.
 	cases := []struct {
 		rel  string
@@ -3949,6 +4330,11 @@ func TestRM1WorktreeConfigAndSubmoduleNamesAndMkdirVCSAllow(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(repoDir, ".git", "refs", "heads"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	for _, existingAdmin := range []string{".bzr", ".sl"} {
+		if err := os.MkdirAll(filepath.Join(repoDir, existingAdmin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.MkdirAll(filepath.Join(repoDir, "sub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -3964,13 +4350,11 @@ func TestRM1WorktreeConfigAndSubmoduleNamesAndMkdirVCSAllow(t *testing.T) {
 		t.Fatalf("NewWorkspaceHubWithOptions: %v", err)
 	}
 	defer hub.CloseAll()
-	_ = fs.NewNodeFS(hub, &fs.Options{})
+	initTestNodeFS(hub)
 
 	slot := hub.slots["repo"]
-	var sySt syscall.Stat_t
-	_ = syscall.Stat(repoDir, &sySt)
-	repoRoot := buildRootFilteredNode(repoDir, slot.root, sySt, slot)
-	fs.NewNodeFS(repoRoot, &fs.Options{})
+	repoRoot := buildRootFilteredNode(slot.root, slot)
+	initTestNodeFS(repoRoot)
 
 	var eOut fuse.EntryOut
 	subIno, errNo := repoRoot.Lookup(ctx, "sub", &eOut)
@@ -3986,6 +4370,20 @@ func TestRM1WorktreeConfigAndSubmoduleNamesAndMkdirVCSAllow(t *testing.T) {
 		}
 		if _, mErr := subNode.Mkdir(ctx, adminName, 0o755, &eOut); mErr != syscall.EPERM {
 			t.Errorf("subNode.Mkdir(%q) under VCSAllow = %v, want EPERM", adminName, mErr)
+		}
+		if uErr := repoRoot.Unlink(ctx, adminName); uErr != syscall.EPERM {
+			t.Errorf("repoRoot.Unlink(%q) under VCSAllow = %v, want EPERM", adminName, uErr)
+		}
+		if rErr := repoRoot.Rmdir(ctx, adminName); rErr != syscall.EPERM {
+			t.Errorf("repoRoot.Rmdir(%q) under VCSAllow = %v, want EPERM", adminName, rErr)
+		}
+		if rnErr := repoRoot.Rename(ctx, adminName, repoRoot, adminName+"-bak", 0); rnErr != syscall.EPERM {
+			t.Errorf("repoRoot.Rename(%q) under VCSAllow = %v, want EPERM", adminName, rnErr)
+		}
+	}
+	for _, existingAdmin := range []string{".bzr", ".sl"} {
+		if _, lErr := repoRoot.Lookup(ctx, existingAdmin, &eOut); lErr != 0 {
+			t.Errorf("Lookup(%q) under VCSAllow = %v, want 0", existingAdmin, lErr)
 		}
 	}
 	if _, mErr := subNode.Mkdir(ctx, "allowed_dir", 0o755, &eOut); mErr != 0 {
@@ -4006,7 +4404,9 @@ func TestRM1WorktreeConfigAndSubmoduleNamesAndMkdirVCSAllow(t *testing.T) {
 	if sErr := fNode.Setattr(ctx, nil, &setIn, &aOut); sErr != syscall.EPERM {
 		t.Errorf("fileShareNode.Setattr with Nlink=2 = %v, want EPERM", sErr)
 	}
-	_ = os.Remove(hardPeer)
+	if err := os.Remove(hardPeer); err != nil {
+		t.Fatal(err)
+	}
 	if sErr := fNode.Setattr(ctx, nil, &setIn, &aOut); sErr != 0 {
 		t.Errorf("fileShareNode.Setattr with Nlink=1 = %v, want 0", sErr)
 	}
@@ -4082,7 +4482,7 @@ func TestHubAbsolutePathDataDirFallbackAndNilHub(t *testing.T) {
 	// ServeControlSocket rejects nil hub cleanly without creating a socket.
 	nilSock := filepath.Join(base, "nil.sock")
 	if ln, err := ServeControlSocket(nilSock, nil); err == nil {
-		_ = ln.Close()
+		closeIgnoreErr(ln)
 		t.Fatal("expected ServeControlSocket with nil hub to fail")
 	}
 	if _, err := os.Lstat(nilSock); !os.IsNotExist(err) {
@@ -4090,12 +4490,12 @@ func TestHubAbsolutePathDataDirFallbackAndNilHub(t *testing.T) {
 	}
 
 	// buildRootFilteredNode tolerates nil slot without panicking.
-	pr, st, err := newPinnedRoot(repoDir)
+	pr, _, err := newPinnedRoot(repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pr.Close()
-	nilSlotRoot := buildRootFilteredNode(repoDir, pr, st, nil)
+	nilSlotRoot := buildRootFilteredNode(pr, nil)
 	if nilSlotRoot == nil || !nilSlotRoot.isRoot {
 		t.Errorf("buildRootFilteredNode with nil slot returned unexpected root: %+v", nilSlotRoot)
 	}
@@ -4114,32 +4514,53 @@ func TestNestedSubmoduleAndNonColocatedJJProtection(t *testing.T) {
 		{".git/modules/vendor/refs/commondir", true},
 		{".git/modules/vendor/refs/gitdir", true},
 		{".git/modules/logs/refs/config", true},
+		{".git/modules/refs/heads/config", true},
+		{".git/modules/a/refs/heads/config.worktree", true},
+		{".git/modules/objects/00/commondir", true},
+		{".git/modules/a/objects/00/gitdir", true},
+		{".git/modules/a/objects/info/config", true},
+		{".git/modules/logs/refs/heads/config", true},
 		// Files directly under refs/, logs/, or objects/ stay protected.
 		{".git/refs/config", true},
 		{".git/logs/config", true},
 		{".git/objects/config", true},
 		// Actual Git data subpaths remain writable for branches and objects.
 		{".git/refs/heads/config", false},
+		{".git/refs/heads/config.worktree", false},
 		{".git/refs/tags/config", false},
+		{".git/refs/tags/commondir", false},
 		{".git/refs/remotes/origin/config", false},
 		{".git/refs/notes/config", false},
 		{".git/refs/replace/config", false},
 		{".git/refs/bisect/config", false},
 		{".git/logs/refs/heads/config", false},
+		{".git/logs/refs/heads/gitdir", false},
+		{"subrepo/.git/refs/heads/config", false},
+		{"subrepo/.git/logs/refs/heads/config", false},
 		// Config files inside objects/ or submodule refs/ stay protected.
+		{".git/objects/00/config", true},
 		{".git/objects/pack/config", true},
 		{".git/objects/info/config", true},
 		{".git/objects/ab/config", true},
 		{".git/modules/vendor/refs/heads/config", true},
-		// Non-colocated Jujutsu Git metadata under .jj/repo/store/git/ must stay protected.
+		// Non-colocated Jujutsu Git metadata and git_target pointer stay protected.
+		{".jj/repo/store/git_target", true},
+		{".jj/repo/store/GIT_TARGET", true},
 		{".jj/repo/store/git/config", true},
 		{".jj/repo/store/git/config.worktree", true},
 		{".jj/repo/store/git/commondir", true},
 		{".jj/repo/store/git/gitdir", true},
 		{".jj/repo/store/git/hooks/pre-commit", true},
 		{".jj/repo/store/git/modules/vendor/refs/config", true},
+		{".jj/repo/store/git/modules/refs/heads/config", true},
+		{".jj/repo/store/git/modules/git/refs/heads/commondir", true},
+		{".jj/repo/store/git/modules/a/objects/info/gitdir", true},
 		{".jj/repo/store/git/refs/heads/config", false},
+		{".jj/repo/store/git/logs/refs/heads/config", false},
 		{".jj/repo/op_store/config", false},
+		{".jj/repo/op_heads/git_target", false},
+		{".jj/working_copy/git_target", false},
+		{"git_target", false},
 		// A nested .jj directory under Git refs must reset Git state.
 		{".git/refs/heads/x/.jj/config", true},
 	}
@@ -4149,7 +4570,12 @@ func TestNestedSubmoduleAndNonColocatedJJProtection(t *testing.T) {
 		}
 	}
 
-	// Verify filteredNode enforces EPERM on nested submodule and non-colocated .jj Git configs.
+	hidden := buildHiddenSet(defaultHiddenEntries())
+	if sErr := validateSymlinkTargetForPolicy("", "bad-jj-target", ".jj/repo/store/git_target", hidden, config.VCSAllow); sErr != syscall.EPERM {
+		t.Errorf("validateSymlinkTargetForPolicy(.jj/repo/store/git_target) = %v, want EPERM", sErr)
+	}
+
+	// Verify filteredNode enforces EPERM on nested submodule configs, non-colocated .jj Git configs, and .jj git_target.
 	ctx := context.Background()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -4166,8 +4592,18 @@ func TestNestedSubmoduleAndNonColocatedJJProtection(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_ = os.WriteFile(filepath.Join(repoDir, ".git", "modules", "vendor", "refs", "config"), []byte("[core]\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir, ".jj", "repo", "store", "git", "config.worktree"), []byte("[core]\n"), 0o644)
+	for _, wf := range []struct {
+		path string
+		data string
+	}{
+		{filepath.Join(repoDir, ".git", "modules", "vendor", "refs", "config"), "[core]\n"},
+		{filepath.Join(repoDir, ".jj", "repo", "store", "git", "config.worktree"), "[core]\n"},
+		{filepath.Join(repoDir, ".jj", "repo", "store", "git_target"), "../../../.git\n"},
+	} {
+		if err := os.WriteFile(wf.path, []byte(wf.data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	hub, err := NewWorkspaceHubWithOptions([]HubShareConfig{
 		{GuestName: "repo", HostPath: repoDir, ReadOnly: false, VCSPolicy: config.VCSAllow},
@@ -4178,12 +4614,10 @@ func TestNestedSubmoduleAndNonColocatedJJProtection(t *testing.T) {
 	defer hub.CloseAll()
 
 	slot := hub.slots["repo"]
-	var sySt syscall.Stat_t
-	_ = syscall.Stat(repoDir, &sySt)
-	repoRoot := buildRootFilteredNode(repoDir, slot.root, sySt, slot)
-	_ = fs.NewNodeFS(repoRoot, &fs.Options{})
+	repoRoot := buildRootFilteredNode(slot.root, slot)
+	initTestNodeFS(repoRoot)
 
-	lookupAttach := func(parent *filteredNode, parts ...string) *filteredNode {
+	lookupAttach := func(parent *filteredNode, parts ...string) (*filteredNode, fuse.EntryOut) {
 		t.Helper()
 		cur := parent
 		var eOut fuse.EntryOut
@@ -4195,17 +4629,38 @@ func TestNestedSubmoduleAndNonColocatedJJProtection(t *testing.T) {
 			cur.AddChild(p, ino, true)
 			cur = ino.Operations().(*filteredNode)
 		}
-		return cur
+		return cur, eOut
 	}
 
 	for _, parts := range [][]string{
 		{".git", "modules", "vendor", "refs", "config"},
 		{".jj", "repo", "store", "git", "config.worktree"},
+		{".jj", "repo", "store", "git_target"},
 	} {
-		node := lookupAttach(repoRoot, parts...)
+		node, eOut := lookupAttach(repoRoot, parts...)
+		if eOut.Mode&0o222 != 0 {
+			t.Errorf("Lookup(%v) mode kept write bits: %o", parts, eOut.Mode)
+		}
 		if _, _, oErr := node.Open(ctx, syscall.O_RDWR); oErr != syscall.EPERM {
 			t.Errorf("Open(%v, O_RDWR) = %v, want EPERM", parts, oErr)
 		}
+		var aOut fuse.AttrOut
+		setIn := fuse.SetAttrIn{}
+		setIn.Valid = fuse.FATTR_SIZE
+		setIn.Size = 0
+		if sErr := node.Setattr(ctx, nil, &setIn, &aOut); sErr != syscall.EPERM {
+			t.Errorf("Setattr(%v) = %v, want EPERM", parts, sErr)
+		}
+		if xErr := node.Setxattr(ctx, "user.tag", []byte("1"), 0); xErr != syscall.EPERM {
+			t.Errorf("Setxattr(%v) = %v, want EPERM", parts, xErr)
+		}
+		if rxErr := node.Removexattr(ctx, "user.tag"); rxErr != syscall.EPERM {
+			t.Errorf("Removexattr(%v) = %v, want EPERM", parts, rxErr)
+		}
+	}
+	storeNode, _ := lookupAttach(repoRoot, ".jj", "repo", "store")
+	if uErr := storeNode.Unlink(ctx, "git_target"); uErr != syscall.EPERM {
+		t.Errorf("Unlink(.jj/repo/store/git_target) = %v, want EPERM", uErr)
 	}
 }
 
@@ -4231,8 +4686,10 @@ func TestFilteredDirConcurrentReaddirentNoPanic(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for k := 0; k < 40; k++ {
+					// Race probe ignores directory errno under concurrent seek and read.
 					_, _ = d.Readdirent(ctx)
 					if k%10 == 0 {
+						// Race probe ignores seek errno under concurrent directory reads.
 						_ = d.Seekdir(ctx, 0)
 					}
 				}
@@ -4260,10 +4717,20 @@ func TestSetShareMutationSerializationAndFailedRenameLinkNoPromote(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	_ = os.WriteFile(filepath.Join(repoDir, "normal.txt"), []byte("normal\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(repoDir, "mut.txt"), []byte("mut\n"), 0o644)
-	_ = os.WriteFile(singleFile, []byte("solo\n"), 0o600)
+	for _, wf := range []struct {
+		path string
+		data string
+		mode os.FileMode
+	}{
+		{filepath.Join(repoDir, "normal.txt"), "normal\n", 0o644},
+		{filepath.Join(repoDir, ".git", "HEAD"), "ref: refs/heads/main\n", 0o644},
+		{filepath.Join(repoDir, "mut.txt"), "mut\n", 0o644},
+		{singleFile, "solo\n", 0o600},
+	} {
+		if err := os.WriteFile(wf.path, []byte(wf.data), wf.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	hub, err := NewWorkspaceHubWithOptions([]HubShareConfig{
 		{GuestName: "repo", HostPath: repoDir, ReadOnly: false, VCSPolicy: config.VCSAllow},
@@ -4275,10 +4742,8 @@ func TestSetShareMutationSerializationAndFailedRenameLinkNoPromote(t *testing.T)
 	defer hub.CloseAll()
 
 	slot := hub.slots["repo"]
-	var sySt syscall.Stat_t
-	_ = syscall.Stat(repoDir, &sySt)
-	repoRoot := buildRootFilteredNode(repoDir, slot.root, sySt, slot)
-	_ = fs.NewNodeFS(repoRoot, &fs.Options{})
+	repoRoot := buildRootFilteredNode(slot.root, slot)
+	initTestNodeFS(repoRoot)
 
 	var eOut fuse.EntryOut
 	normIno, lErr := repoRoot.Lookup(ctx, "normal.txt", &eOut)
@@ -4316,17 +4781,23 @@ func TestSetShareMutationSerializationAndFailedRenameLinkNoPromote(t *testing.T)
 	if _, wErr := sf.Write(ctx, []byte("still-ok\n"), 0); wErr != 0 {
 		t.Errorf("sf.Write after VCSMask downgrade = %v, want 0", wErr)
 	}
-	_ = sf.Release(ctx)
+	mustRelease(t, ctx, sf)
 
 	// 2. Failed Link onto existing destination inside .git/hooks must not promote open handle.
 	vcsHooks := config.VCSAllowHooks
 	if _, err := hub.setShare("repo", nil, &vcsHooks, true); err != nil {
 		t.Fatal(err)
 	}
-	gitIno2, _ := repoRoot.Lookup(ctx, ".git", &eOut)
+	gitIno2, g2Err := repoRoot.Lookup(ctx, ".git", &eOut)
+	if g2Err != 0 {
+		t.Fatalf("Lookup(.git): %v", g2Err)
+	}
 	repoRoot.AddChild(".git", gitIno2, true)
 	gitNode2 := gitIno2.Operations().(*filteredNode)
-	headIno, _ := gitNode2.Lookup(ctx, "HEAD", &eOut)
+	headIno, hErr := gitNode2.Lookup(ctx, "HEAD", &eOut)
+	if hErr != 0 {
+		t.Fatalf("Lookup(.git/HEAD): %v", hErr)
+	}
 	gitNode2.AddChild("HEAD", headIno, true)
 	headNode := headIno.Operations().(*filteredNode)
 	headFH, _, oErr := headNode.Open(ctx, syscall.O_RDWR)
@@ -4340,10 +4811,13 @@ func TestSetShareMutationSerializationAndFailedRenameLinkNoPromote(t *testing.T)
 	if headSF.isHook.Load() {
 		t.Error("failed Link spuriously set isHook on .git/HEAD handle")
 	}
-	_ = headSF.Release(ctx)
+	mustRelease(t, ctx, headSF)
 
 	// 3. Concurrent setShare vs filteredNode and fileShareNode mutations under -race.
-	mutIno, _ := repoRoot.Lookup(ctx, "mut.txt", &eOut)
+	mutIno, mErr := repoRoot.Lookup(ctx, "mut.txt", &eOut)
+	if mErr != 0 {
+		t.Fatalf("Lookup(mut.txt): %v", mErr)
+	}
 	repoRoot.AddChild("mut.txt", mutIno, true)
 	mutNode := mutIno.Operations().(*filteredNode)
 	fileSlot := hub.slots["solo.txt"]
@@ -4356,10 +4830,14 @@ func TestSetShareMutationSerializationAndFailedRenameLinkNoPromote(t *testing.T)
 		roTrue, roFalse := true, false
 		for i := 0; i < 30; i++ {
 			if i%2 == 0 {
+				// Race probe ignores mode toggle errors during concurrent mutations.
 				_, _ = hub.setShare("repo", &roTrue, nil, true)
+				// Race probe ignores mode toggle errors during concurrent mutations.
 				_, _ = hub.setShare("solo.txt", &roTrue, nil, true)
 			} else {
+				// Race probe ignores mode toggle errors during concurrent mutations.
 				_, _ = hub.setShare("repo", &roFalse, nil, true)
+				// Race probe ignores mode toggle errors during concurrent mutations.
 				_, _ = hub.setShare("solo.txt", &roFalse, nil, true)
 			}
 		}
@@ -4371,10 +4849,15 @@ func TestSetShareMutationSerializationAndFailedRenameLinkNoPromote(t *testing.T)
 		setIn.Valid = fuse.FATTR_MODE
 		setIn.Mode = 0o644
 		for i := 0; i < 30; i++ {
+			// Race probe ignores EROFS returned while setShare toggles read-only mode.
 			_ = mutNode.Setattr(ctx, nil, &setIn, &aOut)
+			// Race probe ignores EROFS or EOPNOTSUPP while setShare toggles read-only mode.
 			_ = mutNode.Setxattr(ctx, "user.race", []byte("1"), 0)
+			// Race probe ignores EROFS or ENODATA while setShare toggles read-only mode.
 			_ = mutNode.Removexattr(ctx, "user.race")
+			// Race probe ignores ENOENT or EROFS on nonexistent path unlink.
 			_ = repoRoot.Unlink(ctx, fmt.Sprintf("nonexistent-%d", i))
+			// Race probe ignores ENOENT or EROFS on nonexistent path rmdir.
 			_ = repoRoot.Rmdir(ctx, fmt.Sprintf("nonexistent-dir-%d", i))
 		}
 	}()
@@ -4385,11 +4868,14 @@ func TestSetShareMutationSerializationAndFailedRenameLinkNoPromote(t *testing.T)
 		setIn.Valid = fuse.FATTR_MODE
 		setIn.Mode = 0o600
 		for i := 0; i < 30; i++ {
+			// Race probe ignores EROFS returned while setShare toggles read-only mode.
 			_ = fNode.Setattr(ctx, nil, &setIn, &aOut)
+			// Race probe ignores EROFS or EOPNOTSUPP while setShare toggles read-only mode.
 			_ = fNode.Setxattr(ctx, "user.race", []byte("1"), 0)
+			// Race probe ignores EROFS or ENODATA while setShare toggles read-only mode.
 			_ = fNode.Removexattr(ctx, "user.race")
 			if fh, _, oErr := fNode.Open(ctx, syscall.O_RDWR); oErr == 0 && fh != nil {
-				_ = fh.(*safeFile).Release(ctx)
+				releaseIgnoreErr(ctx, fh.(*safeFile))
 			}
 		}
 	}()
@@ -4420,7 +4906,7 @@ func TestCreateReadOnlyOpenAndRead(t *testing.T) {
 	if res != nil && res.Size() != 0 {
 		t.Errorf("Read size on empty new file = %d, want 0", res.Size())
 	}
-	_ = sf.Release(ctx)
+	mustRelease(t, ctx, sf)
 
 	// Opening an existing file via Create(O_CREAT|O_RDONLY) reads its contents cleanly.
 	if err := os.WriteFile(filepath.Join(srcDir, "exist-ro.txt"), []byte("hello-ro"), 0o644); err != nil {
@@ -4438,11 +4924,14 @@ func TestCreateReadOnlyOpenAndRead(t *testing.T) {
 	if rErr != 0 {
 		t.Fatalf("Read on O_CREAT|O_RDONLY existing file = %v, want 0", rErr)
 	}
-	data, _ := res2.Bytes(buf)
+	data, st := res2.Bytes(buf)
+	if st != fuse.OK {
+		t.Fatalf("read result Bytes failed: %v", st)
+	}
 	if string(data) != "hello-ro" {
 		t.Errorf("Read data = %q, want %q", string(data), "hello-ro")
 	}
-	_ = sf2.Release(ctx)
+	mustRelease(t, ctx, sf2)
 }
 
 func TestInvalidateSlotKernelCacheLowercaseGitSubtree(t *testing.T) {
@@ -4459,7 +4948,9 @@ func TestInvalidateSlotKernelCacheLowercaseGitSubtree(t *testing.T) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(repoDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(repoDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	hub, err := NewWorkspaceHubWithOptions([]HubShareConfig{
 		{GuestName: "repo", HostPath: repoDir, ReadOnly: false, VCSPolicy: config.VCSAllow},
@@ -4468,7 +4959,7 @@ func TestInvalidateSlotKernelCacheLowercaseGitSubtree(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer hub.CloseAll()
-	_ = fs.NewNodeFS(hub, &fs.Options{})
+	initTestNodeFS(hub)
 
 	var eOut fuse.EntryOut
 	repoIno, lErr := hub.Lookup(ctx, "repo", &eOut)
@@ -4529,7 +5020,7 @@ func TestSetattrAndStatxOnUnlinkedAndTmpfileHandles(t *testing.T) {
 		t.Fatalf("Open(ephemeral.txt): %v", oErr)
 	}
 	sf := fh.(*safeFile)
-	defer sf.Release(ctx)
+	defer releaseIgnoreErr(ctx, sf)
 
 	// Unlink the file and detach its inode so path-based lookup would return ENOENT.
 	if uErr := root.Unlink(ctx, "ephemeral.txt"); uErr != 0 {
@@ -4552,9 +5043,9 @@ func TestSetattrAndStatxOnUnlinkedAndTmpfileHandles(t *testing.T) {
 	if sxErr := fNode.Statx(ctx, sf, 0, unix.STATX_BASIC_STATS, &sxOut); sxErr != 0 {
 		t.Errorf("Statx on unlinked open handle = %v, want 0", sxErr)
 	}
-	if sxOut.Statx.Size != 4 || sxOut.Statx.Uid != config.GuestUID || sxOut.Statx.Gid != config.GuestGID {
+	if sxOut.Size != 4 || sxOut.Uid != config.GuestUID || sxOut.Gid != config.GuestGID {
 		t.Errorf("Statx on unlinked handle = (size=%d uid=%d gid=%d), want (4, %d, %d)",
-			sxOut.Statx.Size, sxOut.Statx.Uid, sxOut.Statx.Gid, config.GuestUID, config.GuestGID)
+			sxOut.Size, sxOut.Uid, sxOut.Gid, config.GuestUID, config.GuestGID)
 	}
 
 	// Verify Setattr and Statx on O_TMPFILE handle when supported by underlying FS.
@@ -4566,7 +5057,7 @@ func TestSetattrAndStatxOnUnlinkedAndTmpfileHandles(t *testing.T) {
 		t.Fatalf("Tmpfile: %v", tErr)
 	}
 	tmpSF := tmpFH.(*safeFile)
-	defer tmpSF.Release(ctx)
+	defer releaseIgnoreErr(ctx, tmpSF)
 	tmpNode := tmpIno.Operations().(*filteredNode)
 
 	if _, wErr := tmpSF.Write(ctx, []byte("abcdef"), 0); wErr != 0 {
@@ -4576,8 +5067,8 @@ func TestSetattrAndStatxOnUnlinkedAndTmpfileHandles(t *testing.T) {
 	if sErr := tmpNode.Setattr(ctx, tmpSF, &truncIn, &aOut); sErr != 0 || aOut.Size != 3 {
 		t.Errorf("Setattr on O_TMPFILE handle = (%v, size=%d), want (0, 3)", sErr, aOut.Size)
 	}
-	if sxErr := tmpNode.Statx(ctx, tmpSF, 0, unix.STATX_BASIC_STATS, &sxOut); sxErr != 0 || sxOut.Statx.Size != 3 {
-		t.Errorf("Statx on O_TMPFILE handle = (%v, size=%d), want (0, 3)", sxErr, sxOut.Statx.Size)
+	if sxErr := tmpNode.Statx(ctx, tmpSF, 0, unix.STATX_BASIC_STATS, &sxOut); sxErr != 0 || sxOut.Size != 3 {
+		t.Errorf("Statx on O_TMPFILE handle = (%v, size=%d), want (0, 3)", sxErr, sxOut.Size)
 	}
 }
 
@@ -4610,7 +5101,7 @@ func TestFileShareNodeHardlinkHandleSetattrAndXattrRejection(t *testing.T) {
 		t.Fatalf("fileShareNode.Open(O_RDWR): %v", oErr)
 	}
 	sf := fh.(*safeFile)
-	defer sf.Release(ctx)
+	defer releaseIgnoreErr(ctx, sf)
 
 	// Add a second hard link on the host after open.
 	hardPeer := filepath.Join(base, "solo-peer.txt")
@@ -4632,8 +5123,10 @@ func TestFileShareNodeHardlinkHandleSetattrAndXattrRejection(t *testing.T) {
 		t.Errorf("fileShareNode.Removexattr with Nlink=2 = %v, want EPERM", xErr)
 	}
 
-	// Removing the extra link restores handle Setattr.
-	_ = os.Remove(hardPeer)
+	// Deleting the extra link restores handle Setattr.
+	if err := os.Remove(hardPeer); err != nil {
+		t.Fatal(err)
+	}
 	if sErr := fNode.Setattr(ctx, sf, &setIn, &aOut); sErr != 0 || aOut.Size != 2 {
 		t.Errorf("fileShareNode.Setattr via open handle with Nlink=1 = (%v, size=%d), want (0, 2)", sErr, aOut.Size)
 	}
@@ -4658,7 +5151,7 @@ func TestHubLookupRemoveRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer hub.CloseAll()
-	_ = fs.NewNodeFS(hub, &fs.Options{})
+	initTestNodeFS(hub)
 
 	for round := 0; round < 20; round++ {
 		if _, err := hub.addShare(HubShareConfig{
@@ -4680,12 +5173,16 @@ func TestHubLookupRemoveRace(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 20; i++ {
 				var out fuse.EntryOut
+				// Race probe ignores ENOENT returned during concurrent share removal.
 				_, _ = hub.Lookup(ctx, "repo", &out)
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			_ = hub.removeShare("repo", true)
+			// Race probe removes the share concurrently while lookups run.
+			if err := hub.removeShare("repo", true); err != nil {
+				t.Errorf("removeShare round %d: %v", round, err)
+			}
 		}()
 		wg.Wait()
 
@@ -4772,9 +5269,7 @@ func TestLaunchFilterDaemonExitZeroLargePayloadAndFIFOLogs(t *testing.T) {
 	}
 	go func() {
 		f, oErr := openDaemonStderrFile(fifoErr)
-		if f != nil {
-			_ = f.Close()
-		}
+		closeIgnoreErr(f)
 		fifoDone <- oErr
 	}()
 	select {
@@ -4784,49 +5279,6 @@ func TestLaunchFilterDaemonExitZeroLargePayloadAndFIFOLogs(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("openDaemonStderrFile blocked on FIFO")
-	}
-}
-
-func TestSubmoduleRefsAndObjectsConfigProtection(t *testing.T) {
-	protectedDirs := []string{
-		".git/modules/refs/heads",
-		".git/modules/a/refs/heads",
-		".git/modules/objects/00",
-		".git/modules/a/objects/00",
-		".git/modules/a/objects/info",
-		".git/modules/logs/refs/heads",
-		".git/objects/00",
-		".git/objects/info",
-		".git/objects/pack",
-		".jj/repo/store/git/modules/refs/heads",
-		".jj/repo/store/git/modules/git/refs/heads",
-		".jj/repo/store/git/modules/a/objects/info",
-	}
-	protectedNames := []string{"config", "config.worktree", "commondir", "gitdir"}
-	for _, dir := range protectedDirs {
-		for _, name := range protectedNames {
-			rel := dir + "/" + name
-			if !isProtectedVCSHookRelPath(rel) {
-				t.Errorf("isProtectedVCSHookRelPath(%q) = false, want true", rel)
-			}
-		}
-	}
-
-	allowedPaths := []string{
-		".git/refs/heads/config",
-		".git/refs/heads/config.worktree",
-		".git/refs/tags/commondir",
-		".git/logs/refs/heads/config",
-		".git/logs/refs/heads/gitdir",
-		".jj/repo/store/git/refs/heads/config",
-		".jj/repo/store/git/logs/refs/heads/config",
-		"subrepo/.git/refs/heads/config",
-		"subrepo/.git/logs/refs/heads/config",
-	}
-	for _, rel := range allowedPaths {
-		if isProtectedVCSHookRelPath(rel) {
-			t.Errorf("isProtectedVCSHookRelPath(%q) = true, want false", rel)
-		}
 	}
 }
 
@@ -4866,12 +5318,8 @@ func TestSetlkwRevokeAndSetShareRemoveShareNoDeadlock(t *testing.T) {
 	defer hub.CloseAll()
 
 	slot := hub.slots["proj"]
-	var dirSt syscall.Stat_t
-	if err := syscall.Stat(projDir, &dirSt); err != nil {
-		t.Fatal(err)
-	}
-	root := buildRootFilteredNode(projDir, slot.root, dirSt, slot)
-	_ = fs.NewNodeFS(root, &fs.Options{})
+	root := buildRootFilteredNode(slot.root, slot)
+	initTestNodeFS(root)
 
 	var eOut fuse.EntryOut
 	fileIno, errNo := root.Lookup(ctx, "locked.txt", &eOut)
@@ -4886,7 +5334,7 @@ func TestSetlkwRevokeAndSetShareRemoveShareNoDeadlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer holder.Close()
+	defer closeIgnoreErr(holder)
 	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Fatalf("Flock(LOCK_EX): %v", err)
 	}
@@ -4931,7 +5379,7 @@ func TestSetlkwRevokeAndSetShareRemoveShareNoDeadlock(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("sf1.Setlkw did not wake up after revoke")
 	}
-	_ = sf1.Release(ctx)
+	releaseIgnoreErr(ctx, sf1)
 
 	// Switch share back to rw, contend Setlkw again, then detach via removeShare(force=true).
 	roFalse := false
@@ -4969,15 +5417,15 @@ func TestSetlkwRevokeAndSetShareRemoveShareNoDeadlock(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("sf2.Setlkw did not wake up after detach")
 	}
-	_ = sf2.Release(ctx)
+	releaseIgnoreErr(ctx, sf2)
 
 	// Verify Setlkw wakes on context cancel and acquires once the holder unlocks.
 	if _, err := hub.addShare(HubShareConfig{GuestName: "proj", HostPath: projDir, ReadOnly: false, VCSPolicy: config.VCSMask}); err != nil {
 		t.Fatalf("re-add proj: %v", err)
 	}
 	slot2 := hub.slots["proj"]
-	root2 := buildRootFilteredNode(projDir, slot2.root, dirSt, slot2)
-	_ = fs.NewNodeFS(root2, &fs.Options{})
+	root2 := buildRootFilteredNode(slot2.root, slot2)
+	initTestNodeFS(root2)
 	fileIno2, errNo := root2.Lookup(ctx, "locked.txt", &eOut)
 	if errNo != 0 {
 		t.Fatalf("Lookup(locked.txt) #2: %v", errNo)
@@ -4988,7 +5436,7 @@ func TestSetlkwRevokeAndSetShareRemoveShareNoDeadlock(t *testing.T) {
 		t.Fatalf("Open(O_RDWR) #3: %v", errNo)
 	}
 	sf3 := fh3.(*safeFile)
-	defer sf3.Release(ctx)
+	defer releaseIgnoreErr(ctx, sf3)
 
 	cancelCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
 	defer cancel()
@@ -5011,5 +5459,480 @@ func TestSetlkwRevokeAndSetShareRemoveShareNoDeadlock(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("sf3.Setlkw did not acquire lock after holder unlocked")
+	}
+}
+
+func TestVCSAllowPointerFilesProtectionAndDowngrade(t *testing.T) {
+	ctx := context.Background()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(base, "data")
+	wtDir := filepath.Join(base, "worktree")
+	mainRepoDir := filepath.Join(base, "mainrepo")
+	for _, d := range []string{
+		dataDir,
+		wtDir,
+		filepath.Join(mainRepoDir, ".git"),
+		filepath.Join(mainRepoDir, "sub"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const wtGitContent = "gitdir: ../mainrepo/.git/worktrees/wt1\n"
+	const subGitContent = "gitdir: ../.git/modules/sub\n"
+	const fossilContent = "fossil-db-marker\n"
+	for _, wf := range []struct {
+		path string
+		data string
+	}{
+		{filepath.Join(wtDir, ".git"), wtGitContent},
+		{filepath.Join(wtDir, "src.txt"), "copy-payload\n"},
+		{filepath.Join(mainRepoDir, "sub", ".git"), subGitContent},
+		{filepath.Join(mainRepoDir, "_fossil_"), fossilContent},
+		{filepath.Join(mainRepoDir, "src.txt"), "copy-payload\n"},
+	} {
+		if err := os.WriteFile(wf.path, []byte(wf.data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hub, err := NewWorkspaceHubWithOptions([]HubShareConfig{
+		{GuestName: "wt", HostPath: wtDir, ReadOnly: false, VCSPolicy: config.VCSAllow},
+		{GuestName: "mainrepo", HostPath: mainRepoDir, ReadOnly: false, VCSPolicy: config.VCSAllow},
+	}, HubOptions{HomeReal: base, DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("NewWorkspaceHubWithOptions: %v", err)
+	}
+	defer hub.CloseAll()
+
+	sockPath := filepath.Join(base, "ws.sock")
+	ln, err := listenVerifiedUnixSocket(sockPath, hub)
+	if err != nil {
+		t.Fatalf("listenVerifiedUnixSocket: %v", err)
+	}
+	defer closeIgnoreErr(ln)
+
+	wtSlot := hub.slots["wt"]
+	wtRoot := buildRootFilteredNode(wtSlot.root, wtSlot)
+	initTestNodeFS(wtRoot)
+
+	mainSlot := hub.slots["mainrepo"]
+	mainRoot := buildRootFilteredNode(mainSlot.root, mainSlot)
+	initTestNodeFS(mainRoot)
+
+	lookupAttach := func(parent *filteredNode, parts ...string) (*fs.Inode, *filteredNode, fuse.EntryOut) {
+		t.Helper()
+		cur := parent
+		var lastIno *fs.Inode
+		var eOut fuse.EntryOut
+		for _, p := range parts {
+			ino, lErr := cur.Lookup(ctx, p, &eOut)
+			if lErr != 0 {
+				t.Fatalf("Lookup(%q): %v", p, lErr)
+			}
+			cur.AddChild(p, ino, true)
+			lastIno = ino
+			cur = ino.Operations().(*filteredNode)
+		}
+		return lastIno, cur, eOut
+	}
+
+	// Verify real .git directory stays writable under VCSAllow (needed for .git/index.lock and O_TMPFILE).
+	_, gitDirNode, gitDirOut := lookupAttach(mainRoot, ".git")
+	if gitDirOut.Mode&0o200 == 0 {
+		t.Errorf(".git directory lost owner write bit under VCSAllow: %o", gitDirOut.Mode)
+	}
+	var eTmp fuse.EntryOut
+	if _, tmpFH, _, tmpErr := gitDirNode.Tmpfile(ctx, syscall.O_RDWR, 0o600, &eTmp); tmpErr == 0 {
+		mustRelease(t, ctx, tmpFH.(fs.FileReleaser))
+	} else if tmpErr != syscall.EOPNOTSUPP && tmpErr != syscall.EISDIR {
+		t.Errorf("Tmpfile inside .git directory under VCSAllow = %v, want 0", tmpErr)
+	}
+
+	// Verify worktree .git file, submodule sub/.git file, and _fossil_ file are write-protected under VCSAllow.
+	pointerCases := []struct {
+		name     string
+		root     *filteredNode
+		parts    []string
+		hostFile string
+		wantData string
+	}{
+		{"worktree .git", wtRoot, []string{".git"}, filepath.Join(wtDir, ".git"), wtGitContent},
+		{"submodule sub/.git", mainRoot, []string{"sub", ".git"}, filepath.Join(mainRepoDir, "sub", ".git"), subGitContent},
+		{"_fossil_ file", mainRoot, []string{"_fossil_"}, filepath.Join(mainRepoDir, "_fossil_"), fossilContent},
+	}
+
+	for _, tc := range pointerCases {
+		_, srcNode, _ := lookupAttach(tc.root, "src.txt")
+		srcFH, _, srcOpenErr := srcNode.Open(ctx, syscall.O_RDONLY)
+		if srcOpenErr != 0 {
+			t.Fatalf("%s: Open(src.txt): %v", tc.name, srcOpenErr)
+		}
+		defer releaseIgnoreErr(ctx, srcFH.(fs.FileReleaser))
+
+		ptrIno, ptrNode, ptrOut := lookupAttach(tc.root, tc.parts...)
+		if ptrOut.Mode&0o222 != 0 {
+			t.Errorf("%s: Lookup mode kept write bits: %o", tc.name, ptrOut.Mode)
+		}
+		var gOut fuse.AttrOut
+		if gErr := ptrNode.Getattr(ctx, nil, &gOut); gErr != 0 || gOut.Mode&0o222 != 0 {
+			t.Errorf("%s: Getattr = (%v, mode=%o), want write bits masked", tc.name, gErr, gOut.Mode)
+		}
+		var sxOut fuse.StatxOut
+		if sxErr := ptrNode.Statx(ctx, nil, 0, unix.STATX_BASIC_STATS, &sxOut); sxErr != 0 || sxOut.Mode&0o222 != 0 {
+			t.Errorf("%s: Statx = (%v, mode=%o), want write bits masked", tc.name, sxErr, sxOut.Mode)
+		}
+		for _, wrFlags := range []uint32{syscall.O_WRONLY, syscall.O_RDWR, syscall.O_WRONLY | syscall.O_TRUNC} {
+			if _, _, oErr := ptrNode.Open(ctx, wrFlags); oErr != syscall.EPERM {
+				t.Errorf("%s: Open(flags=%#x) = %v, want EPERM", tc.name, wrFlags, oErr)
+			}
+		}
+
+		// Read-only open succeeds and masks write bits, while Setattr and CopyFileRange fail with EPERM.
+		roFH, _, roErr := ptrNode.Open(ctx, syscall.O_RDONLY)
+		if roErr != 0 {
+			t.Fatalf("%s: Open(O_RDONLY) = %v, want 0", tc.name, roErr)
+		}
+		roSF := roFH.(*safeFile)
+		if gErr := roSF.Getattr(ctx, &gOut); gErr != 0 || gOut.Mode&0o222 != 0 {
+			t.Errorf("%s: safeFile.Getattr = (%v, mode=%o), want write bits masked", tc.name, gErr, gOut.Mode)
+		}
+		if sxErr := roSF.Statx(ctx, 0, unix.STATX_BASIC_STATS, &sxOut); sxErr != 0 || sxOut.Mode&0o222 != 0 {
+			t.Errorf("%s: safeFile.Statx = (%v, mode=%o), want write bits masked", tc.name, sxErr, sxOut.Mode)
+		}
+		setIn := fuse.SetAttrIn{}
+		setIn.Valid = fuse.FATTR_SIZE
+		setIn.Size = 0
+		if sErr := ptrNode.Setattr(ctx, nil, &setIn, &gOut); sErr != syscall.EPERM {
+			t.Errorf("%s: Setattr(nil handle) = %v, want EPERM", tc.name, sErr)
+		}
+		if sErr := ptrNode.Setattr(ctx, roSF, &setIn, &gOut); sErr != syscall.EPERM {
+			t.Errorf("%s: Setattr(ro handle) = %v, want EPERM", tc.name, sErr)
+		}
+		if xErr := ptrNode.Setxattr(ctx, "user.tag", []byte("x"), 0); xErr != syscall.EPERM {
+			t.Errorf("%s: Setxattr = %v, want EPERM", tc.name, xErr)
+		}
+		if rxErr := ptrNode.Removexattr(ctx, "user.tag"); rxErr != syscall.EPERM {
+			t.Errorf("%s: Removexattr = %v, want EPERM", tc.name, rxErr)
+		}
+		if _, cErr := tc.root.CopyFileRange(ctx, srcFH, 0, ptrIno, roSF, 0, 4, 0); cErr != syscall.EPERM {
+			t.Errorf("%s: CopyFileRange = %v, want EPERM", tc.name, cErr)
+		}
+		var lkOut fuse.EntryOut
+		if _, lkErr := tc.root.Link(ctx, ptrNode, "hardlink-bypass", &lkOut); lkErr != syscall.EPERM {
+			t.Errorf("%s: Link to plain name = %v, want EPERM", tc.name, lkErr)
+		}
+		mustRelease(t, ctx, roSF)
+
+		got, rErr := os.ReadFile(tc.hostFile)
+		if rErr != nil || string(got) != tc.wantData {
+			t.Errorf("%s: host content mutated to (%q, %v), want %q", tc.name, string(got), rErr, tc.wantData)
+		}
+	}
+
+	// Verify VCSAllowHooks -> VCSAllow downgrade blocks without force and revokes open writable FDs on sub/.git and _fossil_.
+	vcsHooks := config.VCSAllowHooks
+	vcsAllow := config.VCSAllow
+	if _, err := SetHubShare(sockPath, "mainrepo", nil, &vcsHooks, true); err != nil {
+		t.Fatalf("SetHubShare(VCSAllowHooks): %v", err)
+	}
+	_, subGitNode, _ := lookupAttach(mainRoot, "sub", ".git")
+	_, fossilNode, _ := lookupAttach(mainRoot, "_fossil_")
+
+	subFH, _, sErr := subGitNode.Open(ctx, syscall.O_RDWR)
+	if sErr != 0 {
+		t.Fatalf("Open(sub/.git, O_RDWR) under VCSAllowHooks: %v", sErr)
+	}
+	subSF := subFH.(*safeFile)
+	defer releaseIgnoreErr(ctx, subSF)
+
+	fossilFH, _, fErr := fossilNode.Open(ctx, syscall.O_RDWR)
+	if fErr != 0 {
+		t.Fatalf("Open(_fossil_, O_RDWR) under VCSAllowHooks: %v", fErr)
+	}
+	fossilSF := fossilFH.(*safeFile)
+	defer releaseIgnoreErr(ctx, fossilSF)
+
+	if !subSF.isHook.Load() || !fossilSF.isHook.Load() {
+		t.Fatalf("expected isHook=true on pointer file handles (sub=%v fossil=%v)", subSF.isHook.Load(), fossilSF.isHook.Load())
+	}
+	if _, err := SetHubShare(sockPath, "mainrepo", nil, &vcsAllow, false); err == nil || !strings.Contains(err.Error(), "2 open writable file handles") {
+		t.Fatalf("SetHubShare(VCSAllow, force=false) = %v, want 2 open writable file handles error", err)
+	}
+	if _, err := SetHubShare(sockPath, "mainrepo", nil, &vcsAllow, true); err != nil {
+		t.Fatalf("SetHubShare(VCSAllow, force=true): %v", err)
+	}
+	if _, wErr := subSF.Write(ctx, []byte("evil"), 0); wErr != syscall.EROFS {
+		t.Errorf("sub/.git Write after downgrade = %v, want EROFS", wErr)
+	}
+	if _, wErr := fossilSF.Write(ctx, []byte("evil"), 0); wErr != syscall.EROFS {
+		t.Errorf("_fossil_ Write after downgrade = %v, want EROFS", wErr)
+	}
+}
+
+func TestFilteredNodeBoundaryErrorsAndWalkLimits(t *testing.T) {
+	ctx := context.Background()
+	srcDir, root := newTestFilteredRoot(t)
+	if err := os.MkdirAll(filepath.Join(srcDir, "adir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "existing.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// openRegularViaOPath edge errors: nil root (EIO), directory (EISDIR), O_DIRECTORY on file (ENOTDIR).
+	if _, _, e := openRegularViaOPath(nil, "existing.txt", syscall.O_RDONLY, true, false); e != syscall.EIO {
+		t.Errorf("openRegularViaOPath(nil root) = %v, want EIO", e)
+	}
+	if _, _, e := openRegularViaOPath(root.root, "adir", syscall.O_RDONLY, true, false); e != syscall.EISDIR {
+		t.Errorf("openRegularViaOPath(dir) = %v, want EISDIR", e)
+	}
+	if _, _, e := openRegularViaOPath(root.root, "existing.txt", syscall.O_RDONLY|syscall.O_DIRECTORY, true, false); e != syscall.ENOTDIR {
+		t.Errorf("openRegularViaOPath(O_DIRECTORY on file) = %v, want ENOTDIR", e)
+	}
+
+	// filteredNode.Create error paths: O_EXCL on existing file -> EEXIST, Create onto directory -> EISDIR.
+	var eOut fuse.EntryOut
+	if _, _, _, e := root.Create(ctx, "existing.txt", syscall.O_CREAT|syscall.O_EXCL|syscall.O_RDWR, 0o644, &eOut); e != syscall.EEXIST {
+		t.Errorf("Create(existing.txt, O_EXCL) = %v, want EEXIST", e)
+	}
+	if _, _, _, e := root.Create(ctx, "adir", syscall.O_CREAT|syscall.O_RDWR, 0o644, &eOut); e != syscall.EISDIR {
+		t.Errorf("Create(adir) = %v, want EISDIR", e)
+	}
+
+	// filteredNode.Link targeting a directory returns EPERM.
+	dirIno, lErr := root.Lookup(ctx, "adir", &eOut)
+	if lErr != 0 {
+		t.Fatalf("Lookup(adir): %v", lErr)
+	}
+	root.AddChild("adir", dirIno, true)
+	if _, e := root.Link(ctx, dirIno.Operations().(*filteredNode), "dir-hardlink", &eOut); e != syscall.EPERM {
+		t.Errorf("Link(directory) = %v, want EPERM", e)
+	}
+
+	// walkMovedDir returns EPERM when depth exceeds maxRenameWalkDepth or entries exceed maxRenameWalkEntries.
+	dirFD, err := unix.Open(srcDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFD(dirFD)
+
+	var targets []movedHandleTarget
+	visited := 0
+	if e := walkMovedDir(dirFD, "a", "b", maxRenameWalkDepth+1, &visited, root.hidden, config.VCSMask, &targets); e != syscall.EPERM {
+		t.Errorf("walkMovedDir(depth > max) = %v, want EPERM", e)
+	}
+	visited = maxRenameWalkEntries
+	if e := walkMovedDir(dirFD, "a", "b", 1, &visited, root.hidden, config.VCSMask, &targets); e != syscall.EPERM {
+		t.Errorf("walkMovedDir(visited > max) = %v, want EPERM", e)
+	}
+}
+
+func TestHubSocketClientErrorsStaleUnlinkAndSubtreeRemoval(t *testing.T) {
+	ctx := context.Background()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(base, "data")
+	projDir := filepath.Join(base, "proj")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(projDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "sub", "item.txt"), []byte("data\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. removeShare invalidates nested child inodes and detaches the share cleanly.
+	hub, err := NewWorkspaceHubWithOptions([]HubShareConfig{
+		{GuestName: "proj", HostPath: projDir, ReadOnly: false, VCSPolicy: config.VCSMask},
+	}, HubOptions{HomeReal: base, DataDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.CloseAll()
+	initTestNodeFS(hub)
+
+	var eOut fuse.EntryOut
+	projIno, lErr := hub.Lookup(ctx, "proj", &eOut)
+	if lErr != 0 {
+		t.Fatalf("hub.Lookup(proj): %v", lErr)
+	}
+	projNode := projIno.Operations().(*filteredNode)
+	subIno, lErr := projNode.Lookup(ctx, "sub", &eOut)
+	if lErr != 0 {
+		t.Fatalf("projNode.Lookup(sub): %v", lErr)
+	}
+	projNode.AddChild("sub", subIno, true)
+	subNode := subIno.Operations().(*filteredNode)
+	itemIno, lErr := subNode.Lookup(ctx, "item.txt", &eOut)
+	if lErr != 0 {
+		t.Fatalf("subNode.Lookup(item.txt): %v", lErr)
+	}
+	subNode.AddChild("item.txt", itemIno, true)
+	itemFH, _, oErr := itemIno.Operations().(*filteredNode).Open(ctx, syscall.O_RDWR)
+	if oErr != 0 {
+		t.Fatalf("Open(item.txt): %v", oErr)
+	}
+	itemSF := itemFH.(*safeFile)
+	defer releaseIgnoreErr(ctx, itemSF)
+
+	if err := hub.removeShare("proj", true); err != nil {
+		t.Fatalf("hub.removeShare(proj): %v", err)
+	}
+	if len(projIno.Children()) != 0 {
+		t.Errorf("expected projIno children cleared after removeShare, got %d", len(projIno.Children()))
+	}
+	if hub.GetChild("proj") != nil {
+		t.Error("expected hub child proj detached after removeShare")
+	}
+	if _, wErr := itemSF.Write(ctx, []byte("x"), 0); wErr != syscall.ESTALE {
+		t.Errorf("itemSF.Write after removeShare = %v, want ESTALE", wErr)
+	}
+
+	// 2. StartHubSubprocessWithOptions rejects an initial share list exceeding maxHubControlBytes.
+	var hugeInitial []HubShareConfig
+	for i := 0; i < 600; i++ {
+		hugeInitial = append(hugeInitial, HubShareConfig{
+			GuestName: fmt.Sprintf("share-%04d", i),
+			HostPath:  filepath.Join(base, strings.Repeat("segment/", 15), fmt.Sprintf("dir-%04d", i)),
+			ReadOnly:  true,
+			VCSPolicy: config.VCSMask,
+		})
+	}
+	if _, err := StartHubSubprocessWithOptions(
+		"/bin/false",
+		filepath.Join(base, "huge-mnt"),
+		filepath.Join(base, "huge-sock", "ws.sock"),
+		filepath.Join(base, "huge-sock", "ws.pid"),
+		hugeInitial,
+		HubOptions{HomeReal: base, DataDir: dataDir},
+		true,
+	); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("StartHubSubprocessWithOptions(oversized) = %v, want exceeds limit error", err)
+	}
+
+	// 3. launchFilterDaemon happy path writes 0600 pidfile when readyCheck returns true.
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skipf("sleep binary unavailable: %v", err)
+	}
+	happyPIDFile := filepath.Join(base, "happy-daemon", "daemon.pid")
+	happyMnt := filepath.Join(base, "happy-daemon", "mnt")
+	if err := os.MkdirAll(happyMnt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pid, err := launchFilterDaemon(daemonLaunchConfig{
+		exePath:        sleepPath,
+		args:           []string{"5"},
+		mntDir:         happyMnt,
+		pidFile:        happyPIDFile,
+		dieWithParent:  true,
+		label:          "test-happy-daemon",
+		startupTimeout: time.Second,
+		readyCheck:     func() bool { return true },
+	})
+	if err != nil || pid <= 0 {
+		t.Fatalf("launchFilterDaemon happy path = (%d, %v), want positive PID", pid, err)
+	}
+	t.Cleanup(func() {
+		// Child process may already exit before cleanup runs.
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	})
+	pidRaw, err := os.ReadFile(happyPIDFile)
+	if err != nil {
+		t.Fatalf("read pidfile: %v", err)
+	}
+	if strings.TrimSpace(string(pidRaw)) != strconv.Itoa(pid) {
+		t.Errorf("pidfile content = %q, want %d", strings.TrimSpace(string(pidRaw)), pid)
+	}
+	if pidInfo, err := os.Lstat(happyPIDFile); err != nil || pidInfo.Mode().Perm() != 0o600 {
+		t.Errorf("pidfile mode = (%v, %v), want 0600", pidInfo, err)
+	}
+
+	// 4. listenVerifiedUnixSocket unlinks a stale Unix socket file left by a dead process.
+	staleSock := filepath.Join(base, "stale", "ws.sock")
+	if err := os.MkdirAll(filepath.Dir(staleSock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rawStale, err := net.ListenUnix("unix", &net.UnixAddr{Name: staleSock, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawStale.SetUnlinkOnClose(false)
+	if err := rawStale.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(staleSock); err != nil {
+		t.Fatalf("expected stale socket file to remain before bind: %v", err)
+	}
+	reboundLn, err := listenVerifiedUnixSocket(staleSock, hub)
+	if err != nil {
+		t.Fatalf("listenVerifiedUnixSocket(stale socket): %v", err)
+	}
+	defer closeIgnoreErr(reboundLn)
+	if shares, err := ListHubSharesWithTimeout(staleSock, 2*time.Second); err != nil || len(shares) != 0 {
+		t.Errorf("ListHubSharesWithTimeout(rebound) = (%+v, %v), want empty slice and nil error", shares, err)
+	}
+
+	// 5. callHubSocketWithUIDAndTimeout error paths: symlink, non-socket, oversized/invalid/empty-error responses.
+	symSock := filepath.Join(base, "sym.sock")
+	if err := os.Symlink(staleSock, symSock); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callHubSocketWithUIDAndTimeout(symSock, hubControlRequest{Op: "ping"}, uint32(os.Geteuid()), time.Second); err == nil || !strings.Contains(err.Error(), "symlinked") {
+		t.Errorf("callHubSocket(symlink) = %v, want symlink error", err)
+	}
+	regFile := filepath.Join(base, "plain-file")
+	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callHubSocketWithUIDAndTimeout(regFile, hubControlRequest{Op: "ping"}, uint32(os.Geteuid()), time.Second); err == nil || !strings.Contains(err.Error(), "not a Unix domain socket") {
+		t.Errorf("callHubSocket(regular file) = %v, want non-socket error", err)
+	}
+
+	serveOne := func(t *testing.T, reply []byte) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "mock.sock")
+		ul, lErr := net.ListenUnix("unix", &net.UnixAddr{Name: p, Net: "unix"})
+		if lErr != nil {
+			t.Fatal(lErr)
+		}
+		t.Cleanup(func() { closeIgnoreErr(ul) })
+		go func() {
+			c, aErr := ul.AcceptUnix()
+			if aErr != nil {
+				return
+			}
+			defer closeIgnoreErr(c)
+			if _, rErr := io.ReadAll(c); rErr != nil {
+				return
+			}
+			// Mock server ignores broken pipe when the client rejects oversized replies.
+			_, _ = c.Write(reply)
+		}()
+		return p
+	}
+
+	overSock := serveOne(t, bytes.Repeat([]byte{'x'}, maxHubControlBytes+32))
+	if _, err := callHubSocketWithUIDAndTimeout(overSock, hubControlRequest{Op: "ping"}, uint32(os.Geteuid()), time.Second); err == nil || !strings.Contains(err.Error(), "exceeds size limit") {
+		t.Errorf("callHubSocket(oversized response) = %v, want size limit error", err)
+	}
+
+	badJSONSock := serveOne(t, []byte("{not-json"))
+	if _, err := callHubSocketWithUIDAndTimeout(badJSONSock, hubControlRequest{Op: "ping"}, uint32(os.Geteuid()), time.Second); err == nil || !strings.Contains(err.Error(), "invalid response") {
+		t.Errorf("callHubSocket(invalid JSON response) = %v, want invalid response error", err)
+	}
+
+	emptyErrSock := serveOne(t, []byte(`{"ok":false}`))
+	if _, err := callHubSocketWithUIDAndTimeout(emptyErrSock, hubControlRequest{Op: "ping"}, uint32(os.Geteuid()), time.Second); err == nil || !strings.Contains(err.Error(), "workspace hub rejected request") {
+		t.Errorf("callHubSocket(ok:false empty error) = %v, want rejected request error", err)
 	}
 }

@@ -5,11 +5,12 @@
 //   - The virtual filesystem stays entirely in memory with zero host disk writes.
 //   - Create enforces max 4 total slots across all states, a 16 MiB memory ceiling,
 //     and a per-bridge submission rate limit.
-//   - Write enforces sequential bounds up to 512 KiB and blocks symlinks, mkdir,
-//     mknod, link, rename, xattrs, and ioctl with EPERM.
+//   - Write enforces sequential bounds up to 512 KiB. Directory nodes block mkdir,
+//     symlink, mknod, link, and rename with EPERM. go-fuse rejects xattrs with
+//     ENOTSUP or ENOSYS and ioctl with ENOTTY.
 //   - Unlink and TTL eviction revoke open file handles at once and release memory
 //     so subsequent reads or writes return ESTALE.
-//   - bin/agbox-remote is served from a pinned /proc/self/exe FD verified as a static ELF.
+//   - The bridge serves bin/agbox-remote from a pinned /proc/self/exe FD checked as a static ELF.
 //   - remote.sock enforces mode 0600 inside a 0700 directory and mutual SO_PEERCRED UID checks.
 package remotebridge
 
@@ -27,6 +28,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -78,8 +80,8 @@ const (
 	brokerWriteDeadline = 5 * time.Second
 )
 
-// InstructionsMarkdown is exposed read-only inside the guest at INSTRUCTIONS.md
-// and merged into AGENTS.md when remote execution is enabled.
+// InstructionsMarkdown defines the read-only guest INSTRUCTIONS.md content.
+// The host merges this text into AGENTS.md for sandboxes with remote execution.
 const InstructionsMarkdown = `# Remote Command Execution (agbox-remote)
 
 Use ` + "`agbox-remote`" + ` to run a command on a pre-connected remote machine.
@@ -157,6 +159,7 @@ type brokerSession struct {
 func (s *brokerSession) close() {
 	s.closeOne.Do(func() {
 		close(s.closed)
+		// Ignore close error because the broker session is shutting down.
 		_ = s.conn.Close()
 	})
 }
@@ -202,13 +205,16 @@ type Bridge struct {
 	listener *net.UnixListener
 }
 
-// CheckStaticELF verifies that r is a valid static Linux ELF binary (PT_INTERP absent).
+// CheckStaticELF checks that r is a valid static Linux ELF binary with no PT_INTERP segment.
 func CheckStaticELF(r io.ReaderAt) error {
 	f, err := elf.NewFile(r)
 	if err != nil {
 		return fmt.Errorf("invalid ELF binary for remote bridge: %w", err)
 	}
-	defer f.Close()
+	defer func() {
+		// Ignore close error on read-only ELF parser wrapper.
+		_ = f.Close()
+	}()
 	for _, p := range f.Progs {
 		if p.Type == elf.PT_INTERP {
 			return errors.New("remote bridge requires a static agbox binary. Rebuild with 'CGO_ENABLED=0 go build ./cmd/agbox' or pass --no-remote")
@@ -217,7 +223,7 @@ func CheckStaticELF(r io.ReaderAt) error {
 	return nil
 }
 
-// New initializes a Bridge, pinning the client binary FD and verifying static ELF when required.
+// New initializes a Bridge, pins the client binary FD, and checks for a static ELF when required.
 func New(opts Options) (*Bridge, error) {
 	if opts.GuestUID == 0 {
 		opts.GuestUID = config.GuestUID
@@ -269,15 +275,18 @@ func New(opts Options) (*Bridge, error) {
 		}
 		st, err := f.Stat()
 		if err != nil {
+			// Ignore close error because initialization already failed.
 			_ = f.Close()
 			return nil, fmt.Errorf("stat bridge client binary %s: %w", exePath, err)
 		}
 		if !st.Mode().IsRegular() || st.Size() <= 0 {
+			// Ignore close error because initialization already failed.
 			_ = f.Close()
 			return nil, fmt.Errorf("bridge client binary %s is not a non-empty regular file", exePath)
 		}
 		if opts.RequireStaticELF {
 			if err := CheckStaticELF(f); err != nil {
+				// Ignore close error because initialization already failed.
 				_ = f.Close()
 				return nil, err
 			}
@@ -363,7 +372,9 @@ func (b *Bridge) Close() error {
 		}
 		b.wg.Wait()
 		if b.clientFile != nil {
-			_ = b.clientFile.Close()
+			if err := b.clientFile.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 			b.clientFile = nil
 		}
 	})
@@ -440,7 +451,7 @@ func isValidSlotID(id string) bool {
 	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -551,8 +562,19 @@ func (b *Bridge) writeSlot(h *reqFileHandle, data []byte, off int64) (uint32, sy
 
 func decodeGuestRequest(rawReq []byte) (remoteproto.GuestRequest, bool) {
 	var greq remoteproto.GuestRequest
-	if err := remoteproto.DecodeStrict(rawReq, &greq); err != nil || greq.Executable == "" {
+	if err := remoteproto.DecodeStrict(rawReq, &greq); err != nil {
 		return remoteproto.GuestRequest{}, false
+	}
+	if greq.Version != remoteproto.ProtocolVersion || greq.Executable == "" || greq.ExecTimeoutSec < 0 {
+		return remoteproto.GuestRequest{}, false
+	}
+	if strings.ContainsRune(greq.Executable, 0) || strings.ContainsRune(greq.CWD, 0) {
+		return remoteproto.GuestRequest{}, false
+	}
+	for _, arg := range greq.Args {
+		if strings.ContainsRune(arg, 0) {
+			return remoteproto.GuestRequest{}, false
+		}
 	}
 	if greq.StdinB64 != "" {
 		decoded, err := base64.StdEncoding.DecodeString(greq.StdinB64)
@@ -615,9 +637,21 @@ func (b *Bridge) flushSlot(h *reqFileHandle) syscall.Errno {
 	sl.reqBuf = nil
 	sl.state = slotPending
 	slotID := sl.id
+	b.mu.Unlock()
 
 	greq, valid := decodeGuestRequest(rawReq)
-	if !valid || b.broker == nil {
+	if !valid {
+		b.scheduleJitteredDeny(slotID)
+		return 0
+	}
+
+	b.mu.Lock()
+	cur, ok := b.slots[slotID]
+	if !ok || cur != sl || sl.revoked || sl.state != slotPending {
+		b.mu.Unlock()
+		return 0
+	}
+	if b.broker == nil {
 		b.mu.Unlock()
 		b.scheduleJitteredDeny(slotID)
 		return 0
@@ -676,11 +710,17 @@ func (b *Bridge) randomJitter() time.Duration {
 	return b.opts.DenyJitterMin + time.Duration(binary.BigEndian.Uint64(rb[:])%span)
 }
 
+func marshalDeniedResponse(slotID string) []byte {
+	// DeniedResponse contains only JSON-safe scalar fields, so marshaling cannot fail.
+	raw, _ := json.Marshal(remoteproto.DeniedResponse(slotID, ""))
+	return raw
+}
+
 // CompleteSlot transitions a pending slot into the write-once completed state.
 func (b *Bridge) CompleteSlot(slotID string, resp remoteproto.ExecResponse) {
 	raw, err := json.Marshal(resp)
 	if err != nil {
-		raw, _ = json.Marshal(remoteproto.DeniedResponse(slotID, ""))
+		raw = marshalDeniedResponse(slotID)
 	}
 
 	b.mu.Lock()
@@ -690,7 +730,7 @@ func (b *Bridge) CompleteSlot(slotID string, resp remoteproto.ExecResponse) {
 		return
 	}
 	if b.totalBytes+int64(len(raw)) > MaxTotalBytes {
-		raw, _ = json.Marshal(remoteproto.DeniedResponse(slotID, ""))
+		raw = marshalDeniedResponse(slotID)
 	}
 	sl.respBuf = raw
 	b.totalBytes += int64(len(raw))
@@ -757,7 +797,7 @@ func (b *Bridge) deleteSlotLocked(id string, sl *reqSlot) {
 func (b *Bridge) denyAllPendingLocked() {
 	for id, sl := range b.slots {
 		if sl.state == slotPending && !sl.revoked {
-			raw, _ := json.Marshal(remoteproto.DeniedResponse(id, ""))
+			raw := marshalDeniedResponse(id)
 			sl.respBuf = raw
 			b.totalBytes += int64(len(raw))
 			sl.state = slotDone
@@ -801,26 +841,26 @@ func (n *bridgeRootNode) Lookup(ctx context.Context, name string, out *fuse.Entr
 	switch name {
 	case "bin":
 		child := &binDirNode{b: n.b}
-		out.Attr.Mode = fuse.S_IFDIR | 0o555
-		out.Attr.Uid = n.b.opts.GuestUID
-		out.Attr.Gid = n.b.opts.GuestGID
+		out.Mode = fuse.S_IFDIR | 0o555
+		out.Uid = n.b.opts.GuestUID
+		out.Gid = n.b.opts.GuestGID
 		out.SetEntryTimeout(time.Hour)
 		out.SetAttrTimeout(time.Hour)
 		return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFDIR, Ino: 2}), 0
 	case "INSTRUCTIONS.md":
 		child := &staticFileNode{b: n.b, rdr: bytes.NewReader(n.b.instrBytes), size: int64(len(n.b.instrBytes)), mode: 0o444}
-		out.Attr.Mode = fuse.S_IFREG | 0o444
-		out.Attr.Size = uint64(len(n.b.instrBytes))
-		out.Attr.Uid = n.b.opts.GuestUID
-		out.Attr.Gid = n.b.opts.GuestGID
+		out.Mode = fuse.S_IFREG | 0o444
+		out.Size = uint64(len(n.b.instrBytes))
+		out.Uid = n.b.opts.GuestUID
+		out.Gid = n.b.opts.GuestGID
 		out.SetEntryTimeout(time.Hour)
 		out.SetAttrTimeout(time.Hour)
 		return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFREG, Ino: 3}), 0
 	case "req":
 		child := &reqDirNode{b: n.b}
-		out.Attr.Mode = fuse.S_IFDIR | 0o700
-		out.Attr.Uid = n.b.opts.GuestUID
-		out.Attr.Gid = n.b.opts.GuestGID
+		out.Mode = fuse.S_IFDIR | 0o700
+		out.Uid = n.b.opts.GuestUID
+		out.Gid = n.b.opts.GuestGID
 		out.SetEntryTimeout(0)
 		out.SetAttrTimeout(0)
 		return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFDIR, Ino: 4}), 0
@@ -829,10 +869,10 @@ func (n *bridgeRootNode) Lookup(ctx context.Context, name string, out *fuse.Entr
 		n.b.mu.Lock()
 		mt := n.b.doneMtime
 		n.b.mu.Unlock()
-		out.Attr.Mode = fuse.S_IFDIR | 0o500
-		out.Attr.Uid = n.b.opts.GuestUID
-		out.Attr.Gid = n.b.opts.GuestGID
-		out.Attr.SetTimes(nil, &mt, &mt)
+		out.Mode = fuse.S_IFDIR | 0o500
+		out.Uid = n.b.opts.GuestUID
+		out.Gid = n.b.opts.GuestGID
+		out.SetTimes(nil, &mt, &mt)
 		out.SetEntryTimeout(0)
 		out.SetAttrTimeout(0)
 		return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFDIR, Ino: 5}), 0
@@ -841,10 +881,10 @@ func (n *bridgeRootNode) Lookup(ctx context.Context, name string, out *fuse.Entr
 		n.b.mu.Lock()
 		mt := n.b.respMtime
 		n.b.mu.Unlock()
-		out.Attr.Mode = fuse.S_IFDIR | 0o500
-		out.Attr.Uid = n.b.opts.GuestUID
-		out.Attr.Gid = n.b.opts.GuestGID
-		out.Attr.SetTimes(nil, &mt, &mt)
+		out.Mode = fuse.S_IFDIR | 0o500
+		out.Uid = n.b.opts.GuestUID
+		out.Gid = n.b.opts.GuestGID
+		out.SetTimes(nil, &mt, &mt)
 		out.SetEntryTimeout(0)
 		out.SetAttrTimeout(0)
 		return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFDIR, Ino: 6}), 0
@@ -880,10 +920,10 @@ func (n *binDirNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut
 		return nil, syscall.ENOENT
 	}
 	child := &staticFileNode{b: n.b, rdr: n.b.clientRdr, size: n.b.clientSize, mode: 0o555}
-	out.Attr.Mode = fuse.S_IFREG | 0o555
-	out.Attr.Size = uint64(n.b.clientSize)
-	out.Attr.Uid = n.b.opts.GuestUID
-	out.Attr.Gid = n.b.opts.GuestGID
+	out.Mode = fuse.S_IFREG | 0o555
+	out.Size = uint64(n.b.clientSize)
+	out.Uid = n.b.opts.GuestUID
+	out.Gid = n.b.opts.GuestGID
 	out.SetEntryTimeout(time.Hour)
 	out.SetAttrTimeout(time.Hour)
 	return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFREG, Ino: 7}), 0
@@ -976,11 +1016,11 @@ func (n *reqDirNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut
 		return nil, syscall.ENOENT
 	}
 	child := &reqFileNode{b: n.b, id: name}
-	out.Attr.Mode = fuse.S_IFREG | 0o200
-	out.Attr.Size = size
-	out.Attr.Nlink = 1
-	out.Attr.Uid = n.b.opts.GuestUID
-	out.Attr.Gid = n.b.opts.GuestGID
+	out.Mode = fuse.S_IFREG | 0o200
+	out.Size = size
+	out.Nlink = 1
+	out.Uid = n.b.opts.GuestUID
+	out.Gid = n.b.opts.GuestGID
 	return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFREG, Ino: ino}), 0
 }
 
@@ -997,10 +1037,10 @@ func (n *reqDirNode) Create(ctx context.Context, name string, flags uint32, _ ui
 	}
 
 	child := &reqFileNode{b: n.b, id: name}
-	out.Attr.Mode = fuse.S_IFREG | 0o200
-	out.Attr.Nlink = 1
-	out.Attr.Uid = n.b.opts.GuestUID
-	out.Attr.Gid = n.b.opts.GuestGID
+	out.Mode = fuse.S_IFREG | 0o200
+	out.Nlink = 1
+	out.Uid = n.b.opts.GuestUID
+	out.Gid = n.b.opts.GuestGID
 	inode := n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFREG, Ino: sl.ino})
 	return inode, fh, fuse.FOPEN_DIRECT_IO, 0
 }
@@ -1154,11 +1194,11 @@ func (n *doneDirNode) Lookup(ctx context.Context, name string, out *fuse.EntryOu
 		return nil, syscall.ENOENT
 	}
 	child := &doneFileNode{b: n.b, id: name}
-	out.Attr.Mode = fuse.S_IFREG | 0o400
-	out.Attr.Size = 0
-	out.Attr.Nlink = 1
-	out.Attr.Uid = n.b.opts.GuestUID
-	out.Attr.Gid = n.b.opts.GuestGID
+	out.Mode = fuse.S_IFREG | 0o400
+	out.Size = 0
+	out.Nlink = 1
+	out.Uid = n.b.opts.GuestUID
+	out.Gid = n.b.opts.GuestGID
 	return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFREG, Ino: ino}), 0
 }
 
@@ -1188,6 +1228,13 @@ func (n *doneFileNode) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.Att
 func (n *doneFileNode) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	if (flags & syscall.O_ACCMODE) != syscall.O_RDONLY {
 		return nil, 0, syscall.EROFS
+	}
+	n.b.mu.Lock()
+	sl, ok := n.b.slots[n.id]
+	ready := ok && sl.state == slotDone && !sl.revoked
+	n.b.mu.Unlock()
+	if !ready {
+		return nil, 0, syscall.ESTALE
 	}
 	return &staticFileHandle{rdr: bytes.NewReader(nil), size: 0}, fuse.FOPEN_DIRECT_IO, 0
 }
@@ -1241,20 +1288,19 @@ func (n *respDirNode) Lookup(ctx context.Context, name string, out *fuse.EntryOu
 	if !ready {
 		return nil, syscall.ENOENT
 	}
-	child := &respFileNode{b: n.b, id: name, size: size}
-	out.Attr.Mode = fuse.S_IFREG | 0o400
-	out.Attr.Size = size
-	out.Attr.Nlink = 1
-	out.Attr.Uid = n.b.opts.GuestUID
-	out.Attr.Gid = n.b.opts.GuestGID
+	child := &respFileNode{b: n.b, id: name}
+	out.Mode = fuse.S_IFREG | 0o400
+	out.Size = size
+	out.Nlink = 1
+	out.Uid = n.b.opts.GuestUID
+	out.Gid = n.b.opts.GuestGID
 	return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFREG, Ino: ino}), 0
 }
 
 type respFileNode struct {
 	fs.Inode
-	b    *Bridge
-	id   string
-	size uint64
+	b  *Bridge
+	id string
 }
 
 func (n *respFileNode) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
@@ -1326,8 +1372,12 @@ func (h *respFileHandle) Release(_ context.Context) syscall.Errno {
 	return 0
 }
 
-// VerifyUnixSocketOwner checks Lstat (non-symlink socket in 0700 dir) and SO_PEERCRED UID.
+// VerifyUnixSocketOwner checks Lstat (non-symlink 0600 socket in 0700 dir, owner UID) and SO_PEERCRED UID.
 func VerifyUnixSocketOwner(sockPath string, conn *net.UnixConn, wantUID int) error {
+	if wantUID < 0 {
+		return fmt.Errorf("invalid expected UID %d", wantUID)
+	}
+	wantUID32 := uint32(wantUID)
 	if sockPath != "" {
 		dir := filepath.Dir(sockPath)
 		dInfo, err := os.Lstat(dir)
@@ -1340,12 +1390,21 @@ func VerifyUnixSocketOwner(sockPath string, conn *net.UnixConn, wantUID int) err
 		if dInfo.Mode().Perm()&0o077 != 0 {
 			return fmt.Errorf("refusing insecure socket dir permissions %04o on %s", dInfo.Mode().Perm(), dir)
 		}
+		if dStat, ok := dInfo.Sys().(*syscall.Stat_t); !ok || dStat.Uid != wantUID32 {
+			return fmt.Errorf("socket dir %s owner UID does not match %d", dir, wantUID)
+		}
 		sInfo, err := os.Lstat(sockPath)
 		if err != nil {
 			return fmt.Errorf("stat socket %s: %w", sockPath, err)
 		}
 		if sInfo.Mode()&os.ModeSymlink != 0 || sInfo.Mode()&os.ModeSocket == 0 {
 			return fmt.Errorf("refusing non-socket path %s", sockPath)
+		}
+		if sInfo.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("refusing insecure socket permissions %04o on %s", sInfo.Mode().Perm(), sockPath)
+		}
+		if sStat, ok := sInfo.Sys().(*syscall.Stat_t); !ok || sStat.Uid != wantUID32 {
+			return fmt.Errorf("socket %s owner UID does not match %d", sockPath, wantUID)
 		}
 	}
 	if conn != nil {
@@ -1363,7 +1422,7 @@ func VerifyUnixSocketOwner(sockPath string, conn *net.UnixConn, wantUID int) err
 		if credErr != nil {
 			return fmt.Errorf("getsockopt SO_PEERCRED: %w", credErr)
 		}
-		if int(ucred.Uid) != wantUID {
+		if ucred.Uid != wantUID32 {
 			return fmt.Errorf("peer UID %d does not match host UID %d", ucred.Uid, wantUID)
 		}
 	}

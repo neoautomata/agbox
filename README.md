@@ -160,7 +160,7 @@ With `--serve`, `agbox` also adds `--net-rule allow:ingress@loopback:tcp:3000` a
 | Property | Enforced by | Guarantee |
 |---|---|---|
 | Hardware isolation | `msb` (`/dev/kvm`, `libkrun`) | Each sandbox boots its own guest kernel. Guest `root` commands do not affect the host kernel. |
-| Non-root host execution | `cli`, `install.sh` | Rejects `euid == 0` unless you pass `--allow-root` or set `AGBOX_ALLOW_ROOT=1`. |
+| Non-root host execution | `cli`, `install.sh` | Rejects `euid == 0` in every CLI mode (including `version`) unless you pass `--allow-root` or set `AGBOX_ALLOW_ROOT=1`. |
 | Private state directories | `config.EnsurePrivateDir` | Rejects symlinks, sets mode `0700` on directories, and writes files at mode `0600`. |
 | Input validation | `config.FromLookup`, `cli`, `persist` | Rejects bad CPU, RAM, and disk sizes, conflicting share flags, control characters, unsafe IDs, bad `--net-rule` tokens, and non-HTTPS installer URLs. |
 | Explicit shares | `cli`, `pathsec.ValidateShare` | Mounts no host path unless you pass it. Rejects overlapping trees. Limits shares to `$HOME` by default. |
@@ -169,7 +169,7 @@ With `--serve`, `agbox` also adds `--net-rule allow:ingress@loopback:tcp:3000` a
 | Single-file shares | `pathsec.ValidateShare`, `vcsfuse` | Requires a regular file with `st_nlink == 1` on writable shares, opens, and attribute changes. |
 | VCS masking | `vcsfuse` | Hides 22 VCS names (`ENOENT`) and blocks writes to them (`EPERM`) at every depth. |
 | VCS write protection | `vcsfuse` (`:vcs`) | Blocks writes to hooks and executable config files such as `.git/config` and `.git/config.worktree` (`EPERM`). See AGENTS.md. |
-| VCS admin entries | `vcsfuse` (`:vcs`) | Blocks create, `mkdir`, link, delete, and rename on 10 top-level admin names such as `.git` (`EPERM`). |
+| VCS admin entries | `vcsfuse` (`:vcs`) | Blocks create, `mkdir`, link, delete, rename, and pointer-file writes on 10 admin names such as `.git` and `_fossil_` (`EPERM`). |
 | Rename and link | `vcsfuse` | Rejects `RENAME_WHITEOUT`, cross-boundary hardlinks, and cross-boundary multi-link renames (`EPERM`). Walks moved subtrees, rechecks symlink depth, and promotes open handles. |
 | Live share control | `vcsfuse`, `cli` | Restricts `ws.sock` to the host UID with `SO_PEERCRED`. Revokes open descriptors with `ESTALE` or `EROFS`. |
 | Pinned root | `vcsfuse` | Resolves each operation with `RESOLVE_BENEATH` and `RESOLVE_NO_SYMLINKS`. Rejects detached inodes (`ENOENT`). |
@@ -181,7 +181,7 @@ With `--serve`, `agbox` also adds `--net-rule allow:ingress@loopback:tcp:3000` a
 | Loopback web server | `cli`, `msb` | Binds the host port to `127.0.0.1` only. |
 | HTTPS downloads | `install.sh`, `cli`, `msb`, `persist` | Uses `--proto '=https' --proto-redir '=https' --tlsv1.2` on every `curl` download. |
 | Secret streaming | `msb.FormatEnvExports`, `cli` | Streams API keys over `stdin` into `/home/agent/.agbox-keys.sh` (mode `0600`). Never uses CLI arguments. |
-| Saved credentials | `persist`, `cli` | Saves allowlisted login files (under 64 KiB, no symlinks) at mode `0600`. Streams them over `stdin`. |
+| Saved credentials | `persist`, `cli` | Saves allowlisted login files (under 64 KiB, no symlinks) at mode `0600`. Checks mode and owner UID on load, then streams over `stdin`. |
 | Agent cache | `persist.InspectAgentsDir`, `cli` | Fetches updates in a zero-share, zero-secret sandbox. Checks ELF magic, size, `st_nlink == 1`, and SHA-256. Mounts read-only. |
 | Global skills | `persist.InspectSkillsDir`, `cli` | Rejects symlinks and special files. Mounts read-only, then bind-mounts read-only in the guest. |
 | Global rules | `persist.InspectRulesDir`, `cli` | Rejects symlinks, subdirectories, non-Markdown files, NUL bytes, and large files. Mounts read-only. |

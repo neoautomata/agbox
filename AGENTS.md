@@ -35,11 +35,11 @@ This file defines the architecture, the Safe-by-Default security rules, the upst
 
 Write pure functions for parsing, validation, and command construction. Inject side effects through interfaces and function fields. For example, `msb.Runner`, `mounttab.Controller`, `service.Controller`, and the `StartFilter`, `StartHub`, and `StartRemoteBridge` fields of the `cli` runtime. Tests then run without root and without `/dev/kvm`.
 
-`persist_test.go` compares the headings of `AGBOX_ENV_RULES.md` with `defaultEnvRuleMarkdown` in `internal/persist/persist.go`. Edit both files together.
+`persist_test.go` asserts exact trimmed equality between `AGBOX_ENV_RULES.md` and `defaultEnvRuleMarkdown` in `internal/persist/persist.go`. Edit both files together.
 
 ### Installed binary and source tree
 
-- `./install.sh` builds `./cmd/agbox` with `CGO_ENABLED=0`. It stages the binary in the install directory and replaces the target with `mv -f`. It refuses a symlink or a directory at the target.
+- `./install.sh` builds `./cmd/agbox` with `CGO_ENABLED=0`. It stages the binary in the install directory and replaces the target with `mv -fT --`. It refuses a symlink or a directory at the target.
 - The install directory is `~/.local/bin` (`/usr/local/bin` with `--allow-root`). `AGBOX_INSTALL_DIR` overrides it.
 - A source edit does not change the installed binary until you run `./install.sh` again.
 - `./test.sh` builds an isolated binary in `$TEST_ROOT/bin/agbox`. It leaves the installed binary unchanged.
@@ -58,11 +58,12 @@ Every default must choose the most restrictive behavior. Each privilege increase
 
 ### Host execution and state
 
-- Reject host `root` (`euid == 0`) unless you pass `--allow-root` or set `AGBOX_ALLOW_ROOT=1`.
+- Reject host `root` (`euid == 0`) in every CLI mode (including `version`) unless you pass `--allow-root` or set `AGBOX_ALLOW_ROOT=1`.
 - Create state directories with `config.EnsurePrivateDir`. It rejects symlinks and sets mode `0700`. Write metadata and secret files at mode `0600`.
 - Redirect `stderr` of each background FUSE daemon to a private `.err` file (`ws.err`, `remote.err`, or `m*.err`, mode `0600`). Never inherit `os.Stdout` or `os.Stderr`. This stops `$(agbox run -d ... 2>&1)` from hanging.
 - Before a signal, check that `/proc/<pid>/cmdline` matches `agbox __filter` and the target directory (`mounttab.IsFilterCmdline`).
 - Before `os.RemoveAll` on a run directory, unmount the FUSE shares. Then check that zero mounts remain in `/proc/self/mountinfo` (`mounttab.TeardownFilterDir`).
+- Keep active FUSE mounts and `run.meta` intact if sandbox destroy or stop fails.
 
 ### Shares, ownership mapping, and FUSE confinement
 
@@ -100,8 +101,8 @@ flowchart TD
   - Hooks: `.git/hooks`, `.git/**/hooks`, `.jj/**/hooks`, `.svn/**/hooks`, `.pijul/**/hooks`, and `_darcs/**/prefs`.
   - Git config files: `.git/config`, `.git/config.worktree`, `.git/commondir`, `.git/gitdir`, `.git/modules/**/config`, `.git/worktrees/**/config`, and `.git/worktrees/**/config.worktree`.
   - Nested Git submodules (including submodules under `refs`, `logs`, or `objects`) and non-colocated Jujutsu Git metadata under `.jj/.../git/` keep the same Git config protection.
-  - Other executable config files: `.jj/**/config.toml`, `.jj/**/config`, `.sl/config`, `.sl/hgrc*`, `.bzr/**/branch.conf`, `.bzr/**/locations.conf`, and `.hg/hgrc*`.
-  - Entries named `.git`, `.jj`, `.hg`, `.svn`, `_darcs`, `.pijul`, `.fossil-settings`, `_fossil_`, `.bzr`, or `.sl`. Create, `mkdir`, link, delete, and rename fail.
+  - Other executable config files: `.jj/**/config.toml`, `.jj/**/config`, `.jj/repo/store/git_target`, `.sl/config`, `.sl/hgrc*`, `.bzr/**/branch.conf`, `.bzr/**/locations.conf`, and `.hg/hgrc*`.
+  - Admin entries named `.git`, `.jj`, `.hg`, `.svn`, `_darcs`, `.pijul`, `.fossil-settings`, `_fossil_`, `.bzr`, or `.sl`. Create, `mkdir`, link, delete, and rename fail. Writes to non-directory pointer files (such as worktree or submodule `.git` files and `_fossil_` files) also fail.
 - `Rename` rejects `RENAME_WHITEOUT` and unknown flags. It walks the moved subtree through pinned `openat2` descriptors. It checks symlink targets again at the new depth, in both directions of `RENAME_EXCHANGE`.
 - `Link` rejects hardlinks that cross a VCS or hook boundary with `EPERM`.
 - `Rename` rejects multi-link regular files (`st_nlink != 1`) that cross a VCS or hook boundary with `EPERM`.
@@ -112,7 +113,7 @@ flowchart TD
   - Read-only shares use `:ro,stat-virt=relaxed,uid=1000,gid=1000`.
   - Writable shares use `:rw,stat-virt=off` when the host UID and GID are `1000:1000` or the filesystem has no `user.*` xattr support.
   - Other writable shares use `:rw,stat-virt=relaxed,host-perms=mirror,uid=1000,gid=1000`.
-- `AGBOX_MASK_VCS=strict` is the default. It never falls back to a direct mount. `AGBOX_MASK_VCS=auto` falls back to a direct mount with a warning in three cases. The cases are an unsupported `DATA_DIR`, a missing hub starter, and a failed hub start. `--share-hub` never falls back. Explicit `:mask`, `:vcs`, or `:vcs-hooks` share modifiers upgrade `AGBOX_MASK_VCS=auto` to `strict`. `DATA_DIR` must not contain whitespace or backslashes when masking is on.
+- `AGBOX_MASK_VCS=strict` is the default. It never falls back to a direct mount. `AGBOX_MASK_VCS=auto` falls back to a direct mount with a warning in three cases. The cases are an unsupported `DATA_DIR`, a missing hub starter, and a failed hub start. `--share-hub` never falls back. Explicit `:mask`, `:vcs`, or `:vcs-hooks` share modifiers upgrade `AGBOX_MASK_VCS=auto` to `strict`. `DATA_DIR` forbids control characters, whitespace, and backslashes when masking is on. It also forbids `:` and `,` when the remote bridge is on.
 - `agbox share add` defaults to read-only with masked VCS. Only `--rw` or `:rw` makes a share writable. `--vcs` changes only the VCS policy.
 - Bind `$DATA_DIR/run/<id>/ws.sock` at mode `0600` in a `0700` directory. Check the peer UID with `SO_PEERCRED` on every connection.
 - `agbox share rm` and `agbox share set --ro` fail when open writable handles exist, unless you pass `--force`. Revoke open descriptors at once. Return `ESTALE` on detach, `EROFS` on a read-only downgrade, and a masked result on a VCS downgrade. Flush the guest VFS lookup caches.
@@ -131,6 +132,7 @@ flowchart TD
 - Use `--proto '=https' --proto-redir '=https' --tlsv1.2` on every `curl` download.
 - Never pass API keys or tokens in CLI arguments. Never bake them into snapshots. Stream them over `stdin` into `0600` guest files.
 - `pushKeys` checks that `/home/agent` is not a symlink. It deletes `/home/agent/.agbox-keys.sh` before it writes. It sets mode `0600` after the write. `agbox auth` never prints captured stdout in errors.
+- `LoadAuthBundle` rejects saved credential files with permissions wider than `0600` or an owner UID that differs from the caller.
 - Run `agbox auth` and `agbox update` in disposable zero-share sandboxes. `agbox update` passes zero API keys and zero saved credentials. It checks ELF magic (`\x7fELF`), size bounds, `st_nlink == 1`, and SHA-256 digests in `manifest.json`. An exclusive `flock` on `$DATA_DIR/.agents.lock` guards updates.
 - Mount `$DATA_DIR/skills`, `$DATA_DIR/rules`, and `$DATA_DIR/agents` read-only with `:ro,stat-virt=relaxed,uid=1000,gid=1000`. Reject symlinks with `Lstat`. Bind-mount them read-only (`ro,bind`) in the guest.
 - `install.sh` and `agbox setup` install `AGBOX_ENV_RULES.md` into `$DATA_DIR/rules`. The runner stages it and bind-mounts it onto the guest `AGENTS.md` paths. The file says that the `/workspace` root rejects file creation with `EROFS`.
@@ -140,7 +142,7 @@ flowchart TD
 
 ### Remote command bridge and broker
 
-- `agbox run` mounts the in-memory FUSE remote bridge at `/home/agent/.agbox-remote` (`:rw,stat-virt=off`) by default. Pass `--no-remote` or set `AGBOX_REMOTE=0` to disable it. Disposable `agbox auth` and `agbox update` sandboxes always disable it.
+- `agbox run` mounts the in-memory FUSE remote bridge at `/home/agent/.agbox-remote` (`:rw,stat-virt=off`) by default. Pass `--no-remote` or set `AGBOX_REMOTE=0` to disable it. `AGBOX_REMOTE` accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` and rejects other values. Disposable `agbox auth` and `agbox update` sandboxes always disable it.
 - Under `--no-mask` or `AGBOX_MASK_VCS=auto` without explicit `--remote`, a failed bridge start prints a warning and disables the bridge with zero mount.
 - The bridge stays strictly in memory (`max 4` slots, `16 MiB` cap, token-bucket rate limit, `512 KiB` per request). It serves a pinned static ELF at `bin/agbox-remote` and `INSTRUCTIONS.md`.
 - `remote.sock` binds at mode `0600` in a `0700` directory with mutual `SO_PEERCRED` checks. Without a connected host broker, all guest requests return uniform `exit 126` (`agbox-remote: command denied`) after random jitter.
@@ -170,9 +172,9 @@ Changes in `internal/msb`, `internal/cli`, `internal/vcsfuse`, or `internal/remo
 
 - **Streaming and user.** A non-TTY `msb exec` hides child output unless you pass `--stream`. `--stream` fails unless you pipe stdin or pass `--no-stdin`. Always pass `-u root` or `-u agent`.
 - **`stat-virt` modes.** `msb snap restore -v` defaults to `stat-virt=strict`. It probes mount roots with `setxattr` and fails with `EROFS` on `/workspace`. Mount `/workspace` with `:rw,stat-virt=off` and no `uid=` or `gid=`. Mount read-only caches with `:ro,stat-virt=relaxed,uid=1000,gid=1000`.
-- **`stat-virt=off` file create.** `msb` `PassthroughFs` handles `FUSE_CREATE` in two ways across releases. Older `msb` (v0.7.0) closes the empty `openat(O_CREAT|O_EXCL)` descriptor and reopens it once via `/proc/self/fd`. Newer `msb` runs `fchmod` immediately after `openat`, and Linux FUSE omits `FATTR_FH` for `fchmod`. Writable FUSE nodes under `stat-virt=off` (such as `remotebridge` `req/<id>`) must support `Setattr` with a `nil` file handle and allow one write-only reopen after an empty initial close.
+- **`stat-virt=off` file create.** `msb` `PassthroughFs` handles `FUSE_CREATE` in two ways across releases. Older `msb` (v0.7.0) closes the empty `openat(O_CREAT|O_EXCL)` descriptor and reopens it once via `/proc/self/fd`. Newer `msb` runs `fchmod` immediately after `openat`, and Linux FUSE omits `FATTR_FH` for `fchmod`. Writable FUSE nodes under `stat-virt=off` (such as `remotebridge` `req/<id>`) must support `Setattr` with a `nil` file handle. They must also allow one write-only reopen after an empty initial close.
 - **Disk volumes.** `msb snap restore -v` forces `VolumeKind::Directory`. It rejects `--kind disk` volumes such as `agbox-profile-<name>`. Attach profile disks with `--mount-disk <disk.raw>:<guest>:rw,format=raw,fstype=ext4`.
-- **Guest flush.** Run `msb stop -t 10` before `msb rm -f` (`destroySandbox`) when a sandbox has a profile disk. This flushes guest pages and the journal to `disk.raw`. `agbox stop` writes a `deleting` marker in `$DATA_DIR/run/<id>`. Other sessions then skip the duplicate teardown. `destroySandbox` treats `sandbox not found` as success.
+- **Guest flush.** Run `msb stop -t 10` before `msb rm -f` (`destroySandbox`) when a sandbox has a profile disk. This flushes guest pages and the journal to `disk.raw`. `agbox stop` writes a `deleting` marker in `$DATA_DIR/run/<id>`. `agbox suspend` writes a `suspending` marker before `msb stop`. Other sessions and orphan reapers then skip duplicate teardown or deletion. `destroySandbox` treats `sandbox not found` as success.
 - **Snapshots.** `msb snap rm` refuses to delete the current head while other members exist in the snapshot group. It also refuses to delete a parent with child snapshots unless you pass `--force`. `msb snap reindex` never prunes missing rows from SQLite. `agbox remove` deletes `agbox:v*` snapshots newest-first with `--force`. On a current-head error, it switches the head with `msb snap head <member>` and retries. It deletes `$MSB_HOME/snapshots/agbox` only after `msb snap rm` succeeds for every `agbox:v*` snapshot and zero other members remain.
 - **Firewall order.** Keep `--net-default deny`. Put `allow@dns` before `deny@host`. Put all deny groups and CIDRs before `allow@public`. Wrap IPv6 CIDRs in square brackets.
 - **No nesting.** An agent inside an `agbox` sandbox has no `/dev/kvm`. A minimal container may also lack `fusermount`. Inside such a sandbox, run `./test.sh --skip-vm`. Use `sudo ./test.sh --allow-root --skip-vm` when direct FUSE mounts need root. Run the KVM checks on the host.
@@ -208,7 +210,7 @@ Every `test.sh` edit and every new user-visible feature must follow these rules.
 - Run every check without prompts. Use `</dev/null`, `--yes`, and `with_timeout` on every external command. Wrap every direct `msb` call in `with_timeout`.
 - `run_check` runs each check in an isolated subshell (`set -Eeuo pipefail`). A failure never blocks independent checks. The harness prints a final summary with log paths.
 - `run_capture` writes expected-success output to a temporary file, not a `$(...)` pipe. This stops detached daemons from hanging the capture. It prints the output on failure. Put timeouts on `curl`. Dump background logs when startup times out.
-- Register `trap global_cleanup EXIT INT TERM HUP`. `_run_with_timeout` tracks `ACTIVE_CHILD_PGID` so signals interrupt at once. On a signal, kill active process groups, unmount FUSE shares, delete temporary resources, and restore binary backups.
+- Register `trap global_cleanup EXIT` and separate `handle_interrupt` traps for `INT` (`130`), `TERM` (`143`), and `HUP` (`129`). `_run_with_timeout` tracks `ACTIVE_CHILD_PGID` so signals interrupt at once. On a signal, kill active process groups, unmount FUSE shares, delete temporary resources, and restore binary backups.
 - Pass paths and sockets to `python3` helpers through `sys.argv`. Never interpolate them into code. Read lists with `while IFS= read -r`.
 
 ### Check layout
@@ -217,8 +219,8 @@ Every `test.sh` edit and every new user-visible feature must follow these rules.
 |---|---|
 | `01` | Static style: `bash -n`, `gofmt`, semicolons in Go comments, error strings, and Markdown prose, and `mdformat --check`. |
 | `02` to `04` | `go vet`, `go test -race`, and binary builds. |
-| `05` | `--help` output for all 18 modes (including `remote` subcommands), `install.sh --help`, category listing, bash completion checks, and flag rejection. |
-| `06` | Offline security checks: share conflicts, empty share path, `share set` and `share rm` errors, guest alias escapes, `--share-hub` with `--no-mask`, `run --name run-123`, `run -d --probe`, and hardlinked single files. Also checks `--net` conflicts, `service` env-file and network rules, `install.sh` symlink target rejection, and tamper checks. |
+| `05` | `--help` output for 18 modes and `remote` subcommands, plus `version` and `--version`. Also checks `install.sh --help`, category listing, bash completion, and flag rejection. |
+| `06` | Offline security checks cover share conflicts, empty paths, guest alias escapes, and hardlinked single files. They check `share set`/`rm` errors, `--share-hub` with `--no-mask`, `run --name run-123`, and `run -d --probe`. They also check `--net` conflicts, `service` env-file and network rules, `install.sh` symlink rejection, and tamper checks. |
 | `07` | Fake-`msb` error checks. Each non-zero `msb` exit shows diagnostics for `stop`, `profile`, and `remove`. |
 | `08` | Live Workspace Hub: VCS masking, `:ro`, single-file slots, `:vcs` config protection, rename escapes, hook downgrade, `rw` to `ro`, and `rm` with or without `force`. |
 | `08b` | Live remote bridge loopback: static ELF `execve`, PTY-paired TLS 1.3 and SAS match, policy allow/deny/ask, baseline redaction, `--allow-cwd`, `--stdin-file`, `agbox status`, and fail-closed hot-reload. |

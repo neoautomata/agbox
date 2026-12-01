@@ -8,7 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -17,9 +20,49 @@ import (
 
 	"agbox/internal/remoteproto"
 
+	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 )
+
+func closeTestBridge(t *testing.T, b *Bridge) {
+	t.Helper()
+	if err := b.Close(); err != nil {
+		t.Errorf("close bridge: %v", err)
+	}
+}
+
+func closeTestConn(t *testing.T, c io.Closer) {
+	t.Helper()
+	if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Errorf("close connection: %v", err)
+	}
+}
+
+// closeTestFD closes a test file descriptor after a failed assertion or cleanup.
+// The helper ignores close errors because tests handle prior checks directly.
+func closeTestFD(fd int) {
+	// Teardown ignores close errors on test file descriptors.
+	_ = unix.Close(fd)
+}
+
+// closeIgnoreTestErr closes a test handle during failure cleanup.
+// The helper ignores close errors because the caller already failed the test.
+func closeIgnoreTestErr(c io.Closer) {
+	if c != nil {
+		// Failure cleanup ignores close errors before test termination.
+		_ = c.Close()
+	}
+}
+
+func mustMarshal(t *testing.T, v any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	return raw
+}
 
 // makeMinimalStaticELF builds a minimal valid 64-bit little-endian static ELF header (no PT_INTERP).
 func makeMinimalStaticELF(withInterp bool) []byte {
@@ -75,7 +118,7 @@ func TestBridgeSlotCapsHandleRevocationAndTTL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New bridge failed: %v", err)
 	}
-	defer b.Close()
+	defer closeTestBridge(t, b)
 
 	// Invalid slot ID rejected.
 	if _, _, errno := b.createSlot("not-hex"); errno != syscall.EINVAL {
@@ -149,7 +192,7 @@ func TestBridgeSlotCapsHandleRevocationAndTTL(t *testing.T) {
 	}
 
 	// Valid write + atomic single-Flush commit.
-	reqBytes, _ := json.Marshal(remoteproto.GuestRequest{Version: 1, Executable: "uname", Args: []string{"-a"}})
+	reqBytes := mustMarshal(t, remoteproto.GuestRequest{Version: 1, Executable: "uname", Args: []string{"-a"}})
 	if _, errno := b.writeSlot(handles[0], reqBytes, 0); errno != 0 {
 		t.Fatalf("writeSlot failed: %v", errno)
 	}
@@ -271,7 +314,7 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 	if err := b.Mount(); err != nil {
 		t.Skipf("FUSE mount unavailable in this environment: %v", err)
 	}
-	defer b.Close()
+	defer closeTestBridge(t, b)
 
 	// Verify bin/agbox-remote and INSTRUCTIONS.md are readable.
 	gotBin, err := os.ReadFile(filepath.Join(mntDir, "bin", GuestClientName))
@@ -302,7 +345,7 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DialAttach failed: %v", err)
 	}
-	defer conn.Close()
+	defer closeTestConn(t, conn)
 
 	if _, err := DialAttach(sockPath, "127.0.0.1:8888", "ops@remote", ""); err == nil {
 		t.Fatal("expected second concurrent broker attach to fail")
@@ -314,13 +357,16 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 	}
 
 	// Handle one request over the live FUSE mount + remote.sock.
+	brokerErrCh1 := make(chan error, 1)
 	go func() {
-		typ, payload, _, err := remoteproto.ReadFrame(conn, remoteproto.PostAuthMaxFrameBytes)
-		if err != nil || typ != "bridge" {
+		typ, payload, _, rErr := remoteproto.ReadFrame(conn, remoteproto.PostAuthMaxFrameBytes)
+		if rErr != nil || typ != "bridge" {
+			brokerErrCh1 <- fmt.Errorf("read frame 1: typ=%q err=%v", typ, rErr)
 			return
 		}
 		var msg remoteproto.BridgeMessage
-		if err := remoteproto.DecodeStrict(payload, &msg); err != nil || msg.Op != "req" {
+		if dErr := remoteproto.DecodeStrict(payload, &msg); dErr != nil || msg.Op != "req" {
+			brokerErrCh1 <- fmt.Errorf("decode msg 1: op=%q err=%v", msg.Op, dErr)
 			return
 		}
 		resp := remoteproto.ExecResponse{
@@ -329,44 +375,45 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 			ExitCode:  0,
 			StdoutB64: base64.StdEncoding.EncodeToString([]byte("hello-remote\n")),
 		}
-		_, _ = remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
+		_, wErr := remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
 			Op:       "resp",
 			SlotID:   msg.SlotID,
 			Response: &resp,
 		}, remoteproto.PostAuthMaxFrameBytes)
+		brokerErrCh1 <- wErr
 	}()
 
 	slotID := "abcdef0123456789abcdef0123456789"
 	reqPath := filepath.Join(mntDir, "req", slotID)
-	rawReq, _ := json.Marshal(remoteproto.GuestRequest{Version: 1, Executable: "echo", Args: []string{"hi"}})
+	rawReq := mustMarshal(t, remoteproto.GuestRequest{Version: 1, Executable: "echo", Args: []string{"hi"}})
 	f, err := os.OpenFile(reqPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatalf("create req file failed: %v", err)
 	}
 	// Verify fchmod on the newly created req handle succeeds (matches msb PassthroughFs stat-virt=off).
 	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
+		closeIgnoreTestErr(f)
 		t.Fatalf("fchmod on req file failed: %v", err)
 	}
 	fi, err := f.Stat()
 	if err != nil {
-		_ = f.Close()
+		closeIgnoreTestErr(f)
 		t.Fatalf("fstat on req file failed: %v", err)
 	}
 	if fi.Mode().Perm() != 0o200 {
-		_ = f.Close()
+		closeIgnoreTestErr(f)
 		t.Fatalf("expected req file perm 0200 after fchmod, got %04o", fi.Mode().Perm())
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink != 1 {
-		_ = f.Close()
+		closeIgnoreTestErr(f)
 		t.Fatalf("expected req file Nlink=1, got %+v", fi.Sys())
 	}
 	if err := f.Chmod(os.ModeSetuid | 0o600); !errors.Is(err, syscall.EPERM) {
-		_ = f.Close()
+		closeIgnoreTestErr(f)
 		t.Fatalf("expected EPERM for setuid fchmod on req file, got %v", err)
 	}
 	if err := f.Truncate(16); !errors.Is(err, syscall.EPERM) {
-		_ = f.Close()
+		closeIgnoreTestErr(f)
 		t.Fatalf("expected EPERM for non-zero ftruncate on req file, got %v", err)
 	}
 	if _, err := f.Write(rawReq); err != nil {
@@ -411,16 +458,22 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 	if err := os.Remove(reqPath); err != nil {
 		t.Fatalf("unlink req failed: %v", err)
 	}
+	if bErr := <-brokerErrCh1; bErr != nil {
+		t.Fatalf("mock broker 1 failed: %v", bErr)
+	}
 
 	// Verify msb v0.7.0 PassthroughFs create sequence: openat(O_CREAT|O_EXCL|O_WRONLY),
 	// close empty fd, lookup via O_PATH, reopen via /proc/self/fd, pwrite, dup+close flush.
+	brokerErrCh2 := make(chan error, 1)
 	go func() {
-		typ, payload, _, err := remoteproto.ReadFrame(conn, remoteproto.PostAuthMaxFrameBytes)
-		if err != nil || typ != "bridge" {
+		typ, payload, _, rErr := remoteproto.ReadFrame(conn, remoteproto.PostAuthMaxFrameBytes)
+		if rErr != nil || typ != "bridge" {
+			brokerErrCh2 <- fmt.Errorf("read frame 2: typ=%q err=%v", typ, rErr)
 			return
 		}
 		var msg remoteproto.BridgeMessage
-		if err := remoteproto.DecodeStrict(payload, &msg); err != nil || msg.Op != "req" {
+		if dErr := remoteproto.DecodeStrict(payload, &msg); dErr != nil || msg.Op != "req" {
+			brokerErrCh2 <- fmt.Errorf("decode msg 2: op=%q err=%v", msg.Op, dErr)
 			return
 		}
 		resp := remoteproto.ExecResponse{
@@ -429,11 +482,12 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 			ExitCode:  0,
 			StdoutB64: base64.StdEncoding.EncodeToString([]byte("hello-reopen\n")),
 		}
-		_, _ = remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
+		_, wErr := remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
 			Op:       "resp",
 			SlotID:   msg.SlotID,
 			Response: &resp,
 		}, remoteproto.PostAuthMaxFrameBytes)
+		brokerErrCh2 <- wErr
 	}()
 
 	slot2 := "fedcba9876543210fedcba9876543210"
@@ -441,7 +495,10 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open req dir O_PATH failed: %v", err)
 	}
-	defer unix.Close(reqDirFD)
+	defer func() {
+		// Ignore close error on test directory FD cleanup.
+		_ = unix.Close(reqDirFD)
+	}()
 
 	createFD, err := unix.Openat(reqDirFD, slot2, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
@@ -449,11 +506,11 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 	}
 	// Concurrent write-only reopen while initial fd is still open must fail with EPERM.
 	if dupOpen, err := unix.Openat(reqDirFD, slot2, unix.O_WRONLY|unix.O_CLOEXEC, 0); err == nil {
-		_ = unix.Close(dupOpen)
-		_ = unix.Close(createFD)
+		closeTestFD(dupOpen)
+		closeTestFD(createFD)
 		t.Fatal("expected EPERM for concurrent O_WRONLY open before initial close")
 	} else if !errors.Is(err, syscall.EPERM) {
-		_ = unix.Close(createFD)
+		closeTestFD(createFD)
 		t.Fatalf("expected EPERM for concurrent O_WRONLY open, got %v", err)
 	}
 	if err := unix.Close(createFD); err != nil {
@@ -464,12 +521,15 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openat O_PATH after empty close failed: %v", err)
 	}
-	defer unix.Close(pathFD)
+	defer func() {
+		// Ignore close error on test O_PATH FD cleanup.
+		_ = unix.Close(pathFD)
+	}()
 
 	procPath := fmt.Sprintf("/proc/self/fd/%d", pathFD)
 	// Read-only reopen of a closed empty draft must still fail with EPERM.
 	if roFD, err := unix.Open(procPath, unix.O_RDONLY|unix.O_CLOEXEC, 0); err == nil {
-		_ = unix.Close(roFD)
+		closeTestFD(roFD)
 		t.Fatal("expected EPERM for O_RDONLY reopen of draft slot")
 	} else if !errors.Is(err, syscall.EPERM) {
 		t.Fatalf("expected EPERM for O_RDONLY reopen, got %v", err)
@@ -481,26 +541,26 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 	}
 	// Second write-only reopen must fail with EPERM.
 	if secondFD, err := unix.Open(procPath, unix.O_WRONLY|unix.O_CLOEXEC, 0); err == nil {
-		_ = unix.Close(secondFD)
-		_ = unix.Close(reopenFD)
+		closeTestFD(secondFD)
+		closeTestFD(reopenFD)
 		t.Fatal("expected EPERM for second reopen of draft slot")
 	} else if !errors.Is(err, syscall.EPERM) {
-		_ = unix.Close(reopenFD)
+		closeTestFD(reopenFD)
 		t.Fatalf("expected EPERM for second reopen, got %v", err)
 	}
 
 	if n, err := unix.Pwrite(reopenFD, rawReq, 0); err != nil || n != len(rawReq) {
-		_ = unix.Close(reopenFD)
+		closeTestFD(reopenFD)
 		t.Fatalf("pwrite on reopened draft failed: n=%d err=%v", n, err)
 	}
 	// Simulate PassthroughFs::do_flush (dup + close) followed by release (close).
 	dupFD, err := unix.Dup(reopenFD)
 	if err != nil {
-		_ = unix.Close(reopenFD)
+		closeTestFD(reopenFD)
 		t.Fatalf("dup reopened fd failed: %v", err)
 	}
 	if err := unix.Close(dupFD); err != nil {
-		_ = unix.Close(reopenFD)
+		closeTestFD(reopenFD)
 		t.Fatalf("close dup fd (flush) failed: %v", err)
 	}
 	if err := unix.Close(reopenFD); err != nil {
@@ -508,7 +568,7 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 	}
 	// Post-flush reopen must fail with EPERM.
 	if postFD, err := unix.Open(procPath, unix.O_WRONLY|unix.O_CLOEXEC, 0); err == nil {
-		_ = unix.Close(postFD)
+		closeTestFD(postFD)
 		t.Fatal("expected EPERM for reopen after flush")
 	} else if !errors.Is(err, syscall.EPERM) {
 		t.Fatalf("expected EPERM for reopen after flush, got %v", err)
@@ -544,12 +604,21 @@ func TestBridgeLiveFUSEAndBrokerAttach(t *testing.T) {
 	if err := os.Remove(filepath.Join(mntDir, "req", slot2)); err != nil {
 		t.Fatalf("unlink reopened req failed: %v", err)
 	}
+	if bErr := <-brokerErrCh2; bErr != nil {
+		t.Fatalf("mock broker 2 failed: %v", bErr)
+	}
 }
 
 func TestBridgeRateLimitMemoryCapDoneTTLAndMonotonicMtime(t *testing.T) {
 	staticELF := makeMinimalStaticELF(false)
+	tmpDir := t.TempDir()
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(tmpDir, "remote.sock")
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	b, err := New(Options{
+		SockPath:         sockPath,
 		ClientReader:     bytes.NewReader(staticELF),
 		ClientSize:       int64(len(staticELF)),
 		RequireStaticELF: true,
@@ -564,7 +633,10 @@ func TestBridgeRateLimitMemoryCapDoneTTLAndMonotonicMtime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer b.Close()
+	if err := b.startControlSocket(); err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestBridge(t, b)
 
 	// Rate limiter allows burst of 2, rejects 3rd with EAGAIN, then refills after advancing Now.
 	id1 := "10000000000000000000000000000001"
@@ -633,12 +705,14 @@ func TestBridgeRateLimitMemoryCapDoneTTLAndMonotonicMtime(t *testing.T) {
 	if r := waitSlotDone("10000000000000000000000000000004"); r.Status != remoteproto.StatusDenied {
 		t.Fatalf("expected StatusDenied for bad JSON request, got %+v", r)
 	}
-	_ = b.unlinkSlot("10000000000000000000000000000004")
+	if errno := b.unlinkSlot("10000000000000000000000000000004"); errno != 0 {
+		t.Fatalf("unlink bad JSON slot: %v", errno)
+	}
 
 	// Oversized base64 stdin (> MaxStdinBytes) resolves to StatusDenied.
 	now = now.Add(2 * time.Second)
 	oversizeStdin := base64.StdEncoding.EncodeToString(make([]byte, remoteproto.MaxStdinBytes+1))
-	overReq, _ := json.Marshal(remoteproto.GuestRequest{Version: 1, Executable: "cat", StdinB64: oversizeStdin})
+	overReq := mustMarshal(t, remoteproto.GuestRequest{Version: 1, Executable: "cat", StdinB64: oversizeStdin})
 	if _, errno := b.writeSlot(fh3, overReq, 0); errno != 0 {
 		t.Fatalf("writeSlot oversized stdin json failed: %v", errno)
 	}
@@ -651,22 +725,46 @@ func TestBridgeRateLimitMemoryCapDoneTTLAndMonotonicMtime(t *testing.T) {
 
 	// CompleteSlot falls back to DeniedResponse when resp would exceed MaxTotalBytes,
 	// and bumps doneMtime/respMtime monotonically even when Now does not advance.
-	_ = b.unlinkSlot(id1)
-	_ = b.unlinkSlot(id2)
+	if errno := b.unlinkSlot(id1); errno != 0 {
+		t.Fatalf("unlink id1: %v", errno)
+	}
+	if errno := b.unlinkSlot(id2); errno != 0 {
+		t.Fatalf("unlink id2: %v", errno)
+	}
+	if errno := b.unlinkSlot(id3); errno != 0 {
+		t.Fatalf("unlink id3: %v", errno)
+	}
+	// Attach a mock broker so flushing slotCap transitions it naturally into slotPending.
+	brokerConn, err := DialAttach(sockPath, "127.0.0.1:7777", "ops@cap", "")
+	if err != nil {
+		t.Fatalf("DialAttach for cap test: %v", err)
+	}
+	defer closeTestConn(t, brokerConn)
+	now = now.Add(2 * time.Second)
+	slotCap := "10000000000000000000000000000005"
+	_, fhCap, errno := b.createSlot(slotCap)
+	if errno != 0 {
+		t.Fatalf("createSlot(slotCap): %v", errno)
+	}
+	validCapReq := mustMarshal(t, remoteproto.GuestRequest{Version: remoteproto.ProtocolVersion, Executable: "echo"})
+	if _, errno := b.writeSlot(fhCap, validCapReq, 0); errno != 0 {
+		t.Fatalf("writeSlot(slotCap): %v", errno)
+	}
+	if errno := b.flushSlot(fhCap); errno != 0 {
+		t.Fatalf("flushSlot(slotCap): %v", errno)
+	}
 	b.mu.Lock()
 	mtBefore := b.doneMtime
-	sl3 := b.slots[id3]
-	sl3.state = slotPending
 	b.totalBytes = MaxTotalBytes - 10
 	b.mu.Unlock()
-	b.CompleteSlot(id3, remoteproto.ExecResponse{
-		ReqID:     id3,
+	b.CompleteSlot(slotCap, remoteproto.ExecResponse{
+		ReqID:     slotCap,
 		Status:    remoteproto.StatusCompleted,
 		StdoutB64: base64.StdEncoding.EncodeToString(make([]byte, 512)),
 	})
 	b.mu.Lock()
 	mtAfter := b.doneMtime
-	rawFallback := append([]byte(nil), b.slots[id3].respBuf...)
+	rawFallback := append([]byte(nil), b.slots[slotCap].respBuf...)
 	b.totalBytes = int64(len(rawFallback))
 	b.mu.Unlock()
 	if !mtAfter.After(mtBefore) {
@@ -678,7 +776,7 @@ func TestBridgeRateLimitMemoryCapDoneTTLAndMonotonicMtime(t *testing.T) {
 	}
 
 	// DoneTTL eviction revokes open respFileHandle with ESTALE and releases buffer memory.
-	rNode := &respFileNode{b: b, id: id3}
+	rNode := &respFileNode{b: b, id: slotCap}
 	rawFH, _, errno := rNode.Open(context.Background(), syscall.O_RDONLY)
 	if errno != 0 {
 		t.Fatalf("respFileNode.Open failed: %v", errno)
@@ -716,7 +814,7 @@ func TestBridgeControlSocketNoFUSEAndDirectNodeErrors(t *testing.T) {
 	if err := b.startControlSocket(); err != nil {
 		t.Fatalf("startControlSocket failed: %v", err)
 	}
-	defer b.Close()
+	defer closeTestBridge(t, b)
 
 	// Verify QueryStatus before attach.
 	st, err := QueryStatus(sockPath)
@@ -739,7 +837,7 @@ func TestBridgeControlSocketNoFUSEAndDirectNodeErrors(t *testing.T) {
 	if errno != 0 {
 		t.Fatal(errno)
 	}
-	rawReq, _ := json.Marshal(remoteproto.GuestRequest{Version: 1, Executable: "sleep", Args: []string{"10"}})
+	rawReq := mustMarshal(t, remoteproto.GuestRequest{Version: 1, Executable: "sleep", Args: []string{"10"}})
 	if _, errno := b.writeSlot(fhA, rawReq, 0); errno != 0 {
 		t.Fatal(errno)
 	}
@@ -752,7 +850,9 @@ func TestBridgeControlSocketNoFUSEAndDirectNodeErrors(t *testing.T) {
 
 	readBrokerMsg := func() remoteproto.BridgeMessage {
 		t.Helper()
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
 		typ, payload, _, err := remoteproto.ReadFrame(conn, remoteproto.PostAuthMaxFrameBytes)
 		if err != nil || typ != "bridge" {
 			t.Fatalf("ReadFrame failed: typ=%q err=%v", typ, err)
@@ -785,7 +885,9 @@ func TestBridgeControlSocketNoFUSEAndDirectNodeErrors(t *testing.T) {
 	if msg3.Op != "req" || msg3.SlotID != slotB {
 		t.Fatalf("expected req for slotB, got %+v", msg3)
 	}
-	_ = conn.Close()
+	if err := conn.Close(); err != nil {
+		t.Fatalf("close broker conn: %v", err)
+	}
 
 	deadline := time.Now().Add(2 * time.Second)
 	var deniedOnDrop bool
@@ -807,39 +909,79 @@ func TestBridgeControlSocketNoFUSEAndDirectNodeErrors(t *testing.T) {
 		t.Fatal("expected pending slot to resolve to StatusDenied when broker disconnects")
 	}
 
-	// VerifyUnixSocketOwner rejection paths.
-	if err := VerifyUnixSocketOwner(filepath.Join(tmpDir, "missing.sock"), nil, os.Geteuid()); err == nil {
-		t.Fatal("expected error for missing socket path")
+	// VerifyUnixSocketOwner rejection paths with exact error substrings.
+	if err := VerifyUnixSocketOwner(sockPath, nil, -1); err == nil || !strings.Contains(err.Error(), "invalid expected UID") {
+		t.Fatalf("expected invalid UID error, got %v", err)
+	}
+	if err := VerifyUnixSocketOwner(filepath.Join(tmpDir, "missing.sock"), nil, os.Geteuid()); err == nil || !strings.Contains(err.Error(), "stat socket") {
+		t.Fatalf("expected stat socket error for missing path, got %v", err)
 	}
 	regFile := filepath.Join(tmpDir, "regular")
 	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyUnixSocketOwner(regFile, nil, os.Geteuid()); err == nil {
-		t.Fatal("expected error for regular non-socket path")
+	if err := VerifyUnixSocketOwner(regFile, nil, os.Geteuid()); err == nil || !strings.Contains(err.Error(), "refusing non-socket path") {
+		t.Fatalf("expected non-socket error for regular file, got %v", err)
+	}
+	if err := VerifyUnixSocketOwner(filepath.Join(regFile, "child.sock"), nil, os.Geteuid()); err == nil || !strings.Contains(err.Error(), "refusing non-directory socket parent") {
+		t.Fatalf("expected non-directory parent error, got %v", err)
 	}
 	symSock := filepath.Join(tmpDir, "sym.sock")
 	if err := os.Symlink(sockPath, symSock); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyUnixSocketOwner(symSock, nil, os.Geteuid()); err == nil {
-		t.Fatal("expected error for symlinked socket")
+	if err := VerifyUnixSocketOwner(symSock, nil, os.Geteuid()); err == nil || !strings.Contains(err.Error(), "refusing non-socket path") {
+		t.Fatalf("expected non-socket error for symlinked socket, got %v", err)
 	}
 	wideDir := filepath.Join(tmpDir, "wide")
 	if err := os.Mkdir(wideDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Chmod(wideDir, 0o755)
-	if err := VerifyUnixSocketOwner(filepath.Join(wideDir, "x.sock"), nil, os.Geteuid()); err == nil {
-		t.Fatal("expected error for insecure 0755 socket parent dir")
+	if err := os.Chmod(wideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wideSock := filepath.Join(wideDir, "x.sock")
+	wideLn, err := net.Listen("unix", wideSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestConn(t, wideLn)
+	if err := os.Chmod(wideSock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyUnixSocketOwner(wideSock, nil, os.Geteuid()); err == nil || !strings.Contains(err.Error(), "insecure socket dir permissions") {
+		t.Fatalf("expected insecure socket dir permissions error, got %v", err)
+	}
+	// Real socket in 0700 dir with world-writable 0666 mode fails socket perm check.
+	permSockDir := filepath.Join(tmpDir, "perm0700")
+	if err := os.Mkdir(permSockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(permSockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	permSock := filepath.Join(permSockDir, "wide.sock")
+	permLn, err := net.Listen("unix", permSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestConn(t, permLn)
+	if err := os.Chmod(permSock, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyUnixSocketOwner(permSock, nil, os.Geteuid()); err == nil || !strings.Contains(err.Error(), "insecure socket permissions") {
+		t.Fatalf("expected insecure socket permissions error, got %v", err)
+	}
+	if err := VerifyUnixSocketOwner(sockPath, nil, os.Geteuid()+1); err == nil || !strings.Contains(err.Error(), "owner UID does not match") {
+		t.Fatalf("expected socket dir owner UID mismatch error, got %v", err)
 	}
 	conn2, err := DialAttach(sockPath, "127.0.0.1:6666", "ops@host", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn2.Close()
-	if err := VerifyUnixSocketOwner("", conn2, os.Geteuid()+1); err == nil {
-		t.Fatal("expected SO_PEERCRED UID mismatch rejection")
+	defer closeTestConn(t, conn2)
+	if err := VerifyUnixSocketOwner("", conn2, os.Geteuid()+1); err == nil || !strings.Contains(err.Error(), "peer UID") {
+		t.Fatalf("expected SO_PEERCRED peer UID mismatch error, got %v", err)
 	}
 
 	// Direct node EPERM and EROFS checks.
@@ -908,7 +1050,9 @@ func TestBridgeControlSocketNoFUSEAndDirectNodeErrors(t *testing.T) {
 	if cState != slotPending && cState != slotDone {
 		t.Fatalf("expected reopened empty flush to commit slotC, got state=%v", cState)
 	}
-	_ = b.unlinkSlot(slotC)
+	if errno := b.unlinkSlot(slotC); errno != 0 {
+		t.Fatalf("unlink slotC: %v", errno)
+	}
 	if _, _, errno := (&staticFileNode{b: b, rdr: bytes.NewReader(nil), mode: 0o444}).Open(context.Background(), syscall.O_WRONLY); errno != syscall.EROFS {
 		t.Fatalf("expected EROFS for writable staticFileNode.Open, got %v", errno)
 	}
@@ -917,5 +1061,903 @@ func TestBridgeControlSocketNoFUSEAndDirectNodeErrors(t *testing.T) {
 	}
 	if _, _, errno := (&doneFileNode{b: b, id: slotB}).Open(context.Background(), syscall.O_WRONLY); errno != syscall.EROFS {
 		t.Fatalf("expected EROFS for writable doneFileNode.Open, got %v", errno)
+	}
+}
+
+type failingReaderAt struct{}
+
+func (failingReaderAt) ReadAt([]byte, int64) (int, error) {
+	return 0, errors.New("synthetic read error")
+}
+
+func collectDirEntries(t *testing.T, ds fs.DirStream) map[string]fuse.DirEntry {
+	t.Helper()
+	out := make(map[string]fuse.DirEntry)
+	for ds.HasNext() {
+		entry, errno := ds.Next()
+		if errno != 0 {
+			t.Fatalf("DirStream.Next failed: %v", errno)
+		}
+		out[entry.Name] = entry
+	}
+	ds.Close()
+	return out
+}
+
+func readFuseResult(t *testing.T, res fuse.ReadResult, size int) []byte {
+	t.Helper()
+	buf := make([]byte, size)
+	got, st := res.Bytes(buf)
+	if st != fuse.OK {
+		t.Fatalf("ReadResult.Bytes failed: %v", st)
+	}
+	return append([]byte(nil), got...)
+}
+
+func TestBridgeDirectFUSENodesWithoutDevFuse(t *testing.T) {
+	staticELF := makeMinimalStaticELF(false)
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	tmpDir := t.TempDir()
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(tmpDir, "remote.sock")
+	b, err := New(Options{
+		SockPath:         sockPath,
+		ClientReader:     bytes.NewReader(staticELF),
+		ClientSize:       int64(len(staticELF)),
+		RequireStaticELF: true,
+		DenyJitterMin:    time.Millisecond,
+		DenyJitterMax:    2 * time.Millisecond,
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.startControlSocket(); err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestBridge(t, b)
+
+	// Attach a broker so flushSlot moves slots into slotPending deterministically.
+	brokerConn, err := DialAttach(sockPath, "127.0.0.1:9001", "ops@direct", "/tmp/p.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestConn(t, brokerConn)
+
+	ctx := context.Background()
+	root := &bridgeRootNode{b: b}
+	// NewNodeFS initializes the embedded inode on root for direct node calls.
+	_ = fs.NewNodeFS(root, nil)
+
+	// bridgeRootNode Getattr, Readdir, Lookup.
+	var attr fuse.AttrOut
+	if errno := root.Getattr(ctx, nil, &attr); errno != 0 || attr.Mode != fuse.S_IFDIR|0o555 || attr.Nlink != 5 {
+		t.Fatalf("unexpected root Getattr: errno=%v attr=%+v", errno, attr)
+	}
+	rootEntries := collectDirEntries(t, func() fs.DirStream {
+		ds, errno := root.Readdir(ctx)
+		if errno != 0 {
+			t.Fatalf("root.Readdir: %v", errno)
+		}
+		return ds
+	}())
+	for _, want := range []string{"bin", "INSTRUCTIONS.md", "req", "done", "resp"} {
+		if _, ok := rootEntries[want]; !ok {
+			t.Fatalf("missing root entry %q in %+v", want, rootEntries)
+		}
+	}
+	var eOut fuse.EntryOut
+	if _, errno := root.Lookup(ctx, "no-such-child", &eOut); errno != syscall.ENOENT {
+		t.Fatalf("expected ENOENT for unknown root child, got %v", errno)
+	}
+
+	binInode, errno := root.Lookup(ctx, "bin", &eOut)
+	if errno != 0 || binInode == nil {
+		t.Fatalf("root.Lookup(bin): %v", errno)
+	}
+	instrInode, errno := root.Lookup(ctx, "INSTRUCTIONS.md", &eOut)
+	if errno != 0 || instrInode == nil || eOut.Size != uint64(len(InstructionsMarkdown)) {
+		t.Fatalf("root.Lookup(INSTRUCTIONS.md): errno=%v size=%d", errno, eOut.Size)
+	}
+	reqInode, errno := root.Lookup(ctx, "req", &eOut)
+	if errno != 0 || reqInode == nil {
+		t.Fatalf("root.Lookup(req): %v", errno)
+	}
+	doneInode, errno := root.Lookup(ctx, "done", &eOut)
+	if errno != 0 || doneInode == nil {
+		t.Fatalf("root.Lookup(done): %v", errno)
+	}
+	respInode, errno := root.Lookup(ctx, "resp", &eOut)
+	if errno != 0 || respInode == nil {
+		t.Fatalf("root.Lookup(resp): %v", errno)
+	}
+
+	// binDirNode Getattr, Readdir, Lookup.
+	binDir := binInode.Operations().(*binDirNode)
+	if errno := binDir.Getattr(ctx, nil, &attr); errno != 0 || attr.Mode != fuse.S_IFDIR|0o555 {
+		t.Fatalf("binDir.Getattr: errno=%v mode=%o", errno, attr.Mode)
+	}
+	binDS, errno := binDir.Readdir(ctx)
+	if errno != 0 {
+		t.Fatalf("binDir.Readdir: %v", errno)
+	}
+	binEntries := collectDirEntries(t, binDS)
+	if _, ok := binEntries[GuestClientName]; !ok {
+		t.Fatalf("missing %s in bin/", GuestClientName)
+	}
+	if _, errno := binDir.Lookup(ctx, "other", &eOut); errno != syscall.ENOENT {
+		t.Fatalf("expected ENOENT for unknown bin entry, got %v", errno)
+	}
+	clientInode, errno := binDir.Lookup(ctx, GuestClientName, &eOut)
+	if errno != 0 || clientInode == nil || eOut.Size != uint64(len(staticELF)) {
+		t.Fatalf("binDir.Lookup(client): errno=%v size=%d", errno, eOut.Size)
+	}
+
+	// staticFileNode and staticFileHandle: Getattr, Open, Read happy/partial/EOF/EIO.
+	clientNode := clientInode.Operations().(*staticFileNode)
+	if errno := clientNode.Getattr(ctx, nil, &attr); errno != 0 || attr.Size != uint64(len(staticELF)) {
+		t.Fatalf("clientNode.Getattr: errno=%v size=%d", errno, attr.Size)
+	}
+	rawStaticFH, openFlags, errno := clientNode.Open(ctx, syscall.O_RDONLY)
+	if errno != 0 || openFlags != fuse.FOPEN_KEEP_CACHE {
+		t.Fatalf("clientNode.Open: errno=%v flags=%d", errno, openFlags)
+	}
+	staticFH := rawStaticFH.(*staticFileHandle)
+	res, errno := staticFH.Read(ctx, make([]byte, 16), 0)
+	if errno != 0 || !bytes.Equal(readFuseResult(t, res, 16), staticELF[:16]) {
+		t.Fatalf("staticFH partial Read failed: errno=%v", errno)
+	}
+	res, errno = staticFH.Read(ctx, make([]byte, 32), int64(len(staticELF)))
+	if errno != 0 || len(readFuseResult(t, res, 32)) != 0 {
+		t.Fatalf("staticFH EOF Read failed: errno=%v", errno)
+	}
+	res, errno = staticFH.Read(ctx, make([]byte, 32), -1)
+	if errno != 0 || len(readFuseResult(t, res, 32)) != 0 {
+		t.Fatalf("staticFH negative offset Read failed: errno=%v", errno)
+	}
+	errStaticFH := &staticFileHandle{rdr: failingReaderAt{}, size: 16}
+	if _, errno := errStaticFH.Read(ctx, make([]byte, 8), 0); errno != syscall.EIO {
+		t.Fatalf("expected EIO from failing static reader, got %v", errno)
+	}
+
+	// INSTRUCTIONS.md node reads full markdown.
+	instrNode := instrInode.Operations().(*staticFileNode)
+	rawInstrFH, _, errno := instrNode.Open(ctx, syscall.O_RDONLY)
+	if errno != 0 {
+		t.Fatalf("instrNode.Open: %v", errno)
+	}
+	instrRes, errno := rawInstrFH.(*staticFileHandle).Read(ctx, make([]byte, len(InstructionsMarkdown)+16), 0)
+	if errno != 0 || string(readFuseResult(t, instrRes, len(InstructionsMarkdown)+16)) != InstructionsMarkdown {
+		t.Fatalf("INSTRUCTIONS.md content mismatch: errno=%v", errno)
+	}
+
+	// reqDirNode: Getattr, Lookup missing, Create, Readdir, Lookup active, Unlink missing.
+	reqDir := reqInode.Operations().(*reqDirNode)
+	if errno := reqDir.Getattr(ctx, nil, &attr); errno != 0 || attr.Mode != fuse.S_IFDIR|0o700 {
+		t.Fatalf("reqDir.Getattr: errno=%v mode=%o", errno, attr.Mode)
+	}
+	if _, errno := reqDir.Lookup(ctx, "missing", &eOut); errno != syscall.ENOENT {
+		t.Fatalf("expected ENOENT for missing req slot, got %v", errno)
+	}
+	if errno := reqDir.Unlink(ctx, "bad-id"); errno != syscall.ENOENT {
+		t.Fatalf("expected ENOENT for invalid unlink name, got %v", errno)
+	}
+
+	slotID := "0123456789abcdef0123456789abcdef"
+	reqFileInode, rawReqFH, reqOpenFlags, errno := reqDir.Create(ctx, slotID, syscall.O_WRONLY, 0o600, &eOut)
+	if errno != 0 || reqFileInode == nil || reqOpenFlags != fuse.FOPEN_DIRECT_IO {
+		t.Fatalf("reqDir.Create failed: errno=%v flags=%d", errno, reqOpenFlags)
+	}
+	reqFH := rawReqFH.(*reqFileHandle)
+	reqFile := reqFileInode.Operations().(*reqFileNode)
+
+	reqDS, errno := reqDir.Readdir(ctx)
+	if errno != 0 {
+		t.Fatalf("reqDir.Readdir: %v", errno)
+	}
+	if _, ok := collectDirEntries(t, reqDS)[slotID]; !ok {
+		t.Fatalf("expected %s in reqDir.Readdir", slotID)
+	}
+	if _, errno := reqDir.Lookup(ctx, slotID, &eOut); errno != 0 {
+		t.Fatalf("reqDir.Lookup(active): %v", errno)
+	}
+
+	// reqFileNode.Setattr with wrong FileHandle type returns EPERM, valid handle succeeds.
+	if errno := reqFile.Setattr(ctx, staticFH, &fuse.SetAttrIn{
+		SetAttrInCommon: fuse.SetAttrInCommon{Valid: fuse.FATTR_MODE, Mode: 0o600},
+	}, &attr); errno != syscall.EPERM {
+		t.Fatalf("expected EPERM for wrong fh type in reqFile.Setattr, got %v", errno)
+	}
+	if errno := reqFile.Setattr(ctx, reqFH, &fuse.SetAttrIn{
+		SetAttrInCommon: fuse.SetAttrInCommon{Valid: fuse.FATTR_MODE, Mode: 0o600},
+	}, &attr); errno != 0 {
+		t.Fatalf("reqFile.Setattr(valid fh): %v", errno)
+	}
+
+	// Empty Flush + Release + reopen-once via reqFileNode.Open + Write + Flush + Release.
+	if errno := reqFH.Flush(ctx); errno != 0 {
+		t.Fatalf("empty reqFH.Flush: %v", errno)
+	}
+	if errno := reqFH.Release(ctx); errno != 0 {
+		t.Fatalf("reqFH.Release: %v", errno)
+	}
+	rawReopenedFH, _, errno := reqFile.Open(ctx, syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("reqFile.Open(reopen): %v", errno)
+	}
+	reopenedFH := rawReopenedFH.(*reqFileHandle)
+	reqPayload := mustMarshal(t, remoteproto.GuestRequest{
+		Version:    remoteproto.ProtocolVersion,
+		Executable: "uname",
+		Args:       []string{"-a"},
+	})
+	written, errno := reopenedFH.Write(ctx, reqPayload, 0)
+	if errno != 0 || int(written) != len(reqPayload) {
+		t.Fatalf("reopenedFH.Write: n=%d errno=%v", written, errno)
+	}
+	if errno := reqFile.Getattr(ctx, nil, &attr); errno != 0 || attr.Size != uint64(len(reqPayload)) {
+		t.Fatalf("reqFile.Getattr after write: errno=%v size=%d", errno, attr.Size)
+	}
+	if errno := reopenedFH.Flush(ctx); errno != 0 {
+		t.Fatalf("reopenedFH.Flush: %v", errno)
+	}
+	if errno := reopenedFH.Release(ctx); errno != 0 {
+		t.Fatalf("reopenedFH.Release: %v", errno)
+	}
+
+	// While slot is pending: done/ and resp/ lookup return ENOENT, doneFileNode.Open returns ESTALE.
+	doneDir := doneInode.Operations().(*doneDirNode)
+	respDir := respInode.Operations().(*respDirNode)
+	if errno := doneDir.Getattr(ctx, nil, &attr); errno != 0 || attr.Mode != fuse.S_IFDIR|0o500 {
+		t.Fatalf("doneDir.Getattr: errno=%v", errno)
+	}
+	if errno := respDir.Getattr(ctx, nil, &attr); errno != 0 || attr.Mode != fuse.S_IFDIR|0o500 {
+		t.Fatalf("respDir.Getattr: errno=%v", errno)
+	}
+	if _, errno := doneDir.Lookup(ctx, slotID, &eOut); errno != syscall.ENOENT {
+		t.Fatalf("expected ENOENT in doneDir while pending, got %v", errno)
+	}
+	if _, errno := respDir.Lookup(ctx, slotID, &eOut); errno != syscall.ENOENT {
+		t.Fatalf("expected ENOENT in respDir while pending, got %v", errno)
+	}
+	if _, _, errno := (&doneFileNode{b: b, id: slotID}).Open(ctx, syscall.O_RDONLY); errno != syscall.ESTALE {
+		t.Fatalf("expected ESTALE for doneFileNode.Open while pending, got %v", errno)
+	}
+
+	// Complete the slot and exercise doneDir/doneFile and respDir/respFile/respHandle.
+	respPayload := remoteproto.ExecResponse{
+		ReqID:     slotID,
+		Status:    remoteproto.StatusCompleted,
+		ExitCode:  0,
+		StdoutB64: base64.StdEncoding.EncodeToString([]byte("direct-fuse-ok\n")),
+	}
+	b.CompleteSlot(slotID, respPayload)
+
+	doneDS, errno := doneDir.Readdir(ctx)
+	if errno != 0 {
+		t.Fatalf("doneDir.Readdir: %v", errno)
+	}
+	if _, ok := collectDirEntries(t, doneDS)[slotID]; !ok {
+		t.Fatalf("expected %s in doneDir.Readdir", slotID)
+	}
+	doneFileInode, errno := doneDir.Lookup(ctx, slotID, &eOut)
+	if errno != 0 || doneFileInode == nil {
+		t.Fatalf("doneDir.Lookup(done): %v", errno)
+	}
+	doneFile := doneFileInode.Operations().(*doneFileNode)
+	if errno := doneFile.Getattr(ctx, nil, &attr); errno != 0 || attr.Size != 0 {
+		t.Fatalf("doneFile.Getattr: errno=%v size=%d", errno, attr.Size)
+	}
+	rawDoneFH, _, errno := doneFile.Open(ctx, syscall.O_RDONLY)
+	if errno != 0 {
+		t.Fatalf("doneFile.Open(O_RDONLY): %v", errno)
+	}
+	doneRes, errno := rawDoneFH.(*staticFileHandle).Read(ctx, make([]byte, 8), 0)
+	if errno != 0 || len(readFuseResult(t, doneRes, 8)) != 0 {
+		t.Fatalf("doneFile Read should return empty EOF, got errno=%v", errno)
+	}
+
+	respDS, errno := respDir.Readdir(ctx)
+	if errno != 0 {
+		t.Fatalf("respDir.Readdir: %v", errno)
+	}
+	if _, ok := collectDirEntries(t, respDS)[slotID]; !ok {
+		t.Fatalf("expected %s in respDir.Readdir", slotID)
+	}
+	respFileInode, errno := respDir.Lookup(ctx, slotID, &eOut)
+	if errno != 0 || respFileInode == nil || eOut.Size == 0 {
+		t.Fatalf("respDir.Lookup(done): errno=%v size=%d", errno, eOut.Size)
+	}
+	respFile := respFileInode.Operations().(*respFileNode)
+	if errno := respFile.Getattr(ctx, nil, &attr); errno != 0 || attr.Size != eOut.Size {
+		t.Fatalf("respFile.Getattr: errno=%v size=%d", errno, attr.Size)
+	}
+	rawRespFH, _, errno := respFile.Open(ctx, syscall.O_RDONLY)
+	if errno != 0 {
+		t.Fatalf("respFile.Open: %v", errno)
+	}
+	respFH := rawRespFH.(*respFileHandle)
+	part1Res, errno := respFH.Read(ctx, make([]byte, 16), 0)
+	if errno != 0 {
+		t.Fatalf("respFH.Read part 1: %v", errno)
+	}
+	part1 := readFuseResult(t, part1Res, 16)
+	part2Res, errno := respFH.Read(ctx, make([]byte, int(attr.Size)), int64(len(part1)))
+	if errno != 0 {
+		t.Fatalf("respFH.Read part 2: %v", errno)
+	}
+	part2 := readFuseResult(t, part2Res, int(attr.Size))
+	fullResp := append(part1, part2...)
+	var parsedResp remoteproto.ExecResponse
+	if err := json.Unmarshal(fullResp, &parsedResp); err != nil || parsedResp.ReqID != slotID || parsedResp.Status != remoteproto.StatusCompleted {
+		t.Fatalf("unexpected respFH content: %+v err=%v", parsedResp, err)
+	}
+	eofRes, errno := respFH.Read(ctx, make([]byte, 8), int64(len(fullResp)))
+	if errno != 0 || len(readFuseResult(t, eofRes, 8)) != 0 {
+		t.Fatalf("expected empty EOF from respFH.Read, got errno=%v", errno)
+	}
+	if errno := respFH.Release(ctx); errno != 0 {
+		t.Fatalf("respFH.Release: %v", errno)
+	}
+
+	// Unlink via reqDirNode revokes doneFileNode.Open and respFileNode.Getattr/Open with ESTALE.
+	if errno := reqDir.Unlink(ctx, slotID); errno != 0 {
+		t.Fatalf("reqDir.Unlink: %v", errno)
+	}
+	if _, _, errno := doneFile.Open(ctx, syscall.O_RDONLY); errno != syscall.ESTALE {
+		t.Fatalf("expected ESTALE for doneFile.Open after unlink, got %v", errno)
+	}
+	if errno := respFile.Getattr(ctx, nil, &attr); errno != syscall.ESTALE {
+		t.Fatalf("expected ESTALE for respFile.Getattr after unlink, got %v", errno)
+	}
+	if _, _, errno := respFile.Open(ctx, syscall.O_RDONLY); errno != syscall.ESTALE {
+		t.Fatalf("expected ESTALE for respFile.Open after unlink, got %v", errno)
+	}
+}
+
+func TestDecodeGuestRequestValidation(t *testing.T) {
+	validReq := mustMarshal(t, remoteproto.GuestRequest{
+		Version:        remoteproto.ProtocolVersion,
+		Executable:     "uname",
+		Args:           []string{"-a"},
+		CWD:            "/srv",
+		ExecTimeoutSec: 30,
+		StdinB64:       base64.StdEncoding.EncodeToString([]byte("hi")),
+	})
+	if greq, ok := decodeGuestRequest(validReq); !ok || greq.Executable != "uname" {
+		t.Fatalf("expected valid GuestRequest to decode, got ok=%v req=%+v", ok, greq)
+	}
+
+	invalidCases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"wrong_version_zero", mustMarshal(t, remoteproto.GuestRequest{Version: 0, Executable: "ls"})},
+		{"wrong_version_two", mustMarshal(t, remoteproto.GuestRequest{Version: 2, Executable: "ls"})},
+		{"empty_executable", mustMarshal(t, remoteproto.GuestRequest{Version: 1, Executable: ""})},
+		{"nul_in_executable", mustMarshal(t, remoteproto.GuestRequest{Version: 1, Executable: "ls\x00x"})},
+		{"nul_in_args", mustMarshal(t, remoteproto.GuestRequest{Version: 1, Executable: "ls", Args: []string{"a\x00b"}})},
+		{"nul_in_cwd", mustMarshal(t, remoteproto.GuestRequest{Version: 1, Executable: "ls", CWD: "/srv\x00x"})},
+		{"negative_timeout", mustMarshal(t, remoteproto.GuestRequest{Version: 1, Executable: "ls", ExecTimeoutSec: -1})},
+		{"invalid_base64", mustMarshal(t, remoteproto.GuestRequest{Version: 1, Executable: "cat", StdinB64: "%%%bad%%%"})},
+		{"oversize_stdin", mustMarshal(t, remoteproto.GuestRequest{Version: 1, Executable: "cat", StdinB64: base64.StdEncoding.EncodeToString(make([]byte, remoteproto.MaxStdinBytes+1))})},
+		{"unknown_json_field", []byte(`{"version":1,"executable":"ls","extra":true}`)},
+		{"trailing_json", []byte(`{"version":1,"executable":"ls"}{}`)},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, ok := decodeGuestRequest(tc.raw); ok {
+				t.Fatalf("expected decodeGuestRequest to reject %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestBridgeNewMountWaitReaperAndSetupScript(t *testing.T) {
+	tmpDir := t.TempDir()
+	staticPath := filepath.Join(tmpDir, "static-elf")
+	if err := os.WriteFile(staticPath, makeMinimalStaticELF(false), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dynPath := filepath.Join(tmpDir, "dyn-elf")
+	if err := os.WriteFile(dynPath, makeMinimalStaticELF(true), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	emptyPath := filepath.Join(tmpDir, "empty-elf")
+	if err := os.WriteFile(emptyPath, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// ClientExePath happy path + Wait() on unmounted bridge + reaperLoop clean exit on Close().
+	b, err := New(Options{
+		ClientExePath:    staticPath,
+		RequireStaticELF: true,
+	})
+	if err != nil {
+		t.Fatalf("New with static ClientExePath failed: %v", err)
+	}
+	b.Wait()
+	b.wg.Add(1)
+	go b.reaperLoop()
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close with pinned clientFile failed: %v", err)
+	}
+
+	// ClientExePath error paths: dynamic ELF, empty file, directory, missing file.
+	if _, err := New(Options{ClientExePath: dynPath, RequireStaticELF: true}); err == nil || !strings.Contains(err.Error(), "static agbox binary") {
+		t.Fatalf("expected dynamic ELF rejection, got %v", err)
+	}
+	if _, err := New(Options{ClientExePath: emptyPath, RequireStaticELF: true}); err == nil || !strings.Contains(err.Error(), "non-empty regular file") {
+		t.Fatalf("expected empty file rejection, got %v", err)
+	}
+	if _, err := New(Options{ClientExePath: tmpDir, RequireStaticELF: true}); err == nil || !strings.Contains(err.Error(), "non-empty regular file") {
+		t.Fatalf("expected directory rejection, got %v", err)
+	}
+	if _, err := New(Options{ClientExePath: filepath.Join(tmpDir, "missing"), RequireStaticELF: true}); err == nil || !strings.Contains(err.Error(), "open bridge client binary") {
+		t.Fatalf("expected missing binary rejection, got %v", err)
+	}
+	if _, err := New(Options{
+		ClientReader:     bytes.NewReader(makeMinimalStaticELF(true)),
+		ClientSize:       256,
+		RequireStaticELF: true,
+	}); err == nil || !strings.Contains(err.Error(), "static agbox binary") {
+		t.Fatalf("expected dynamic ClientReader rejection, got %v", err)
+	}
+
+	// Mount validation errors.
+	bNoMnt, err := New(Options{ClientReader: bytes.NewReader(makeMinimalStaticELF(false)), ClientSize: 256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestBridge(t, bNoMnt)
+	if err := bNoMnt.Mount(); err == nil || !strings.Contains(err.Error(), "mount directory") {
+		t.Fatalf("expected empty MountDir error, got %v", err)
+	}
+	bNoSock, err := New(Options{MountDir: tmpDir, ClientReader: bytes.NewReader(makeMinimalStaticELF(false)), ClientSize: 256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestBridge(t, bNoSock)
+	if err := bNoSock.Mount(); err == nil || !strings.Contains(err.Error(), "control socket path") {
+		t.Fatalf("expected empty SockPath error, got %v", err)
+	}
+
+	// startControlSocket rejects non-socket file at SockPath.
+	sockDir := filepath.Join(tmpDir, "sockdir")
+	if err := os.Mkdir(sockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nonSock := filepath.Join(sockDir, "not-a-sock")
+	if err := os.WriteFile(nonSock, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bBadSock, err := New(Options{MountDir: tmpDir, SockPath: nonSock, ClientReader: bytes.NewReader(makeMinimalStaticELF(false)), ClientSize: 256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestBridge(t, bBadSock)
+	if err := bBadSock.Mount(); err == nil || !strings.Contains(err.Error(), "refusing non-socket path") {
+		t.Fatalf("expected non-socket refusal on Mount, got %v", err)
+	}
+
+	// BuildGuestSetupScript passes POSIX sh -n syntax check.
+	script := BuildGuestSetupScript()
+	shCmd := exec.Command("sh", "-n")
+	shCmd.Stdin = strings.NewReader(script)
+	if out, err := shCmd.CombinedOutput(); err != nil {
+		t.Fatalf("BuildGuestSetupScript failed sh -n: %v (out=%q)", err, string(out))
+	}
+	if !strings.Contains(script, "ln -sfn /home/agent/.agbox-remote/bin/agbox-remote /usr/local/bin/agbox-remote") {
+		t.Fatalf("unexpected guest setup script: %q", script)
+	}
+}
+
+func TestBridgeControlStreamStatusUpdateQueueOverflowAndClosing(t *testing.T) {
+	staticELF := makeMinimalStaticELF(false)
+	tmpDir := t.TempDir()
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(tmpDir, "remote.sock")
+	b, err := New(Options{
+		SockPath:         sockPath,
+		ClientReader:     bytes.NewReader(staticELF),
+		ClientSize:       int64(len(staticELF)),
+		RequireStaticELF: true,
+		DenyJitterMin:    time.Millisecond,
+		DenyJitterMax:    2 * time.Millisecond,
+		RatePerSec:       1000,
+		RateBurst:        1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.startControlSocket(); err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestBridge(t, b)
+
+	// Attach broker, test update_status + resp completion + invalid frame disconnect.
+	conn, err := DialAttach(sockPath, "127.0.0.1:4000", "old@host", "/old.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestConn(t, conn)
+
+	if _, err := remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
+		Op:       "update_status",
+		Peer:     "127.0.0.1:5000",
+		RemoteID: "new@host",
+		Policy:   "/new.json",
+	}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	updated := false
+	for time.Now().Before(deadline) {
+		st, sErr := QueryStatus(sockPath)
+		if sErr == nil && st.Attached && st.Peer == "127.0.0.1:5000" && st.RemoteID == "new@host" && st.Policy == "/new.json" {
+			updated = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !updated {
+		t.Fatal("update_status did not update bridge status")
+	}
+
+	// Submit slot and send resp frame over serveBrokerStream.
+	slotID := "11111111111111111111111111111111"
+	_, fh, errno := b.createSlot(slotID)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	reqBytes := mustMarshal(t, remoteproto.GuestRequest{Version: remoteproto.ProtocolVersion, Executable: "echo"})
+	if _, errno := b.writeSlot(fh, reqBytes, 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	if errno := b.flushSlot(fh); errno != 0 {
+		t.Fatal(errno)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	typ, payload, _, err := remoteproto.ReadFrame(conn, remoteproto.PostAuthMaxFrameBytes)
+	if err != nil || typ != "bridge" {
+		t.Fatalf("expected req frame: typ=%q err=%v", typ, err)
+	}
+	var reqMsg remoteproto.BridgeMessage
+	if err := remoteproto.DecodeStrict(payload, &reqMsg); err != nil || reqMsg.Op != "req" || reqMsg.SlotID != slotID {
+		t.Fatalf("unexpected req msg: %+v err=%v", reqMsg, err)
+	}
+	resp := remoteproto.ExecResponse{
+		ReqID:     slotID,
+		Status:    remoteproto.StatusCompleted,
+		ExitCode:  0,
+		StdoutB64: base64.StdEncoding.EncodeToString([]byte("stream-ok\n")),
+	}
+	if _, err := remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
+		Op:       "resp",
+		SlotID:   slotID,
+		Response: &resp,
+	}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+		t.Fatal(err)
+	}
+	completed := false
+	for d := time.Now().Add(2 * time.Second); time.Now().Before(d); time.Sleep(10 * time.Millisecond) {
+		b.mu.Lock()
+		if sl := b.slots[slotID]; sl != nil && sl.state == slotDone {
+			completed = true
+		}
+		b.mu.Unlock()
+		if completed {
+			break
+		}
+	}
+	if !completed {
+		t.Fatal("resp frame did not complete pending slot")
+	}
+	if errno := b.unlinkSlot(slotID); errno != 0 {
+		t.Fatal(errno)
+	}
+
+	// Send wrong frame type to trigger serveBrokerStream disconnect and pending denial.
+	slotBad := "22222222222222222222222222222222"
+	_, fhBad, errno := b.createSlot(slotBad)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	if _, errno := b.writeSlot(fhBad, reqBytes, 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	if errno := b.flushSlot(fhBad); errno != 0 {
+		t.Fatal(errno)
+	}
+	if _, err := remoteproto.WriteFrame(conn, "wrong_type", map[string]string{"x": "y"}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+		t.Fatal(err)
+	}
+	detached := false
+	for d := time.Now().Add(2 * time.Second); time.Now().Before(d); time.Sleep(10 * time.Millisecond) {
+		st, sErr := QueryStatus(sockPath)
+		if sErr == nil && !st.Attached {
+			detached = true
+			break
+		}
+	}
+	if !detached {
+		t.Fatal("expected broker detach on invalid frame type")
+	}
+	if errno := b.unlinkSlot(slotBad); errno != 0 {
+		t.Fatal(errno)
+	}
+
+	// Stalled broker sendCh overflow triggers detachBroker + denyAllPendingLocked.
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f0 := os.NewFile(uintptr(fds[0]), "sp0")
+	f1 := os.NewFile(uintptr(fds[1]), "sp1")
+	c0, err := net.FileConn(f0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f0.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c1, err := net.FileConn(f1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestConn(t, c0)
+	defer closeTestConn(t, c1)
+
+	stalledSess := &brokerSession{
+		conn:   c0.(*net.UnixConn),
+		sendCh: make(chan remoteproto.BridgeMessage, 1),
+		closed: make(chan struct{}),
+	}
+	stalledSess.sendCh <- remoteproto.BridgeMessage{Op: "fill"}
+	b.mu.Lock()
+	b.broker = stalledSess
+	b.mu.Unlock()
+
+	slotOverflow := "33333333333333333333333333333333"
+	_, fhOv, errno := b.createSlot(slotOverflow)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	if _, errno := b.writeSlot(fhOv, reqBytes, 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	if errno := b.flushSlot(fhOv); errno != 0 {
+		t.Fatal(errno)
+	}
+	b.mu.Lock()
+	gotBroker := b.broker
+	slOv := b.slots[slotOverflow]
+	ovState := slOv.state
+	b.mu.Unlock()
+	if gotBroker != nil || ovState != slotDone {
+		t.Fatalf("expected stalled broker detach and pending denial, got broker=%v state=%v", gotBroker, ovState)
+	}
+	if errno := b.unlinkSlot(slotOverflow); errno != 0 {
+		t.Fatal(errno)
+	}
+
+	// Attach while b.closing == true returns attach_err without attaching.
+	fds2, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf0 := os.NewFile(uintptr(fds2[0]), "sp2_0")
+	sf1 := os.NewFile(uintptr(fds2[1]), "sp2_1")
+	sc0, err := net.FileConn(sf0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sf0.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sc1, err := net.FileConn(sf1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sf1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestConn(t, sc0)
+	defer closeTestConn(t, sc1)
+
+	b.mu.Lock()
+	b.closing = true
+	b.mu.Unlock()
+	doneHandle := make(chan struct{})
+	go func() {
+		defer close(doneHandle)
+		b.handleControlConn(sc0.(*net.UnixConn), os.Geteuid())
+	}()
+	if _, err := remoteproto.WriteFrame(sc1, "bridge", remoteproto.BridgeMessage{Op: "attach"}, statusQueryMaxBytes); err != nil {
+		t.Fatal(err)
+	}
+	rTyp, rPayload, _, err := remoteproto.ReadFrame(sc1, remoteproto.PostAuthMaxFrameBytes)
+	if err != nil || rTyp != "bridge" {
+		t.Fatalf("expected attach_err reply while closing, got typ=%q err=%v", rTyp, err)
+	}
+	var attachReply remoteproto.BridgeMessage
+	if err := remoteproto.DecodeStrict(rPayload, &attachReply); err != nil || attachReply.Op != "attach_err" || !strings.Contains(attachReply.Error, "closing") {
+		t.Fatalf("unexpected closing attach reply: %+v err=%v", attachReply, err)
+	}
+	<-doneHandle
+	b.mu.Lock()
+	b.closing = false
+	if b.broker != nil {
+		t.Fatal("expected broker to remain nil when closing")
+	}
+	b.mu.Unlock()
+}
+
+func TestQueryStatusAndDialAttachBadReplies(t *testing.T) {
+	serveOneReply := func(t *testing.T, handler func(conn net.Conn) error) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sockPath := filepath.Join(dir, "mock.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(sockPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		errCh := make(chan error, 1)
+		t.Cleanup(func() {
+			closeTestConn(t, ln)
+			if hErr := <-errCh; hErr != nil {
+				t.Errorf("mock reply handler error: %v", hErr)
+			}
+		})
+		go func() {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				errCh <- aErr
+				return
+			}
+			defer func() {
+				// Ignore close error on mock test server connection cleanup.
+				_ = conn.Close()
+			}()
+			errCh <- handler(conn)
+		}()
+		return sockPath
+	}
+
+	// QueryStatus rejects wrong frame type.
+	sockWrongStatus := serveOneReply(t, func(conn net.Conn) error {
+		if _, _, _, err := remoteproto.ReadFrame(conn, statusQueryMaxBytes); err != nil {
+			return err
+		}
+		_, err := remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{Op: "noop"}, statusQueryMaxBytes)
+		return err
+	})
+	if _, err := QueryStatus(sockWrongStatus); err == nil || !strings.Contains(err.Error(), "unexpected bridge status frame") {
+		t.Fatalf("expected unexpected status frame error, got %v", err)
+	}
+
+	// DialAttach rejects wrong frame type.
+	sockWrongAttach := serveOneReply(t, func(conn net.Conn) error {
+		if _, _, _, err := remoteproto.ReadFrame(conn, statusQueryMaxBytes); err != nil {
+			return err
+		}
+		_, err := remoteproto.WriteFrame(conn, "status", remoteproto.BridgeStatus{}, statusQueryMaxBytes)
+		return err
+	})
+	if _, err := DialAttach(sockWrongAttach, "p", "r", ""); err == nil || !strings.Contains(err.Error(), "unexpected bridge attach reply") {
+		t.Fatalf("expected unexpected attach reply error, got %v", err)
+	}
+
+	// DialAttach rejects unexpected Op.
+	sockWrongOp := serveOneReply(t, func(conn net.Conn) error {
+		if _, _, _, err := remoteproto.ReadFrame(conn, statusQueryMaxBytes); err != nil {
+			return err
+		}
+		_, err := remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{Op: "weird"}, statusQueryMaxBytes)
+		return err
+	})
+	if _, err := DialAttach(sockWrongOp, "p", "r", ""); err == nil || !strings.Contains(err.Error(), "unexpected bridge attach status") {
+		t.Fatalf("expected unexpected attach status error, got %v", err)
+	}
+}
+
+func TestWritePrivateFileReadTailStartSubprocessAndRunMain(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// writePrivateFileNoFollow writes regular 0600 file and rejects symlink with ELOOP.
+	regPath := filepath.Join(tmpDir, "priv.pid")
+	if err := writePrivateFileNoFollow(regPath, []byte("12345\n")); err != nil {
+		t.Fatalf("writePrivateFileNoFollow regular: %v", err)
+	}
+	info, err := os.Lstat(regPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 file, got mode=%o err=%v", info.Mode().Perm(), err)
+	}
+	symPath := filepath.Join(tmpDir, "sym.pid")
+	if err := os.Symlink(regPath, symPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFileNoFollow(symPath, []byte("evil\n")); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("expected ELOOP for symlink writePrivateFileNoFollow, got %v", err)
+	}
+
+	// readTailFile trims small file, returns empty for missing/symlink/dir, and caps > 4 KiB to tail.
+	if got := readTailFile(regPath); got != "12345" {
+		t.Fatalf("expected trimmed 12345, got %q", got)
+	}
+	if got := readTailFile(filepath.Join(tmpDir, "missing")); got != "" {
+		t.Fatalf("expected empty for missing tail file, got %q", got)
+	}
+	if got := readTailFile(symPath); got != "" {
+		t.Fatalf("expected empty for symlink tail file, got %q", got)
+	}
+	if got := readTailFile(tmpDir); got != "" {
+		t.Fatalf("expected empty for directory tail file, got %q", got)
+	}
+	bigLog := filepath.Join(tmpDir, "big.err")
+	bigContent := strings.Repeat("A", errLogTailMaxBytes*2) + "TAIL-SENTINEL\n"
+	if err := os.WriteFile(bigLog, []byte(bigContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tail := readTailFile(bigLog)
+	if len(tail) > errLogTailMaxBytes || !strings.HasSuffix(tail, "TAIL-SENTINEL") {
+		t.Fatalf("expected capped tail ending in TAIL-SENTINEL, got len=%d suffix=%q", len(tail), tail[max(0, len(tail)-20):])
+	}
+
+	// StartSubprocess validation and early-exit failure using a real shell script.
+	if _, err := StartSubprocess("", "/a", "/b", "/c", false); err == nil {
+		t.Fatal("expected error for missing StartSubprocess args")
+	}
+	failScript := filepath.Join(tmpDir, "fail-bridge.sh")
+	if err := os.WriteFile(failScript, []byte("#!/bin/sh\necho 'synthetic-bridge-err' >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mntDir := filepath.Join(tmpDir, "mnt")
+	pidFile := filepath.Join(tmpDir, "bridge.pid")
+	// Place a regular file at sockPath to verify failed-start cleanup refuses to delete non-sockets.
+	nonSock := filepath.Join(tmpDir, "keep-regular")
+	if err := os.WriteFile(nonSock, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StartSubprocess(failScript, mntDir, nonSock, pidFile, true); err == nil || !strings.Contains(err.Error(), "synthetic-bridge-err") {
+		t.Fatalf("expected early-exit stderr detail from StartSubprocess, got %v", err)
+	}
+	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+		t.Fatalf("expected pidFile removed after early exit, got err=%v", err)
+	}
+	if _, err := os.Stat(nonSock); err != nil {
+		t.Fatalf("expected cleanup not to remove non-socket path: %v", err)
+	}
+
+	// RunMain flag validation, trailing args, and uint32 bounds checks.
+	if rc := RunMain([]string{"-unknown-flag"}); rc != 2 {
+		t.Fatalf("expected exit 2 for unknown RunMain flag, got %d", rc)
+	}
+	if rc := RunMain([]string{"-mnt", mntDir, "-sock", nonSock}); rc != 2 {
+		t.Fatalf("expected exit 2 when -bridge omitted, got %d", rc)
+	}
+	if rc := RunMain([]string{"-bridge", "-mnt", mntDir, "-sock", nonSock, "extra-arg"}); rc != 2 {
+		t.Fatalf("expected exit 2 for trailing positional arg, got %d", rc)
+	}
+	if rc := RunMain([]string{"-bridge", "-mnt", mntDir, "-sock", nonSock, "-guest-uid", "4294967296"}); rc != 2 {
+		t.Fatalf("expected exit 2 for uint32 overflow -guest-uid, got %d", rc)
+	}
+	if rc := RunMain([]string{"-bridge", "-mnt", mntDir, "-sock", nonSock, "-guest-gid", "4294967296"}); rc != 2 {
+		t.Fatalf("expected exit 2 for uint32 overflow -guest-gid, got %d", rc)
 	}
 }

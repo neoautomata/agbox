@@ -63,18 +63,19 @@ func parseGlobalArgs(args []string) (globalOpts, error) {
 	return opts, errHelp
 }
 
-func parseVersionArgs(args []string) error {
+func parseVersionArgs(args []string) (bool, error) {
+	allowRoot := false
 	for _, a := range args {
 		switch a {
 		case "-h", "--help":
-			return errHelp
+			return false, errHelp
 		case "--allow-root":
-			continue
+			allowRoot = true
 		default:
-			return fmt.Errorf("unknown version argument: %s (expected no arguments)", a)
+			return false, fmt.Errorf("unknown version argument: %s (expected no arguments)", a)
 		}
 	}
-	return nil
+	return allowRoot, nil
 }
 
 func checkRootExecution(euid int, envAllowRoot, flagAllowRoot bool) (string, error) {

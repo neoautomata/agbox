@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -142,6 +143,7 @@ type appRuntime struct {
 	StartRemoteBridge    func(mntDir, sockPath, pidFile string, dieWithParent bool) (int, error)
 	WaitServeUI          func(ctx context.Context, port int, sandbox string) bool
 	ProbeServeUI         func(ctx context.Context, port int) bool
+	serveProbeClient     *http.Client
 }
 
 func newApp() (*appRuntime, error) {
@@ -149,13 +151,16 @@ func newApp() (*appRuntime, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Fall back to os.Args[0] when /proc/self/exe lookup fails.
 	exePath, err := os.Executable()
 	if err != nil && len(os.Args) > 0 {
 		exePath = os.Args[0]
 	}
+	// Keep exePath unchanged when symlink resolution fails.
 	if resolved, rErr := filepath.EvalSymlinks(exePath); rErr == nil {
 		exePath = resolved
 	}
+	// Leave runner nil when msb is absent so modes without msb still run.
 	var runner msb.Runner
 	if r, rErr := msb.NewExecRunner(""); rErr == nil {
 		runner = r
@@ -215,10 +220,12 @@ func newApp() (*appRuntime, error) {
 	app.StartRemoteBridge = func(mntDir, sockPath, pidFile string, dieWithParent bool) (int, error) {
 		return remotebridge.StartSubprocess(app.ExePath, mntDir, sockPath, pidFile, dieWithParent)
 	}
+	app.serveProbeClient = newServeProbeClient()
 	app.WaitServeUI = app.defaultWaitServeUI
 	app.ProbeServeUI = app.defaultProbeServeUI
 	app.NotifySystemd = func(state string) {
 		if app.Getenv != nil {
+			// Ignore systemd notification errors because NOTIFY_SOCKET is optional.
 			_ = service.Notify(app.Getenv("NOTIFY_SOCKET"), state)
 		}
 	}
@@ -280,12 +287,32 @@ func (a *appRuntime) egid() int {
 	return config.GuestGID
 }
 
+func (a *appRuntime) out(text string) {
+	// Ignore terminal stdout write errors for help and status text.
+	_, _ = io.WriteString(a.Stdout, text)
+}
+
+func (a *appRuntime) outf(format string, args ...any) {
+	// Ignore terminal stdout write errors for status and prompt messages.
+	_, _ = fmt.Fprintf(a.Stdout, format, args...)
+}
+
+func (a *appRuntime) outln(args ...any) {
+	// Ignore terminal stdout write errors for status and prompt messages.
+	_, _ = fmt.Fprintln(a.Stdout, args...)
+}
+
+func (a *appRuntime) errf(format string, args ...any) {
+	// Ignore terminal stderr write errors for diagnostic messages.
+	_, _ = fmt.Fprintf(a.Stderr, format, args...)
+}
+
 func (a *appRuntime) logf(format string, args ...any) {
-	fmt.Fprintf(a.Stdout, "[agbox] "+format+"\n", args...)
+	a.outf("[agbox] "+format+"\n", args...)
 }
 
 func (a *appRuntime) warnf(format string, args ...any) {
-	fmt.Fprintf(a.Stderr, "[agbox] WARN: "+format+"\n", args...)
+	a.errf("[agbox] WARN: "+format+"\n", args...)
 }
 
 func (a *appRuntime) ensureMSB() error {
@@ -334,6 +361,7 @@ func checkKVMAccess() error {
 	if err != nil {
 		return fmt.Errorf("/dev/kvm is not accessible (%w). Run 'agbox setup'", err)
 	}
+	// Ignore close error after checking /dev/kvm read-write access.
 	_ = f.Close()
 	return nil
 }
@@ -427,16 +455,20 @@ func (a *appRuntime) startDisposableVM(ctx context.Context, prefix, snapshot, me
 	cleanup := func() {
 		cleanupOnce.Do(func() {
 			cancelDisp()
+			sandboxDestroyed := true
 			if sandboxCreated {
 				teardownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				rmRes, rmErr := a.MSB.Run(teardownCtx, msb.CommandRequest{Args: []string{"rm", "-f", dispSandbox}})
 				cancel()
 				if rmErr != nil && !isMSBSandboxNotFound(rmRes) {
+					sandboxDestroyed = false
 					a.warnf("Could not delete disposable sandbox %s: %v", dispSandbox, formatMSBError("msb rm", rmRes, rmErr))
 				}
 			}
-			if tdErr := mounttab.TeardownFilterDir(dispRunDir, a.MountCtl); tdErr != nil {
-				a.warnf("Could not delete run directory %s: %v", dispRunDir, tdErr)
+			if sandboxDestroyed {
+				if tdErr := mounttab.TeardownFilterDir(dispRunDir, a.MountCtl); tdErr != nil {
+					a.warnf("Could not delete run directory %s: %v", dispRunDir, tdErr)
+				}
 			}
 		})
 	}
@@ -488,6 +520,7 @@ func (l *runMetaLock) unlock() {
 	if l == nil || l.file == nil {
 		return
 	}
+	// Ignore unlock and close errors because closing the descriptor releases the flock.
 	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
 	_ = l.file.Close()
 	l.file = nil
@@ -507,7 +540,7 @@ func lockRunMeta(runFilterDir string) (*runMetaLock, error) {
 			return nil, fmt.Errorf("refusing non-regular run lock %q", lockPath)
 		}
 	}
-	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, fmt.Errorf("refusing symlinked run lock %q", lockPath)
@@ -515,7 +548,25 @@ func lockRunMeta(runFilterDir string) (*runMetaLock, error) {
 		return nil, fmt.Errorf("open run lock %s: %w", lockPath, err)
 	}
 	f := os.NewFile(uintptr(fd), lockPath)
+	st, err := f.Stat()
+	if err != nil {
+		// Ignore close error because stat already failed on this descriptor.
+		_ = f.Close()
+		return nil, fmt.Errorf("stat run lock %s: %w", lockPath, err)
+	}
+	if !st.Mode().IsRegular() {
+		// Ignore close error while rejecting a non-regular lock file.
+		_ = f.Close()
+		return nil, fmt.Errorf("refusing non-regular run lock %q", lockPath)
+	}
+	sysStat, ok := st.Sys().(*syscall.Stat_t)
+	if !ok || int(sysStat.Uid) != os.Geteuid() {
+		// Ignore close error while rejecting an unexpected lock owner.
+		_ = f.Close()
+		return nil, fmt.Errorf("refusing run lock %q owned by another user", lockPath)
+	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX); err != nil {
+		// Ignore close error because acquiring the flock already failed.
 		_ = f.Close()
 		return nil, fmt.Errorf("lock run metadata %s: %w", lockPath, err)
 	}
@@ -526,10 +577,10 @@ func (a *appRuntime) dispatch(ctx context.Context, args []string) int {
 	globalOpts, gErr := parseGlobalArgs(args)
 	if gErr != nil {
 		if errors.Is(gErr, errHelp) {
-			fmt.Fprint(a.Stdout, usageText())
+			a.out(usageText())
 			return 0
 		}
-		fmt.Fprintf(a.Stderr, "[agbox] ERROR: %v\n", gErr)
+		a.errf("[agbox] ERROR: %v\n", gErr)
 		return 1
 	}
 	return a.dispatchParsed(ctx, globalOpts)
@@ -545,20 +596,23 @@ func (a *appRuntime) dispatchParsed(ctx context.Context, globalOpts globalOpts) 
 	var err error
 	switch mode {
 	case "version":
-		if vErr := parseVersionArgs(rest); vErr != nil {
+		allowRoot, vErr := parseVersionArgs(rest)
+		if vErr != nil {
 			if errors.Is(vErr, errHelp) {
-				fmt.Fprint(a.Stdout, usageText())
+				a.out(usageText())
 				return 0
 			}
 			err = vErr
+		} else if uErr := a.verifyUser(allowRoot); uErr != nil {
+			err = uErr
 		} else {
-			fmt.Fprintf(a.Stdout, "agbox %s\n", version)
+			a.outf("agbox %s\n", version)
 			return 0
 		}
 	case "completion":
 		err = a.completion(rest)
 		if errors.Is(err, errHelp) {
-			fmt.Fprint(a.Stdout, completionUsageText())
+			a.out(completionUsageText())
 			return 0
 		}
 	case complete.SubcommandName:
@@ -572,43 +626,43 @@ func (a *appRuntime) dispatchParsed(ctx context.Context, globalOpts globalOpts) 
 	case "update":
 		err = a.update(ctx, rest)
 		if errors.Is(err, errHelp) {
-			fmt.Fprint(a.Stdout, updateUsageText())
+			a.out(updateUsageText())
 			return 0
 		}
 	case "auth":
 		err = a.auth(ctx, rest)
 		if errors.Is(err, errHelp) {
-			fmt.Fprint(a.Stdout, authUsageText())
+			a.out(authUsageText())
 			return 0
 		}
 	case "skills":
 		err = a.skills(ctx, rest)
 		if errors.Is(err, errHelp) {
-			fmt.Fprint(a.Stdout, skillsUsageText())
+			a.out(skillsUsageText())
 			return 0
 		}
 	case "rules":
 		err = a.rules(ctx, rest)
 		if errors.Is(err, errHelp) {
-			fmt.Fprint(a.Stdout, rulesUsageText())
+			a.out(rulesUsageText())
 			return 0
 		}
 	case "profile":
 		err = a.profile(ctx, rest)
 		if errors.Is(err, errHelp) {
-			fmt.Fprint(a.Stdout, profileUsageText())
+			a.out(profileUsageText())
 			return 0
 		}
 	case "share":
 		err = a.share(ctx, rest)
 		if errors.Is(err, errHelp) {
-			fmt.Fprint(a.Stdout, shareUsageText())
+			a.out(shareUsageText())
 			return 0
 		}
 	case "service":
 		err = a.serviceMode(ctx, rest)
 		if errors.Is(err, errHelp) {
-			fmt.Fprint(a.Stdout, serviceUsageText())
+			a.out(serviceUsageText())
 			return 0
 		}
 	case service.SubcommandName:
@@ -616,13 +670,13 @@ func (a *appRuntime) dispatchParsed(ctx context.Context, globalOpts globalOpts) 
 	case "remote":
 		err = a.remoteMode(ctx, rest)
 		if errors.Is(err, errHelp) {
-			fmt.Fprint(a.Stdout, remoteUsageText())
+			a.out(remoteUsageText())
 			return 0
 		}
 	case "run":
 		err = a.run(ctx, rest)
 		if errors.Is(err, errHelp) {
-			fmt.Fprint(a.Stdout, runUsageText())
+			a.out(runUsageText())
 			return 0
 		}
 	case "suspend":
@@ -636,20 +690,20 @@ func (a *appRuntime) dispatchParsed(ctx context.Context, globalOpts globalOpts) 
 	case "status":
 		err = a.status(ctx, rest)
 	default:
-		fmt.Fprintf(a.Stderr, "[agbox] ERROR: unknown mode %q (try: setup version completion create-base edit-base update auth skills rules profile share service remote run suspend resume stop remove status)\n", mode)
+		a.errf("[agbox] ERROR: unknown mode %q (try: setup version completion create-base edit-base update auth skills rules profile share service remote run suspend resume stop remove status)\n", mode)
 		return 1
 	}
 
 	if err != nil {
 		if errors.Is(err, errHelp) {
-			fmt.Fprint(a.Stdout, usageText())
+			a.out(usageText())
 			return 0
 		}
 		var passErr passthroughExitError
 		if errors.As(err, &passErr) {
 			return passErr.code
 		}
-		fmt.Fprintf(a.Stderr, "[agbox] ERROR: %v\n", err)
+		a.errf("[agbox] ERROR: %v\n", err)
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
@@ -667,6 +721,7 @@ func (a *appRuntime) dispatchParsed(ctx context.Context, globalOpts globalOpts) 
 // Main initializes a production appRuntime and dispatches args.
 func Main(args []string) int {
 	if len(args) > 0 && args[0] == complete.SubcommandName {
+		// Ignore env load errors because shell completion falls back to empty defaults.
 		env, _ := config.LoadEnv()
 		app := &appRuntime{
 			Env:    env,
@@ -678,15 +733,18 @@ func Main(args []string) int {
 	globalOpts, err := parseGlobalArgs(args)
 	if err != nil {
 		if errors.Is(err, errHelp) {
-			fmt.Print(usageText())
+			// Ignore terminal stdout write errors for help text.
+			_, _ = io.WriteString(os.Stdout, usageText())
 			return 0
 		}
-		fmt.Fprintf(os.Stderr, "[agbox] ERROR: %v\n", err)
+		// Ignore terminal stderr write errors for diagnostic messages.
+		_, _ = fmt.Fprintf(os.Stderr, "[agbox] ERROR: %v\n", err)
 		return 1
 	}
 	app, err := newApp()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[agbox] ERROR: %v\n", err)
+		// Ignore terminal stderr write errors for diagnostic messages.
+		_, _ = fmt.Fprintf(os.Stderr, "[agbox] ERROR: %v\n", err)
 		return 1
 	}
 	sigs := []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP}

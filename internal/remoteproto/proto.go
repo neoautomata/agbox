@@ -69,16 +69,16 @@ const (
 	// ReadDeadTimeout drops a connection when no traffic arrives within three heartbeats.
 	ReadDeadTimeout = 45 * time.Second
 
-	// DenyExitCode is the uniform exit code returned by agbox-remote on denial.
+	// DenyExitCode is the uniform exit code that agbox-remote returns on denial.
 	DenyExitCode = 126
 
-	// TimeoutExitCode is the exit code returned when an approved remote command times out.
+	// TimeoutExitCode is the exit code that agbox-remote returns when a remote command times out.
 	TimeoutExitCode = 124
 
-	// LocalErrorExitCode is the exit code returned for local agbox-remote CLI errors.
+	// LocalErrorExitCode is the exit code that agbox-remote returns for local CLI errors.
 	LocalErrorExitCode = 2
 
-	// DenyErrorMessage is the uniform error message printed on denial.
+	// DenyErrorMessage is the uniform error message that agbox-remote prints on denial.
 	DenyErrorMessage = "agbox-remote: command denied"
 )
 
@@ -149,7 +149,7 @@ type ResumePayload struct {
 	ConnSeq      uint64 `json:"conn_seq"`
 }
 
-// ResumeOKPayload confirms atomic takeover of the session on ConnSeq.
+// ResumeOKPayload acknowledges atomic takeover of the session on ConnSeq.
 type ResumeOKPayload struct {
 	ConnSeq uint64 `json:"conn_seq"`
 }
@@ -160,7 +160,7 @@ type CWDScope struct {
 	NotIn []string `json:"not_in,omitempty"`
 }
 
-// ExecRequest is one approved command sent from host broker to remote daemon.
+// ExecRequest carries one approved command from the host broker to the remote daemon.
 type ExecRequest struct {
 	ReqID          string     `json:"req_id"`
 	Executable     string     `json:"executable"`
@@ -176,7 +176,7 @@ type ExecRequest struct {
 	DenyCWDScopes  []CWDScope `json:"deny_cwd_scopes,omitempty"`
 }
 
-// ExecResponse is one command execution result returned from remote daemon or host broker.
+// ExecResponse carries one command execution result from the remote daemon or host broker.
 type ExecResponse struct {
 	ReqID           string `json:"req_id"`
 	Status          string `json:"status"`
@@ -197,7 +197,7 @@ type CancelPayload struct {
 	ReqID string `json:"req_id"`
 }
 
-// GuestRequest is the JSON payload written by agbox-remote into the FUSE bridge.
+// GuestRequest is the JSON payload that agbox-remote writes into the FUSE bridge.
 type GuestRequest struct {
 	Version        int      `json:"version"`
 	Executable     string   `json:"executable"`
@@ -208,7 +208,7 @@ type GuestRequest struct {
 	Reason         string   `json:"reason,omitempty"`
 }
 
-// BridgeMessage is exchanged between the FUSE bridge and host broker over remote.sock.
+// BridgeMessage carries control and execution messages between the FUSE bridge and host broker.
 type BridgeMessage struct {
 	Op       string        `json:"op"`
 	SlotID   string        `json:"slot_id,omitempty"`
@@ -229,7 +229,7 @@ type BridgeStatus struct {
 	Pending  int    `json:"pending"`
 }
 
-// DeniedResponse builds the uniform denial response returned to the guest.
+// DeniedResponse builds the uniform denial response for the guest.
 func DeniedResponse(reqID, operatorNote string) ExecResponse {
 	return ExecResponse{
 		ReqID:        reqID,
@@ -381,7 +381,13 @@ func ParseByteSize(raw string) (int, error) {
 		return 0, fmt.Errorf("invalid byte size %q (for example, 262144, 256K, or 2M)", raw)
 	}
 	n, err := strconv.Atoi(numPart)
-	if err != nil || n <= 0 {
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return 0, fmt.Errorf("byte size %q exceeds supported range", raw)
+		}
+		return 0, fmt.Errorf("invalid byte size %q: must be positive", raw)
+	}
+	if n <= 0 {
 		return 0, fmt.Errorf("invalid byte size %q: must be positive", raw)
 	}
 	if n > (1<<30)/mult {

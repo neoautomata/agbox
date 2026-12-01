@@ -230,6 +230,7 @@ func BuildCategoriesScript(cats []Category) string {
 	var b strings.Builder
 	b.WriteString("set -euo pipefail\n")
 	b.WriteString("export DEBIAN_FRONTEND=noninteractive\n")
+	b.WriteString("# Expand the root disk if /dev/vdb exists. Ignore failures on fixed images.\n")
 	b.WriteString("resize2fs /dev/vdb >/dev/null 2>&1 || true\n")
 	b.WriteString("mkdir -p /var/tmp && chmod 1777 /var/tmp\n")
 	b.WriteString("export TMPDIR=/var/tmp\n")
@@ -244,6 +245,7 @@ func BuildCategoriesScript(cats []Category) string {
 	}
 	b.WriteString("\napt-get clean\nrm -rf /var/lib/apt/lists/* /var/tmp/* /tmp/*\n")
 	b.WriteString("chown -R 1000:1000 /home/agent /workspace\n")
+	b.WriteString("# Discard unused blocks when the root filesystem supports trim. Ignore unsupported filesystems.\n")
 	b.WriteString("fstrim / >/dev/null 2>&1 || true\n")
 	return b.String()
 }
@@ -307,6 +309,7 @@ apt-get install -y -qq --no-install-recommends \
 if [ ! -x /usr/local/go/bin/go ]; then
   echo '[agbox]   -> Downloading upstream Go toolchain...'
   arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+  # Query the upstream Go version. Ignore network errors so apt golang-go installs instead.
   go_ver="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL 'https://go.dev/VERSION?m=text' 2>/dev/null | head -1 || true)"
   if [[ "${go_ver}" =~ ^go[0-9]+\.[0-9]+(\.[0-9]+|(rc|beta)[0-9]+)?$ ]] && [[ "${arch}" =~ ^[a-z0-9_]+$ ]]; then
     if curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "https://go.dev/dl/${go_ver}.linux-${arch}.tar.gz" -o /tmp/go.tgz && tar -C /usr/local -xzf /tmp/go.tgz; then
@@ -407,7 +410,7 @@ echo "[agbox]   -> pipx install esphome..."
 pipx install --force esphome
 echo "[agbox]   -> pipx install esptool..."
 pipx install --force esptool
-# Avoid a separate pipx platformio venv that skews from ESPHome's bundled PlatformIO.
+# Remove any separate pipx platformio venv so ESPHome uses its bundled PlatformIO. Ignore absence.
 pipx uninstall platformio >/dev/null 2>&1 || true
 esphome_venv_bin="$(dirname "$(readlink -f /home/agent/.local/bin/esphome)")"
 for bin_name in pio platformio piodebuggdb; do
@@ -528,6 +531,7 @@ func scriptCategoryEmbeddedRust() string {
   rustup target add riscv32imc-unknown-none-elf riscv32imac-unknown-none-elf
   if ! command -v cargo-binstall >/dev/null 2>&1; then
     echo "[agbox]   -> Installing cargo-binstall for prebuilt binary downloads..."
+    # Install cargo-binstall when available. Ignore errors because cargo install runs next as a fallback.
     curl -L --proto "=https" --proto-redir "=https" --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash || true
   fi
   if command -v cargo-binstall >/dev/null 2>&1; then
@@ -562,6 +566,7 @@ apt-get install -y -qq --no-install-recommends \
   build-essential ca-certificates curl git >/dev/null
 
 arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+# Query the latest Hugo release tag. Ignore API errors so the apt hugo package installs instead.
 hugo_ver="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://api.github.com/repos/gohugoio/hugo/releases/latest 2>/dev/null | grep -oE '"tag_name": *"v[^"]+"' | head -1 | sed -E 's/.*"v([^"]+)".*/\1/' || true)"
 if [[ "${hugo_ver}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]] && [[ "${arch}" =~ ^[a-z0-9_]+$ ]] && curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "https://github.com/gohugoio/hugo/releases/download/v${hugo_ver}/hugo_extended_${hugo_ver}_linux-${arch}.tar.gz" -o /tmp/hugo.tgz && tar -C /usr/local/bin -xzf /tmp/hugo.tgz hugo; then
   chmod 0755 /usr/local/bin/hugo

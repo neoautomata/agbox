@@ -43,6 +43,7 @@ func (a *appRuntime) reapOrphanRuns(ctx context.Context) {
 		}
 		runDir := filepath.Join(a.Env.DataDir, "run", dirID)
 		if hasMarker(filepath.Join(runDir, "detached")) ||
+			hasMarker(filepath.Join(runDir, "suspending")) ||
 			hasMarker(filepath.Join(runDir, "suspended")) ||
 			hasMarker(filepath.Join(runDir, "deleting")) {
 			continue
@@ -50,6 +51,7 @@ func (a *appRuntime) reapOrphanRuns(ctx context.Context) {
 		meta, mErr := config.LoadRunMeta(filepath.Join(runDir, "run.meta"))
 		ownerPID := meta.OwnerPID
 		if (mErr != nil || ownerPID <= 0) && isDigits(dirID) {
+			// Ignore parse errors because isDigits verified numeric characters and zero skips reaping.
 			ownerPID, _ = strconv.Atoi(dirID)
 		}
 		if ownerPID <= 0 || ownerPID == a.PID || isPIDAlive(ownerPID) {
@@ -93,6 +95,7 @@ func (a *appRuntime) reapStaleFilterDirs(ctx context.Context) {
 		dirID := entry.Name()
 		dirPath := filepath.Join(runRoot, dirID)
 		if hasMarker(filepath.Join(dirPath, "detached")) ||
+			hasMarker(filepath.Join(dirPath, "suspending")) ||
 			hasMarker(filepath.Join(dirPath, "suspended")) ||
 			hasMarker(filepath.Join(dirPath, "deleting")) {
 			continue
@@ -100,6 +103,7 @@ func (a *appRuntime) reapStaleFilterDirs(ctx context.Context) {
 		meta, mErr := config.LoadRunMeta(filepath.Join(dirPath, "run.meta"))
 		sbx := meta.Sandbox
 		if sbx == "" {
+			// Ignore invalid directory names because activeSandboxes skips empty sandbox names.
 			sbx, _ = sandboxFromRunDirID(dirID)
 		}
 		if sbx != "" && activeSandboxes[sbx] {
@@ -107,6 +111,7 @@ func (a *appRuntime) reapStaleFilterDirs(ctx context.Context) {
 		}
 		ownerPID := meta.OwnerPID
 		if (mErr != nil || ownerPID <= 0) && isDigits(dirID) {
+			// Ignore parse errors because isDigits verified numeric characters and zero skips liveness checks.
 			ownerPID, _ = strconv.Atoi(dirID)
 		}
 		if ownerPID > 0 && (ownerPID == a.PID || isPIDAlive(ownerPID)) {
@@ -121,6 +126,20 @@ func (a *appRuntime) reapStaleFilterDirs(ctx context.Context) {
 func hasMarker(path string) bool {
 	info, err := os.Lstat(path)
 	return err == nil && info.Mode().IsRegular()
+}
+
+func syncDir(dir string) error {
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), dir)
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 func writeMarkerAtomic(path, content string) error {
@@ -141,18 +160,22 @@ func writeMarkerAtomic(path, content string) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
+			// Ignore temporary file removal errors during rollback cleanup.
 			_ = os.Remove(tmpPath)
 		}
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
+		// Ignore close error because chmod already failed on the temporary file.
 		_ = tmp.Close()
 		return err
 	}
 	if _, err := io.WriteString(tmp, content); err != nil {
+		// Ignore close error because writing the temporary file already failed.
 		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
+		// Ignore close error because syncing the temporary file already failed.
 		_ = tmp.Close()
 		return err
 	}
@@ -163,7 +186,7 @@ func writeMarkerAtomic(path, content string) error {
 		return err
 	}
 	cleanup = false
-	return nil
+	return syncDir(dir)
 }
 
 func isPIDAlive(pid int) bool {
@@ -227,20 +250,43 @@ func (a *appRuntime) suspend(ctx context.Context, args []string) error {
 		return fmt.Errorf("metadata sandbox mismatch in %s: got %q, want %q", runFilterDir, meta.Sandbox, opts.Sandbox)
 	}
 
+	suspendingPath := filepath.Join(runFilterDir, "suspending")
+	if err := writeMarkerAtomic(suspendingPath, opts.Sandbox+"\n"); err != nil {
+		return fmt.Errorf("mark suspending sandbox %q: %w", opts.Sandbox, err)
+	}
+
 	a.logf("Suspending %s...", opts.Sandbox)
 	stopRes, err := a.MSB.Run(ctx, msb.CommandRequest{Args: stopSandboxArgs(opts.Sandbox, meta.Profile != "")})
 	if err != nil {
+		if rErr := os.Remove(suspendingPath); rErr != nil && !os.IsNotExist(rErr) {
+			a.warnf("Could not delete suspending marker for %s: %v", opts.Sandbox, rErr)
+		}
 		return formatMSBError("stop sandbox "+opts.Sandbox, stopRes, err)
 	}
 
 	meta.Continue = false
 	meta.ContinueSession = ""
-	if err := config.SaveRunMeta(suspendedPath, meta); err != nil {
-		return fmt.Errorf("save suspended metadata: %w", err)
+	saveErr := config.SaveRunMeta(suspendedPath, meta)
+	if saveErr == nil {
+		if rErr := os.Remove(suspendingPath); rErr != nil && !os.IsNotExist(rErr) {
+			a.warnf("Could not delete suspending marker for %s: %v", opts.Sandbox, rErr)
+		}
+		if rErr := os.Remove(filepath.Join(runFilterDir, "detached")); rErr != nil && !os.IsNotExist(rErr) {
+			a.warnf("Could not delete detached marker for %s: %v", opts.Sandbox, rErr)
+		}
 	}
-	_ = os.Remove(filepath.Join(runFilterDir, "detached"))
-	if err := mounttab.UnmountFilterDir(runFilterDir, a.MountCtl); err != nil {
-		return err
+	unmountErr := mounttab.UnmountFilterDir(runFilterDir, a.MountCtl)
+	if saveErr != nil {
+		if rErr := os.Remove(suspendingPath); rErr != nil && !os.IsNotExist(rErr) {
+			a.warnf("Could not delete suspending marker for %s: %v", opts.Sandbox, rErr)
+		}
+		if unmountErr != nil {
+			a.warnf("Could not unmount shares in %s: %v", runFilterDir, unmountErr)
+		}
+		return fmt.Errorf("save suspended metadata: %w", saveErr)
+	}
+	if unmountErr != nil {
+		return unmountErr
 	}
 
 	a.logf("Suspended %s (root disk preserved, FUSE shares unmounted). Resume with 'agbox resume %s'.", opts.Sandbox, opts.Sandbox)
@@ -395,6 +441,7 @@ func (a *appRuntime) resumeSandboxTracked(ctx context.Context, opts resumeOpts) 
 	var profLock *persist.ProfileLock
 	defer func() {
 		if profLock != nil {
+			// Ignore unlock error because process exit releases the profile flock.
 			_ = profLock.Unlock()
 		}
 	}()
@@ -444,7 +491,10 @@ func (a *appRuntime) resumeSandboxTracked(ctx context.Context, opts resumeOpts) 
 	var cleanupOnce sync.Once
 	cleanup := func() {
 		cleanupOnce.Do(func() {
-			if keepAlive || hasMarker(filepath.Join(runFilterDir, "deleting")) || (resumed && hasMarker(suspendedPath)) {
+			if keepAlive ||
+				hasMarker(filepath.Join(runFilterDir, "deleting")) ||
+				hasMarker(filepath.Join(runFilterDir, "suspending")) ||
+				(resumed && hasMarker(suspendedPath)) {
 				cancelRun()
 				return
 			}
@@ -454,15 +504,17 @@ func (a *appRuntime) resumeSandboxTracked(ctx context.Context, opts resumeOpts) 
 				return
 			}
 			cancelRun()
+			sandboxStopped := true
 			if sandboxStarted {
 				stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 				stopRes, stopErr := a.MSB.Run(stopCtx, msb.CommandRequest{Args: stopSandboxArgs(opts.Sandbox, meta.Profile != "")})
 				cancel()
 				if stopErr != nil {
+					sandboxStopped = false
 					a.warnf("Could not stop sandbox %s after failed resume: %v", opts.Sandbox, formatMSBError("msb stop", stopRes, stopErr))
 				}
 			}
-			if mountsActive {
+			if mountsActive && sandboxStopped {
 				if uErr := mounttab.UnmountFilterDir(runFilterDir, a.MountCtl); uErr != nil {
 					a.warnf("Could not unmount shares in %s: %v", runFilterDir, uErr)
 				}
@@ -599,7 +651,9 @@ func (a *appRuntime) resumeSandboxTracked(ctx context.Context, opts resumeOpts) 
 
 	detachedMarker := filepath.Join(runFilterDir, "detached")
 	_, execErr := a.execSession(runCtx, opts.Sandbox, meta, willDetach, false, opts.Supervised)
-	if hasMarker(suspendedPath) || hasMarker(filepath.Join(runFilterDir, "deleting")) {
+	if hasMarker(filepath.Join(runFilterDir, "suspending")) ||
+		hasMarker(suspendedPath) ||
+		hasMarker(filepath.Join(runFilterDir, "deleting")) {
 		keepAlive = true
 		return true, nil
 	}
@@ -661,7 +715,9 @@ func (a *appRuntime) stop(ctx context.Context, args []string) error {
 	rmRes, rmErr := a.destroySandbox(ctx, name, hasProfile && !isSuspended, hadRunDir)
 	if rmErr != nil {
 		if hadRunDir {
-			_ = os.Remove(deletingPath)
+			if rErr := os.Remove(deletingPath); rErr != nil && !os.IsNotExist(rErr) {
+				a.warnf("Could not delete deleting marker for %s: %v", name, rErr)
+			}
 		}
 		return formatMSBError("stop sandbox "+name, rmRes, rmErr)
 	}
@@ -687,12 +743,12 @@ func (a *appRuntime) remove(ctx context.Context, args []string) error {
 		if a.IsTTY == nil || !a.IsTTY() {
 			return errors.New("refusing to delete without --yes in non-interactive mode")
 		}
-		fmt.Fprintf(a.Stdout, "This command deletes all %s* sandboxes, snapshots (%s:*), and profile volumes (%s*).\n",
+		a.outf("This command deletes all %s* sandboxes, snapshots (%s:*), and profile volumes (%s*).\n",
 			sandboxPrefix, config.SnapGroup, persist.ProfileVolumePrefix)
-		fmt.Fprintf(a.Stdout, "It also deletes managed systemd user services (agbox@.service and agbox@*.service), active FUSE mounts, and %s.\n",
+		a.outf("It also deletes managed systemd user services (agbox@.service and agbox@*.service), active FUSE mounts, and %s.\n",
 			a.Env.DataDir)
-		fmt.Fprintln(a.Stdout, "It does not modify the msb binary or other sandboxes. It prunes only unused cached images.")
-		fmt.Fprint(a.Stdout, "Proceed? [y/N] ")
+		a.outln("It does not modify the msb binary or other sandboxes. It prunes only unused cached images.")
+		a.out("Proceed? [y/N] ")
 		sc := bufio.NewScanner(a.Stdin)
 		if !sc.Scan() {
 			return errors.New("aborted")
@@ -706,6 +762,8 @@ func (a *appRuntime) remove(ctx context.Context, args []string) error {
 	a.cleanupManagedServices(ctx)
 
 	runRoot := filepath.Join(a.Env.DataDir, "run")
+	var failedSandboxes []string
+	failedRunDirIDs := make(map[string]bool)
 
 	if mErr := a.ensureMSB(); mErr != nil {
 		a.warnf("Skipping msb resource deletion because msb is unavailable: %v", mErr)
@@ -719,6 +777,10 @@ func (a *appRuntime) remove(ctx context.Context, args []string) error {
 				}
 				if rmRes, rmErr := a.destroySandbox(ctx, sb.Name, sb.Running, true); rmErr != nil {
 					a.warnf("Could not delete sandbox %s: %v", sb.Name, formatMSBError("msb rm", rmRes, rmErr))
+					failedSandboxes = append(failedSandboxes, sb.Name)
+					if dirID, dErr := runDirIDFromSandbox(sb.Name); dErr == nil {
+						failedRunDirIDs[dirID] = true
+					}
 				}
 			}
 		}
@@ -803,11 +865,18 @@ func (a *appRuntime) remove(ctx context.Context, args []string) error {
 			if !entry.IsDir() {
 				continue
 			}
+			if failedRunDirIDs[entry.Name()] {
+				continue
+			}
 			dirPath := filepath.Join(runRoot, entry.Name())
 			if tdErr := mounttab.TeardownFilterDir(dirPath, a.MountCtl); tdErr != nil {
 				return tdErr
 			}
 		}
+	}
+
+	if len(failedSandboxes) > 0 {
+		return fmt.Errorf("could not delete sandboxes (%s). Kept %s to protect active FUSE mounts", strings.Join(failedSandboxes, ", "), a.Env.DataDir)
 	}
 
 	if info, stErr := os.Lstat(a.Env.DataDir); stErr == nil {
@@ -834,20 +903,20 @@ func (a *appRuntime) status(ctx context.Context, args []string) error {
 		return err
 	}
 
-	fmt.Fprintln(a.Stdout, "== agbox config ==")
-	fmt.Fprintf(a.Stdout, "data_dir: %s\n", a.Env.DataDir)
-	fmt.Fprintf(a.Stdout, "mask_vcs_default: %s\n", a.Env.MaskVCS)
+	a.outln("== agbox config ==")
+	a.outf("data_dir: %s\n", a.Env.DataDir)
+	a.outf("mask_vcs_default: %s\n", a.Env.MaskVCS)
 	if st, err := config.LoadFile(a.Env.ConfigFile); err == nil && st.Snapshot != "" {
-		fmt.Fprintf(a.Stdout, "base_snapshot: %s\n", st.Snapshot)
-		fmt.Fprintf(a.Stdout, "base_agent: %s\n", defaultStr(st.Agent, "both"))
-		fmt.Fprintf(a.Stdout, "base_image: %s\n", st.Image)
+		a.outf("base_snapshot: %s\n", st.Snapshot)
+		a.outf("base_agent: %s\n", defaultStr(st.Agent, "both"))
+		a.outf("base_image: %s\n", st.Image)
 		if st.Categories != "" {
-			fmt.Fprintf(a.Stdout, "categories: %s\n", st.Categories)
+			a.outf("categories: %s\n", st.Categories)
 		}
 	} else if err != nil && !os.IsNotExist(err) {
-		fmt.Fprintf(a.Stdout, "base_snapshot: error (%v)\n", err)
+		a.outf("base_snapshot: error (%v)\n", err)
 	} else {
-		fmt.Fprintln(a.Stdout, "base_snapshot: not configured")
+		a.outln("base_snapshot: not configured")
 	}
 
 	if mErr := a.ensureMSB(); mErr != nil {
@@ -858,23 +927,23 @@ func (a *appRuntime) status(ctx context.Context, args []string) error {
 	a.printRemoteStatus()
 
 	if a.MSB != nil {
-		fmt.Fprintln(a.Stdout, "\n== sandboxes ==")
+		a.outln("\n== sandboxes ==")
 		if lsRes, lErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"ls"}}); lErr == nil {
-			_, _ = a.Stdout.Write([]byte(lsRes.Stdout))
+			a.out(lsRes.Stdout)
 		} else {
-			fmt.Fprintf(a.Stdout, "error (%v)\n", formatMSBError("msb ls", lsRes, lErr))
+			a.outf("error (%v)\n", formatMSBError("msb ls", lsRes, lErr))
 		}
-		fmt.Fprintln(a.Stdout, "\n== snapshots ==")
+		a.outln("\n== snapshots ==")
 		if snapRes, sErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"snap", "ls"}}); sErr == nil {
-			_, _ = a.Stdout.Write([]byte(snapRes.Stdout))
+			a.out(snapRes.Stdout)
 		} else {
-			fmt.Fprintf(a.Stdout, "error (%v)\n", formatMSBError("msb snap ls", snapRes, sErr))
+			a.outf("error (%v)\n", formatMSBError("msb snap ls", snapRes, sErr))
 		}
-		fmt.Fprintln(a.Stdout, "\n== storage ==")
+		a.outln("\n== storage ==")
 		if dfRes, dErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"df"}}); dErr == nil {
-			_, _ = a.Stdout.Write([]byte(dfRes.Stdout))
+			a.out(dfRes.Stdout)
 		} else {
-			fmt.Fprintf(a.Stdout, "error (%v)\n", formatMSBError("msb df", dfRes, dErr))
+			a.outf("error (%v)\n", formatMSBError("msb df", dfRes, dErr))
 		}
 	}
 	return nil

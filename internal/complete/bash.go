@@ -50,6 +50,7 @@ _agbox_completions() {
   done
 
   local raw=""
+  # Completion must fail silently so helper errors never disrupt the shell prompt.
   raw="$("${cmd}" __complete -- "${args[@]}" 2>/dev/null)" || return 0
 
   local -a lines=()
@@ -74,30 +75,45 @@ _agbox_completions() {
   case "${directive}" in
     nospace)
       if type compopt >/dev/null 2>&1; then
+        # compopt requires interactive bash 4+ completion sessions.
         compopt -o nospace 2>/dev/null || true
       fi
       ;;
     file)
+      local flag_prefix=""
+      local path_cur="${cur}"
+      if [[ "${cur}" == --*=* ]]; then
+        flag_prefix="${cur%%=*}="
+        path_cur="${cur#*=}"
+      fi
       local -a file_matches=()
       local f=""
       while IFS= read -r f; do
         [[ -n "${f}" ]] || continue
-        file_matches+=("${f}")
-      done < <(compgen -f -- "${cur}")
+        file_matches+=("${flag_prefix}${f}")
+      done < <(compgen -f -- "${path_cur}")
       COMPREPLY+=("${file_matches[@]}")
       if type compopt >/dev/null 2>&1; then
+        # compopt requires interactive bash 4+ completion sessions.
         compopt -o filenames 2>/dev/null || true
       fi
       ;;
     dir)
+      local flag_prefix=""
+      local path_cur="${cur}"
+      if [[ "${cur}" == --*=* ]]; then
+        flag_prefix="${cur%%=*}="
+        path_cur="${cur#*=}"
+      fi
       local -a dir_matches=()
       local d=""
       while IFS= read -r d; do
         [[ -n "${d}" ]] || continue
-        dir_matches+=("${d}")
-      done < <(compgen -d -- "${cur}")
+        dir_matches+=("${flag_prefix}${d}")
+      done < <(compgen -d -- "${path_cur}")
       COMPREPLY+=("${dir_matches[@]}")
       if type compopt >/dev/null 2>&1; then
+        # compopt requires interactive bash 4+ completion sessions.
         compopt -o filenames 2>/dev/null || true
       fi
       ;;

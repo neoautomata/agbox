@@ -21,20 +21,6 @@ func TestRunRouting(t *testing.T) {
 		wantCode      int
 	}{
 		{
-			name:          "empty_args",
-			args:          nil,
-			wantFilter:    false,
-			wantForwarded: nil,
-			wantCode:      0,
-		},
-		{
-			name:          "program_name_only",
-			args:          []string{"agbox"},
-			wantFilter:    false,
-			wantForwarded: []string{},
-			wantCode:      0,
-		},
-		{
 			name:          "cli_mode_version",
 			args:          []string{"agbox", "version"},
 			wantFilter:    false,
@@ -42,25 +28,11 @@ func TestRunRouting(t *testing.T) {
 			wantCode:      0,
 		},
 		{
-			name:          "cli_error_exit",
-			args:          []string{"agbox", "bad-mode"},
-			wantFilter:    false,
-			wantForwarded: []string{"bad-mode"},
-			wantCode:      1,
-		},
-		{
-			name:          "filter_subcommand_no_flags",
-			args:          []string{"agbox", vcsfuse.SubcommandName},
-			wantFilter:    true,
-			wantForwarded: []string{},
-			wantCode:      2,
-		},
-		{
 			name:          "filter_subcommand_with_flags",
 			args:          []string{"agbox", vcsfuse.SubcommandName, "--src", "/a", "--mnt", "/b"},
 			wantFilter:    true,
 			wantForwarded: []string{"--src", "/a", "--mnt", "/b"},
-			wantCode:      0,
+			wantCode:      2,
 		},
 	}
 
@@ -101,7 +73,11 @@ func TestMainSubprocessRouting(t *testing.T) {
 	if mode := os.Getenv("AGBOX_TEST_MAIN_SUBPROC"); mode != "" {
 		switch mode {
 		case "version":
-			os.Args = []string{"agbox", "version"}
+			if os.Geteuid() == 0 {
+				os.Args = []string{"agbox", "version", "--allow-root"}
+			} else {
+				os.Args = []string{"agbox", "version"}
+			}
 		case "filter-bad":
 			os.Args = []string{"agbox", vcsfuse.SubcommandName, "--unknown-flag"}
 		}

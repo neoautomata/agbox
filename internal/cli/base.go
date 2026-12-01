@@ -17,6 +17,8 @@ import (
 	"agbox/internal/vcsfuse"
 )
 
+var errResizeToolMissing = errors.New("resize2fs is missing. Install e2fsprogs to expand the base root disk")
+
 func (a *appRuntime) setup(ctx context.Context, args []string) error {
 	opts, err := parseSetupArgs(args)
 	if err != nil {
@@ -36,6 +38,7 @@ func (a *appRuntime) setup(ctx context.Context, args []string) error {
 	if err := a.ensureMSB(); err != nil {
 		return fmt.Errorf("%w (run ./install.sh or 'curl --proto \"=https\" --proto-redir \"=https\" --tlsv1.2 -fsSL https://install.microsandbox.dev | sh')", err)
 	}
+	// Ignore msb --version errors because setup verifies msb doctor and smoke tests next.
 	if verRes, err := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"--version"}}); err == nil {
 		firstLine, _, _ := strings.Cut(strings.TrimSpace(verRes.Stdout), "\n")
 		a.logf("msb %s", firstLine)
@@ -367,7 +370,7 @@ func (a *appRuntime) editBase(ctx context.Context, args []string) error {
 		if err := a.verifyUser(opts.AllowRoot); err != nil {
 			return err
 		}
-		fmt.Fprint(a.Stdout, msb.FormatCategoriesTable())
+		a.out(msb.FormatCategoriesTable())
 		return nil
 	}
 	if err := a.requireSetup(opts.AllowRoot); err != nil {
@@ -391,11 +394,11 @@ func (a *appRuntime) editBase(ctx context.Context, args []string) error {
 		if a.IsTTY == nil || !a.IsTTY() {
 			return errors.New("not a TTY and no --add or --cmd given. Use: agbox edit-base --add core,go,rust,esphome or --cmd \"...\"")
 		}
-		fmt.Fprint(a.Stdout, msb.FormatCategoriesTable())
+		a.out(msb.FormatCategoriesTable())
 		if st.Categories != "" {
-			fmt.Fprintf(a.Stdout, "Installed categories: %s\n", st.Categories)
+			a.outf("Installed categories: %s\n", st.Categories)
 		}
-		fmt.Fprintln(a.Stdout, "\nEnter categories to install (numbers or names, 'all', or press Enter for a shell):")
+		a.outln("\nEnter categories to install (numbers or names, 'all', or press Enter for a shell):")
 		sc := bufio.NewScanner(a.Stdin)
 		if !sc.Scan() {
 			if sErr := sc.Err(); sErr != nil {
@@ -417,12 +420,10 @@ func (a *appRuntime) editBase(ctx context.Context, args []string) error {
 
 	wasRunning := baseInfo.Running
 	if err := a.ensureSparseRootDiskSize(ctx, wasRunning); err != nil {
-		a.warnf("Could not expand base root disk: %v", err)
-		if checkRes, cErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"ls"}}); cErr == nil {
-			if refreshed, ok := msb.FindSandbox(msb.ParseSandboxList(checkRes.Stdout), config.BaseSandbox); ok {
-				wasRunning = refreshed.Running
-			}
+		if !errors.Is(err, errResizeToolMissing) {
+			return fmt.Errorf("expand base root disk: %w", err)
 		}
+		a.warnf("Could not expand base root disk: %v", err)
 	}
 
 	baseStarted := false
@@ -472,8 +473,8 @@ func (a *appRuntime) editBase(ctx context.Context, args []string) error {
 	}
 
 	if opts.Shell {
-		fmt.Fprintln(a.Stdout, "Interactive shell in the base sandbox.")
-		fmt.Fprintf(a.Stdout, "Changes persist in %q and (after snapshotting) in future run microVMs.\n", config.BaseSandbox)
+		a.outln("Interactive shell in the base sandbox.")
+		a.outf("Changes persist in %q and (after snapshotting) in future run microVMs.\n", config.BaseSandbox)
 		shellArgs := msb.BuildExecArgs(msb.ExecCmdOpts{
 			Sandbox: config.BaseSandbox,
 			User:    "root",
@@ -562,7 +563,7 @@ func (a *appRuntime) ensureSparseRootDiskSize(ctx context.Context, isRunning boo
 	}
 	r2fs, ok := findTool("resize2fs")
 	if !ok {
-		return errors.New("resize2fs is not installed. Install e2fsprogs to expand the base root disk")
+		return errResizeToolMissing
 	}
 	e2fsck, hasE2fsck := findTool("e2fsck")
 

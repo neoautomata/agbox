@@ -23,11 +23,49 @@ Options:
 EOF
 }
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+SCRIPT_DIR="$(CDPATH="" cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 BUILD_TMP_DIR=""
 MSB_INSTALLER_TMP=""
 INSTALL_STAGE_BIN=""
 INSTALL_STAGE_COMP=""
+
+strip_trailing_slashes() {
+  local p="$1"
+  while [[ "${p}" != "/" && "${p}" == */ ]]; do
+    p="${p%/}"
+  done
+  printf '%s' "${p}"
+}
+
+check_safe_dir_ancestors() {
+  local cur=""
+  cur="$(strip_trailing_slashes "$1")"
+  [[ -n "${cur}" ]] || die "Target directory path is empty."
+  while :; do
+    if [[ -L "${cur}" ]]; then
+      die "Refusing to use symlink directory at ${cur}."
+    fi
+    if [[ -e "${cur}" && ! -d "${cur}" ]]; then
+      die "Refusing to use non-directory path at ${cur}."
+    fi
+    if [[ "${cur}" == "/" || "${cur}" == "." ]]; then
+      break
+    fi
+    local parent=""
+    parent="$(strip_trailing_slashes "$(dirname -- "${cur}")")"
+    if [[ "${parent}" == "${cur}" ]]; then
+      break
+    fi
+    cur="${parent}"
+  done
+}
+
+check_safe_target_file() {
+  local target=""
+  target="$(strip_trailing_slashes "$1")"
+  [[ ! -L "${target}" ]] || die "Refusing to overwrite symlink at ${target}."
+  [[ ! -d "${target}" ]] || die "Refusing to overwrite directory at ${target}."
+}
 
 cleanup() {
   if [[ -n "${MSB_INSTALLER_TMP}" && -e "${MSB_INSTALLER_TMP}" ]]; then
@@ -48,9 +86,9 @@ cleanup() {
   BUILD_TMP_DIR=""
 }
 trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
-trap 'cleanup; exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 main() {
   local allow_root=0
@@ -99,6 +137,7 @@ main() {
   fi
 
   if [[ -z "${HOME:-}" ]]; then
+    # Ignore getent lookup failure because the next line fails when HOME stays empty.
     HOME="$(getent passwd "${euid}" | cut -d: -f6 || true)"
     [[ -n "${HOME}" ]] || die "HOME is not set."
     export HOME
@@ -112,11 +151,56 @@ main() {
   else
     install_dir="${HOME}/.local/bin"
   fi
-  while [[ "${install_dir}" != "/" && "${install_dir}" == */ ]]; do
-    install_dir="${install_dir%/}"
-  done
-  [[ ! -L "${install_dir}/agbox" ]] || die "Refusing to overwrite symlink at ${install_dir}/agbox."
-  [[ ! -d "${install_dir}/agbox" ]] || die "Refusing to overwrite directory at ${install_dir}/agbox."
+  install_dir="$(strip_trailing_slashes "${install_dir}")"
+  local install_bin=""
+  if [[ "${install_dir}" == "/" ]]; then
+    install_bin="/agbox"
+  else
+    install_bin="${install_dir}/agbox"
+  fi
+  check_safe_dir_ancestors "${install_dir}"
+  check_safe_target_file "${install_bin}"
+
+  local comp_dir=""
+  local comp_file=""
+  if [[ "${skip_completion}" -eq 0 ]]; then
+    if [[ -n "${AGBOX_COMPLETION_DIR:-}" ]]; then
+      comp_dir="${AGBOX_COMPLETION_DIR}"
+    elif [[ "${euid}" -eq 0 ]]; then
+      if [[ -d /usr/share/bash-completion/completions || ! -d /etc/bash_completion.d ]]; then
+        comp_dir="/usr/share/bash-completion/completions"
+      else
+        comp_dir="/etc/bash_completion.d"
+      fi
+    else
+      comp_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/bash-completion/completions"
+    fi
+    comp_dir="$(strip_trailing_slashes "${comp_dir}")"
+    if [[ "${comp_dir}" == "/" ]]; then
+      comp_file="/agbox"
+    else
+      comp_file="${comp_dir}/agbox"
+    fi
+    check_safe_dir_ancestors "${comp_dir}"
+    check_safe_target_file "${comp_file}"
+  fi
+
+  if [[ "${remote_only}" -eq 0 ]]; then
+    local data_dir=""
+    if [[ -n "${AGBOX_DATA_DIR:-}" ]]; then
+      data_dir="${AGBOX_DATA_DIR}"
+    else
+      data_dir="${HOME}/.local/share/agbox"
+    fi
+    data_dir="$(strip_trailing_slashes "${data_dir}")"
+    local rules_dir=""
+    if [[ "${data_dir}" == "/" ]]; then
+      rules_dir="/rules"
+    else
+      rules_dir="${data_dir}/rules"
+    fi
+    check_safe_dir_ancestors "${rules_dir}"
+  fi
 
   if [[ "${remote_only}" -eq 0 && -f /etc/os-release ]]; then
     # shellcheck disable=SC1091
@@ -139,6 +223,7 @@ main() {
     # 2. Check glibc 2.28 or newer (required by microsandbox).
     command -v getconf >/dev/null 2>&1 || die "getconf is missing. install.sh cannot check the glibc version."
     local gl=""
+    # Ignore getconf errors because the next line fails when the glibc version is empty.
     gl="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)"
     [[ -n "${gl}" ]] || die "install.sh requires GNU libc 2.28 or newer (getconf reports no glibc version)."
     if [[ "$(printf '%s\n' 2.28 "${gl}" | sort -V | awk 'NR==1{first=$0} END{if (NR>0) print first}')" != "2.28" ]]; then
@@ -155,7 +240,7 @@ main() {
       command -v curl >/dev/null 2>&1 || die "curl is missing. Install curl with: sudo apt-get install -y curl"
       log "msb is missing. Downloading the official microsandbox installer..."
       MSB_INSTALLER_TMP="$(mktemp)"
-      curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://install.microsandbox.dev -o "${MSB_INSTALLER_TMP}" || die "curl failed to download the msb installer."
+      curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 -fsSL https://install.microsandbox.dev -o "${MSB_INSTALLER_TMP}" || die "curl failed to download the msb installer."
       [[ -s "${MSB_INSTALLER_TMP}" ]] || die "The downloaded msb installer is empty."
       sh "${MSB_INSTALLER_TMP}" || die "The msb installer failed."
       rm -f "${MSB_INSTALLER_TMP}"
@@ -163,6 +248,7 @@ main() {
       command -v msb >/dev/null 2>&1 || die "msb is not on PATH."
     fi
     local msb_ver=""
+    # Ignore msb version errors because the log line uses "unknown" when empty.
     msb_ver="$(msb --version 2>/dev/null | awk 'NR==1{first=$0} END{if (NR>0) print first}' || true)"
     log "msb: ${msb_ver:-unknown}"
   else
@@ -173,59 +259,44 @@ main() {
   BUILD_TMP_DIR="$(mktemp -d)"
   log "Building agbox from ${SCRIPT_DIR}..."
   (
-    cd "${SCRIPT_DIR}"
+    CDPATH="" cd -- "${SCRIPT_DIR}"
     CGO_ENABLED=0 go build -o "${BUILD_TMP_DIR}/agbox" -buildvcs=false -trimpath ./cmd/agbox
   )
-  mkdir -p "${install_dir}"
-  [[ ! -L "${install_dir}/agbox" ]] || die "Refusing to overwrite symlink at ${install_dir}/agbox."
-  [[ ! -d "${install_dir}/agbox" ]] || die "Refusing to overwrite directory at ${install_dir}/agbox."
+  check_safe_dir_ancestors "${install_dir}"
+  mkdir -p -- "${install_dir}"
+  check_safe_target_file "${install_bin}"
   INSTALL_STAGE_BIN="$(mktemp "${install_dir}/.agbox.tmp.XXXXXX")"
   install -m 0755 "${BUILD_TMP_DIR}/agbox" "${INSTALL_STAGE_BIN}"
-  mv -f "${INSTALL_STAGE_BIN}" "${install_dir}/agbox"
+  mv -fT -- "${INSTALL_STAGE_BIN}" "${install_bin}"
   INSTALL_STAGE_BIN=""
-  log "Installed binary: ${install_dir}/agbox"
+  log "Installed binary: ${install_bin}"
 
   if [[ "${remote_only}" -eq 0 ]]; then
     [[ -f "${SCRIPT_DIR}/AGBOX_ENV_RULES.md" ]] || die "AGBOX_ENV_RULES.md is missing in ${SCRIPT_DIR}."
     log "Installing default sandbox rules..."
     if [[ "${euid}" -eq 0 ]]; then
-      "${install_dir}/agbox" rules add --allow-root --force "${SCRIPT_DIR}/AGBOX_ENV_RULES.md" >/dev/null
+      "${install_bin}" rules add --allow-root --force "${SCRIPT_DIR}/AGBOX_ENV_RULES.md" >/dev/null
     else
-      "${install_dir}/agbox" rules add --force "${SCRIPT_DIR}/AGBOX_ENV_RULES.md" >/dev/null
+      "${install_bin}" rules add --force "${SCRIPT_DIR}/AGBOX_ENV_RULES.md" >/dev/null
     fi
   fi
 
   if [[ "${skip_completion}" -eq 1 ]]; then
     log "Skipping bash completion (--skip-completion)."
   else
-    local comp_dir=""
-    if [[ -n "${AGBOX_COMPLETION_DIR:-}" ]]; then
-      comp_dir="${AGBOX_COMPLETION_DIR}"
-    elif [[ "${euid}" -eq 0 ]]; then
-      if [[ -d /usr/share/bash-completion/completions || ! -d /etc/bash_completion.d ]]; then
-        comp_dir="/usr/share/bash-completion/completions"
-      else
-        comp_dir="/etc/bash_completion.d"
-      fi
-    else
-      comp_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/bash-completion/completions"
-    fi
-    while [[ "${comp_dir}" != "/" && "${comp_dir}" == */ ]]; do
-      comp_dir="${comp_dir%/}"
-    done
-    mkdir -p "${comp_dir}"
-    [[ ! -L "${comp_dir}/agbox" ]] || die "Refusing to overwrite symlink at ${comp_dir}/agbox."
-    [[ ! -d "${comp_dir}/agbox" ]] || die "Refusing to overwrite directory at ${comp_dir}/agbox."
+    check_safe_dir_ancestors "${comp_dir}"
+    mkdir -p -- "${comp_dir}"
+    check_safe_target_file "${comp_file}"
     INSTALL_STAGE_COMP="$(mktemp "${comp_dir}/.agbox.tmp.XXXXXX")"
     if [[ "${euid}" -eq 0 ]]; then
-      "${install_dir}/agbox" completion --allow-root bash > "${INSTALL_STAGE_COMP}"
+      "${install_bin}" completion --allow-root bash > "${INSTALL_STAGE_COMP}"
     else
-      "${install_dir}/agbox" completion bash > "${INSTALL_STAGE_COMP}"
+      "${install_bin}" completion bash > "${INSTALL_STAGE_COMP}"
     fi
     chmod 0644 "${INSTALL_STAGE_COMP}"
-    mv -f "${INSTALL_STAGE_COMP}" "${comp_dir}/agbox"
+    mv -fT -- "${INSTALL_STAGE_COMP}" "${comp_file}"
     INSTALL_STAGE_COMP=""
-    log "Installed bash completion: ${comp_dir}/agbox"
+    log "Installed bash completion: ${comp_file}"
   fi
 
   # 5. Check host prerequisites and run the microVM smoke test.
@@ -236,9 +307,9 @@ main() {
   else
     log "Running 'agbox setup'..."
     if [[ "${euid}" -eq 0 ]]; then
-      "${install_dir}/agbox" setup --allow-root
+      "${install_bin}" setup --allow-root
     else
-      "${install_dir}/agbox" setup
+      "${install_bin}" setup
     fi
   fi
 

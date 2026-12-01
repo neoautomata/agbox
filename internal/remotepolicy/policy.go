@@ -1,10 +1,10 @@
-// Package remotepolicy parses, validates, hot-reloads, and evaluates
+// Package remotepolicy parses, checks, hot-reloads, and evaluates
 // structured remote command policies.
 //
 // Security properties:
 //   - Evaluation follows strict deny > ask > allow > session_allow > default_action precedence.
 //   - default_action only permits "ask" or "deny" and never "allow".
-//   - Positive arg_patterns are auto-anchored with \A(?:...)\z to prevent suffix smuggling.
+//   - Parse anchors positive arg_patterns with \A(?:...)\z to prevent suffix smuggling.
 //   - Built-in interpreter and wrapper guardrails block accidental allow rules on shells and wrappers.
 //   - Reloader opens policy files with O_NOFOLLOW, checks ownership and permissions, and fails
 //     closed to DENY-ALL on any I/O, permission, symlink, or parse error.
@@ -63,7 +63,7 @@ const (
 	OutputReviewAlways  OutputReviewMode = "always"
 )
 
-// Policy is the validated JSON policy document.
+// Policy holds one checked JSON policy document.
 type Policy struct {
 	Version            int              `json:"version"`
 	Description        string           `json:"description,omitempty"`
@@ -89,7 +89,7 @@ type AutoRedactConfig struct {
 	ExtraPatterns []string `json:"extra_patterns,omitempty"`
 }
 
-// AutoRedactEnabled reports whether baseline automatic redaction is enabled.
+// AutoRedactEnabled reports whether the policy enables baseline automatic redaction.
 func (c AutoRedactConfig) AutoRedactEnabled() bool {
 	if c.Enabled == nil {
 		return true
@@ -135,7 +135,7 @@ type SessionGrant struct {
 	OutputReview      bool
 }
 
-// EvalInput holds the structured request fields evaluated by Evaluate.
+// EvalInput holds the structured request fields for Evaluate.
 type EvalInput struct {
 	Executable     string
 	Args           []string
@@ -341,7 +341,7 @@ func IsPathWithin(candidate, root string) bool {
 	return cleanCand == cleanRoot || strings.HasPrefix(cleanCand, cleanRoot+"/")
 }
 
-// DefaultPolicy returns the built-in fail-closed default policy used when no policy file exists.
+// DefaultPolicy returns the built-in fail-closed policy when no policy file exists.
 func DefaultPolicy() *Policy {
 	enabled := true
 	return &Policy{
@@ -360,8 +360,8 @@ func DefaultPolicy() *Policy {
 	}
 }
 
-// Parse decodes and validates a strict JSON policy file.
-// It returns the compiled Policy, non-fatal operator warnings, and any validation error.
+// Parse decodes and checks a strict JSON policy file.
+// It returns the compiled Policy, non-fatal operator warnings, and any check error.
 func Parse(raw []byte) (*Policy, []string, error) {
 	if len(raw) == 0 {
 		return nil, nil, errors.New("policy file is empty")
@@ -501,7 +501,7 @@ func validateAndCompileRule(r *Rule, idx int, seenIDs map[string]bool) ([]string
 		return nil, fmt.Errorf("%s: args.max_args must be >= 0", label)
 	}
 	if r.Args.Exact != nil && (len(r.Args.Prefix) > 0 || len(r.Args.ArgPatterns) > 0 || r.Args.AllowAnyArgs) {
-		return nil, fmt.Errorf("%s: args.exact cannot be combined with prefix, arg_patterns, or allow_any_args", label)
+		return nil, fmt.Errorf("%s: do not combine args.exact with prefix, arg_patterns, or allow_any_args", label)
 	}
 	if len(r.Args.ArgPatterns) > MaxRulePatterns {
 		return nil, fmt.Errorf("%s: args.arg_patterns exceeds limit %d", label, MaxRulePatterns)
@@ -590,7 +590,7 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 		effectiveCWD = req.DefaultCWD
 	}
 
-	// Collect cwd scopes from executable+args-matching deny rules for remote canonical verification.
+	// Collect cwd scopes from executable and args matching deny rules for remote canonical checks.
 	var denyCWDScopes []remoteproto.CWDScope
 	for i := range p.Rules {
 		r := &p.Rules[i]
@@ -619,7 +619,8 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 		}
 	}
 
-	// Check ask rules next.
+	// Check ask rules next and collect their cwd scopes for auto-allow symlink protection.
+	var askCWDScopes []remoteproto.CWDScope
 	for i := range p.Rules {
 		r := &p.Rules[i]
 		if r.Action != ActionAsk {
@@ -627,6 +628,12 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 		}
 		if !ruleMatchesExecutable(r, req.Executable) || !ruleMatchesArgs(r, req.Args) {
 			continue
+		}
+		if len(r.CWDAllow) > 0 || len(r.CWDDeny) > 0 {
+			askCWDScopes = append(askCWDScopes, remoteproto.CWDScope{
+				In:    append([]string(nil), r.CWDAllow...),
+				NotIn: append([]string(nil), r.CWDDeny...),
+			})
 		}
 		if !ruleMatchesCWD(r, req.CWD, effectiveCWD, false) {
 			continue
@@ -641,6 +648,14 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 			MaxOutputBytes:    maxOut,
 			MaxExecTimeoutSec: maxTimeout,
 		}
+	}
+
+	// Combine deny and ask cwd scopes when auto-allowing so symlinks cannot enter ask-protected paths.
+	allowDenyScopes := denyCWDScopes
+	if len(askCWDScopes) > 0 {
+		allowDenyScopes = make([]remoteproto.CWDScope, 0, len(denyCWDScopes)+len(askCWDScopes))
+		allowDenyScopes = append(allowDenyScopes, denyCWDScopes...)
+		allowDenyScopes = append(allowDenyScopes, askCWDScopes...)
 	}
 
 	// Check allow rules next.
@@ -672,7 +687,7 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 			Reason:            "matched allow rule " + r.ID,
 			OutputReview:      r.OutputReview || p.PerRunOutputReview == OutputReviewAlways,
 			AllowCWDScope:     allowScope,
-			DenyCWDScopes:     denyCWDScopes,
+			DenyCWDScopes:     allowDenyScopes,
 			MaxOutputBytes:    maxOut,
 			MaxExecTimeoutSec: maxTimeout,
 		}
@@ -694,7 +709,7 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 					Action:            ActionAllow,
 					Reason:            "matched exact session approval",
 					OutputReview:      g.OutputReview || p.PerRunOutputReview == OutputReviewAlways,
-					DenyCWDScopes:     denyCWDScopes,
+					DenyCWDScopes:     allowDenyScopes,
 					MaxOutputBytes:    outCap,
 					MaxExecTimeoutSec: timeCap,
 					SessionMatched:    true,
@@ -940,17 +955,17 @@ func StarterPolicyJSON() []byte {
 			},
 		},
 	}
+	// Marshaling this fixed Policy struct with JSON-safe fields never fails.
 	raw, _ := json.MarshalIndent(p, "", "  ")
 	return append(raw, '\n')
 }
 
 // Reloader tracks a policy file on disk, hot-reloads changes, and fails closed to DENY-ALL on error.
 type Reloader struct {
-	mu        sync.Mutex
-	path      string
-	allowRoot bool
-	euid      int
-	sleepFn   func(time.Duration)
+	mu      sync.Mutex
+	path    string
+	euid    int
+	sleepFn func(time.Duration)
 
 	policy   *Policy
 	hash     [32]byte
@@ -962,18 +977,18 @@ type Reloader struct {
 
 // NewReloader loads path (when non-empty) or uses DefaultPolicy when path is empty.
 func NewReloader(path string, allowRoot bool) (*Reloader, []string, error) {
-	return newReloaderWith(path, allowRoot, os.Geteuid(), time.Sleep)
+	_ = allowRoot
+	return newReloaderWith(path, os.Geteuid(), time.Sleep)
 }
 
-func newReloaderWith(path string, allowRoot bool, euid int, sleepFn func(time.Duration)) (*Reloader, []string, error) {
+func newReloaderWith(path string, euid int, sleepFn func(time.Duration)) (*Reloader, []string, error) {
 	if sleepFn == nil {
 		sleepFn = time.Sleep
 	}
 	r := &Reloader{
-		path:      path,
-		allowRoot: allowRoot,
-		euid:      euid,
-		sleepFn:   sleepFn,
+		path:    path,
+		euid:    euid,
+		sleepFn: sleepFn,
 	}
 	if path == "" {
 		r.policy = DefaultPolicy()
@@ -1009,7 +1024,7 @@ func (r *Reloader) CheckReload() ReloadResult {
 	if r.path == "" {
 		return ReloadResult{RuleCount: len(r.policy.Rules)}
 	}
-	raw, err := readCheckedPolicyFile(r.path, r.allowRoot, r.euid)
+	raw, err := readCheckedPolicyFile(r.path, r.euid)
 	if err != nil {
 		return r.enterDenyAllLocked(err)
 	}
@@ -1024,7 +1039,7 @@ func (r *Reloader) CheckReload() ReloadResult {
 	if err != nil {
 		// Retry once after 50 ms to smooth over non-atomic editor truncate-and-write saves.
 		r.sleepFn(50 * time.Millisecond)
-		raw2, rErr := readCheckedPolicyFile(r.path, r.allowRoot, r.euid)
+		raw2, rErr := readCheckedPolicyFile(r.path, r.euid)
 		if rErr != nil {
 			return r.enterDenyAllLocked(rErr)
 		}
@@ -1078,7 +1093,7 @@ func (r *Reloader) Path() string {
 }
 
 func (r *Reloader) loadOnce() (*Policy, []string, [32]byte, error) {
-	raw, err := readCheckedPolicyFile(r.path, r.allowRoot, r.euid)
+	raw, err := readCheckedPolicyFile(r.path, r.euid)
 	if err != nil {
 		return nil, nil, [32]byte{}, err
 	}
@@ -1091,14 +1106,15 @@ func (r *Reloader) loadOnce() (*Policy, []string, [32]byte, error) {
 
 // LoadCheckedFile reads, checks ownership/permissions/symlinks, and parses a policy file.
 func LoadCheckedFile(path string, allowRoot bool) (*Policy, []string, error) {
-	raw, err := readCheckedPolicyFile(path, allowRoot, os.Geteuid())
+	_ = allowRoot
+	raw, err := readCheckedPolicyFile(path, os.Geteuid())
 	if err != nil {
 		return nil, nil, err
 	}
 	return Parse(raw)
 }
 
-func readCheckedPolicyFile(path string, allowRoot bool, euid int) ([]byte, error) {
+func readCheckedPolicyFile(path string, euid int) ([]byte, error) {
 	if path == "" {
 		return nil, errors.New("policy file path must not be empty")
 	}
@@ -1110,7 +1126,10 @@ func readCheckedPolicyFile(path string, allowRoot bool, euid int) ([]byte, error
 		return nil, fmt.Errorf("open policy file %q: %w", path, err)
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	defer func() {
+		// Closing a read-only policy descriptor cannot lose written data.
+		_ = f.Close()
+	}()
 
 	var st syscall.Stat_t
 	if err := syscall.Fstat(fd, &st); err != nil {
@@ -1119,7 +1138,7 @@ func readCheckedPolicyFile(path string, allowRoot bool, euid int) ([]byte, error
 	if (st.Mode & syscall.S_IFMT) != syscall.S_IFREG {
 		return nil, fmt.Errorf("refusing non-regular policy file %q", path)
 	}
-	if !(allowRoot && euid == 0 && st.Uid == 0) && int(st.Uid) != euid {
+	if int(st.Uid) != euid {
 		return nil, fmt.Errorf("policy file %q owner UID %d does not match current UID %d", path, st.Uid, euid)
 	}
 	if st.Mode&0o022 != 0 {

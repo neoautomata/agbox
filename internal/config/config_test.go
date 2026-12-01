@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -67,32 +68,13 @@ func TestFromLookupDefaultsAndOverrides(t *testing.T) {
 		t.Errorf("unexpected security defaults: %+v", env)
 	}
 
-	envRemoteOff, err := FromLookup("/home/alice", func(k string) string {
-		if k == "AGBOX_REMOTE" {
-			return "0"
-		}
-		return ""
-	})
-	if err != nil || envRemoteOff.RemoteDefault {
-		t.Errorf("FromLookup(AGBOX_REMOTE=0) = (%+v, %v), want RemoteDefault=false", envRemoteOff, err)
-	}
-	envRemoteOn, err := FromLookup("/home/alice", func(k string) string {
-		if k == "AGBOX_REMOTE" {
-			return "1"
-		}
-		return ""
-	})
-	if err != nil || !envRemoteOn.RemoteDefault {
-		t.Errorf("FromLookup(AGBOX_REMOTE=1) = (%+v, %v), want RemoteDefault=true", envRemoteOn, err)
-	}
-
 	overrides := map[string]string{
 		"AGBOX_DATA_DIR":           "/custom/data/",
 		"MSB_HOME":                 "/custom/msb/",
 		"AGBOX_CPUS":               "04",
-		"AGBOX_MEMORY":             "8G",
-		"AGBOX_ROOT_DISK":          "16G",
-		"AGBOX_PROFILE_DISK":       "20G",
+		"AGBOX_MEMORY":             "8g",
+		"AGBOX_ROOT_DISK":          "16g",
+		"AGBOX_PROFILE_DISK":       "2048m",
 		"AGBOX_OPENCODE_VERSION":   "1.19.5",
 		"AGBOX_AGY_INSTALLER_URL":  "https://example.com/install.sh",
 		"AGBOX_MASK_VCS":           "auto",
@@ -106,7 +88,7 @@ func TestFromLookupDefaultsAndOverrides(t *testing.T) {
 	if env2.DataDir != "/custom/data" || env2.MSBHome != "/custom/msb" {
 		t.Errorf("paths not cleaned: DataDir=%q MSBHome=%q", env2.DataDir, env2.MSBHome)
 	}
-	if env2.CPUs != "4" || env2.Memory != "8G" || env2.RootDisk != "16G" || env2.ProfileDisk != "20G" {
+	if env2.CPUs != "4" || env2.Memory != "8G" || env2.RootDisk != "16G" || env2.ProfileDisk != "2048M" {
 		t.Errorf("resource overrides failed: %+v", env2)
 	}
 	if env2.MaskVCS != MaskAuto || !env2.AllowOutsideHome || !env2.AllowRoot {
@@ -131,21 +113,19 @@ func TestFromLookupDefaultsAndOverrides(t *testing.T) {
 		{"AGBOX_CPUS": "+4"},
 		{"AGBOX_CPUS": "abc"},
 		{"AGBOX_MEMORY": "0G"},
+		{"AGBOX_MEMORY": "08G"},
 		{"AGBOX_MEMORY": "+8G"},
+		{"AGBOX_MEMORY": "9999999999999G"},
 		{"AGBOX_MEMORY": "4096"},
 		{"AGBOX_MEMORY": "-v /:/mnt"},
 		{"AGBOX_ROOT_DISK": "0M"},
+		{"AGBOX_ROOT_DISK": "050G"},
 		{"AGBOX_ROOT_DISK": "+50G"},
 		{"AGBOX_ROOT_DISK": "bad"},
 		{"AGBOX_PROFILE_DISK": "0G"},
+		{"AGBOX_PROFILE_DISK": "010G"},
 		{"AGBOX_PROFILE_DISK": "+10G"},
 		{"AGBOX_PROFILE_DISK": "bad"},
-		{"AGBOX_OPENCODE_VERSION": "latest; id"},
-		{"AGBOX_OPENCODE_VERSION": "1.0\nrm"},
-		{"AGBOX_OPENCODE_VERSION": "1.0\x01"},
-		{"AGBOX_OPENCODE_VERSION": "1.0\x7f"},
-		{"AGBOX_OPENCODE_VERSION": "1.0\u200B"},
-		{"AGBOX_OPENCODE_VERSION": "1.0\uFEFF"},
 		{"AGBOX_AGY_INSTALLER_URL": "http://example.com/install.sh"},
 		{"AGBOX_AGY_INSTALLER_URL": "file:///etc/passwd"},
 		{"AGBOX_AGY_INSTALLER_URL": "https://example.com/a b"},
@@ -166,12 +146,68 @@ func TestFromLookupDefaultsAndOverrides(t *testing.T) {
 		{"AGBOX_AGY_INSTALLER_URL": "https://example.com/test\u2066"},
 		{"AGBOX_AGY_INSTALLER_URL": "https://example.com/test\uFEFF"},
 		{"AGBOX_AGY_INSTALLER_URL": "https:///"},
+		{"AGBOX_AGY_INSTALLER_URL": "https://:443/install.sh"},
+		{"AGBOX_AGY_INSTALLER_URL": "https://:/install.sh"},
+		{"AGBOX_AGY_INSTALLER_URL": "https://u:p@example.com/install.sh"},
+		{"AGBOX_AGY_INSTALLER_URL": "https://user@example.com/install.sh"},
+		{"AGBOX_AGY_INSTALLER_URL": "https://@example.com/install.sh"},
 		{"AGBOX_DATA_DIR": "relative/data"},
 		{"MSB_HOME": "relative/msb"},
 	}
 	for _, badMap := range invalidEnvCases {
 		if _, err := FromLookup("/home/alice", func(k string) string { return badMap[k] }); err == nil {
 			t.Errorf("expected error for invalid env override %v", badMap)
+		}
+	}
+}
+
+func TestFromLookupRemoteDefault(t *testing.T) {
+	cases := []struct {
+		raw     string
+		want    bool
+		wantErr bool
+	}{
+		{"", true, false},
+		{"   ", true, false},
+		{"1", true, false},
+		{"true", true, false},
+		{"TRUE", true, false},
+		{"yes", true, false},
+		{"Yes", true, false},
+		{"on", true, false},
+		{" ON ", true, false},
+		{"0", false, false},
+		{"false", false, false},
+		{"FALSE", false, false},
+		{"no", false, false},
+		{"No", false, false},
+		{"off", false, false},
+		{" OFF ", false, false},
+		{"maybe", false, true},
+		{"2", false, true},
+		{"enabled", false, true},
+		{"disabled", false, true},
+		{"01", false, true},
+	}
+	for _, tc := range cases {
+		env, err := FromLookup("/home/alice", func(k string) string {
+			if k == "AGBOX_REMOTE" {
+				return tc.raw
+			}
+			return ""
+		})
+		if (err != nil) != tc.wantErr {
+			t.Errorf("FromLookup(AGBOX_REMOTE=%q) err = %v, wantErr %v", tc.raw, err, tc.wantErr)
+			continue
+		}
+		if tc.wantErr {
+			if !strings.Contains(err.Error(), "invalid AGBOX_REMOTE") {
+				t.Errorf("FromLookup(AGBOX_REMOTE=%q) err = %v, want invalid AGBOX_REMOTE", tc.raw, err)
+			}
+			continue
+		}
+		if env.RemoteDefault != tc.want {
+			t.Errorf("FromLookup(AGBOX_REMOTE=%q).RemoteDefault = %v, want %v", tc.raw, env.RemoteDefault, tc.want)
 		}
 	}
 }
@@ -221,8 +257,12 @@ func TestFromLookupCanonicalizesSymlinkAncestors(t *testing.T) {
 	// Self-referential symlink loop terminates cleanly without hanging.
 	loopA := filepath.Join(base, "loopA")
 	loopB := filepath.Join(base, "loopB")
-	_ = os.Symlink(loopB, loopA)
-	_ = os.Symlink(loopA, loopB)
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
 	if got := resolveLongestExistingAncestor(filepath.Join(loopA, "data")); got == "" {
 		t.Error("expected non-empty fallback path on symlink loop")
 	}
@@ -330,6 +370,27 @@ func TestNextSnapshotMember(t *testing.T) {
 	n3, ref3 := NextSnapshotMember(6, []string{"agbox:v2"}, "agbox")
 	if n3 != 7 || ref3 != "agbox:v7" {
 		t.Errorf("got (%d, %q), want (7, agbox:v7)", n3, ref3)
+	}
+
+	// Non-digit suffixes such as +5, -1, or empty are ignored.
+	n4, ref4 := NextSnapshotMember(2, []string{"agbox:v+5", "agbox:v-9", "agbox:v 8", "agbox:v"}, "agbox")
+	if n4 != 3 || ref4 != "agbox:v3" {
+		t.Errorf("got (%d, %q), want (3, agbox:v3)", n4, ref4)
+	}
+
+	// Counter at math.MaxInt clamps instead of wrapping to math.MinInt.
+	wantMaxRef := fmt.Sprintf("agbox:v%d", math.MaxInt)
+	nMaxRecorded, refMaxRecorded := NextSnapshotMember(math.MaxInt, nil, "agbox")
+	if nMaxRecorded != math.MaxInt || refMaxRecorded != wantMaxRef {
+		t.Errorf("NextSnapshotMember(MaxInt, nil) = (%d, %q), want (%d, %q)", nMaxRecorded, refMaxRecorded, math.MaxInt, wantMaxRef)
+	}
+	nMaxExisting, refMaxExisting := NextSnapshotMember(1, []string{wantMaxRef}, "agbox")
+	if nMaxExisting != math.MaxInt || refMaxExisting != wantMaxRef {
+		t.Errorf("NextSnapshotMember(1, [MaxInt]) = (%d, %q), want (%d, %q)", nMaxExisting, refMaxExisting, math.MaxInt, wantMaxRef)
+	}
+	nNearMax, refNearMax := NextSnapshotMember(math.MaxInt-1, nil, "agbox")
+	if nNearMax != math.MaxInt || refNearMax != wantMaxRef {
+		t.Errorf("NextSnapshotMember(MaxInt-1, nil) = (%d, %q), want (%d, %q)", nNearMax, refNearMax, math.MaxInt, wantMaxRef)
 	}
 }
 
@@ -512,6 +573,15 @@ func TestIsValidSizeSpec(t *testing.T) {
 		{"512M", true},
 		{"1g", true},
 		{"256m", true},
+		{" 8g ", true},
+		{"8589934591G", true},
+		{"8796093022207M", true},
+		{"8589934592G", false},
+		{"8796093022208M", false},
+		{"9999999999999G", false},
+		{"08G", false},
+		{"01M", false},
+		{"00G", false},
 		{"+10G", false},
 		{"+512M", false},
 		{"0G", false},
@@ -569,6 +639,11 @@ func TestEffectiveReadOnlyAndVCSPolicy(t *testing.T) {
 }
 
 func TestParseRunMetaNegativeInputs(t *testing.T) {
+	// Valid JSON followed by whitespace succeeds.
+	if got, err := ParseRunMeta(strings.NewReader("{\"sandbox\": \"s1\"}\n  \t ")); err != nil || got.Sandbox != "s1" {
+		t.Fatalf("ParseRunMeta(trailing whitespace) = (%+v, %v), want sandbox s1", got, err)
+	}
+
 	cases := []struct {
 		name string
 		json string
@@ -584,6 +659,17 @@ func TestParseRunMetaNegativeInputs(t *testing.T) {
 		{"invalid share vcs_policy", `{"sandbox": "s1", "shares": [{"index": 0, "vcs_policy": "bad"}]}`},
 		{"read-only share with vcs-hooks", `{"sandbox": "s1", "read_only": true, "shares": [{"index": 0, "guest_name": "g1", "vcs_policy": "vcs-hooks"}]}`},
 		{"conflicting remote_bridge and no_remote", `{"sandbox": "s1", "remote_bridge": true, "no_remote": true}`},
+		{"uppercase VCS-HOOKS on ro share", `{"sandbox": "s1", "read_only": true, "shares": [{"index": 0, "guest_name": "repo", "is_dir": true, "vcs_policy": "VCS-HOOKS"}]}`},
+		{"uppercase VCS policy", `{"sandbox": "s1", "shares": [{"index": 0, "guest_name": "repo", "is_dir": true, "vcs_policy": "VCS"}]}`},
+		{"whitespace VCS policy", `{"sandbox": "s1", "shares": [{"index": 0, "guest_name": "repo", "is_dir": true, "vcs_policy": " mask "}]}`},
+		{"invalid mask_mode", `{"sandbox": "s1", "mask_mode": "STRICT"}`},
+		{"unknown mask_mode", `{"sandbox": "s1", "mask_mode": "bogus"}`},
+		{"single-file share with vcs policy", `{"sandbox": "s1", "shares": [{"index": 0, "guest_name": "note.md", "is_dir": false, "vcs_policy": "vcs"}]}`},
+		{"single-file share with vcs-hooks policy", `{"sandbox": "s1", "shares": [{"index": 0, "guest_name": "note.md", "is_dir": false, "vcs_policy": "vcs-hooks"}]}`},
+		{"trailing JSON object", `{"sandbox": "s1"}{"sandbox": "s2"}`},
+		{"trailing JSON null", `{"sandbox": "s1"} null`},
+		{"trailing JSON scalar", `{"sandbox": "s1"} 123`},
+		{"trailing garbage", `{"sandbox": "s1"} garbage`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -728,6 +814,7 @@ func TestFromLookupVersionTokenAndPathControlChars(t *testing.T) {
 	// Shell metacharacters, leading dash/dot, and control chars in version fail.
 	for _, badVer := range []string{
 		"latest;id",
+		"latest; id",
 		"$(id)",
 		"`id`",
 		"-v1.0.0",
@@ -735,6 +822,11 @@ func TestFromLookupVersionTokenAndPathControlChars(t *testing.T) {
 		"1.0/2",
 		"1.0|cat",
 		"1.0&bg",
+		"1.0\nrm",
+		"1.0\x01",
+		"1.0\x7f",
+		"1.0\u200B",
+		"1.0\uFEFF",
 	} {
 		if _, err := FromLookup("/home/alice", func(k string) string {
 			if k == "AGBOX_OPENCODE_VERSION" {
@@ -772,28 +864,6 @@ func TestFromLookupVersionTokenAndPathControlChars(t *testing.T) {
 		}); err == nil {
 			t.Errorf("expected error for %s=%q", tc.key, tc.val)
 		}
-	}
-}
-
-func TestValidateRunMetaCanonicalFieldsAndSingleFileVCS(t *testing.T) {
-	cases := []struct {
-		name string
-		json string
-	}{
-		{"uppercase VCS-HOOKS on ro share", `{"sandbox": "s1", "read_only": true, "shares": [{"index": 0, "guest_name": "repo", "is_dir": true, "vcs_policy": "VCS-HOOKS"}]}`},
-		{"uppercase VCS policy", `{"sandbox": "s1", "shares": [{"index": 0, "guest_name": "repo", "is_dir": true, "vcs_policy": "VCS"}]}`},
-		{"whitespace VCS policy", `{"sandbox": "s1", "shares": [{"index": 0, "guest_name": "repo", "is_dir": true, "vcs_policy": " mask "}]}`},
-		{"invalid mask_mode", `{"sandbox": "s1", "mask_mode": "STRICT"}`},
-		{"unknown mask_mode", `{"sandbox": "s1", "mask_mode": "bogus"}`},
-		{"single-file share with vcs policy", `{"sandbox": "s1", "shares": [{"index": 0, "guest_name": "note.md", "is_dir": false, "vcs_policy": "vcs"}]}`},
-		{"single-file share with vcs-hooks policy", `{"sandbox": "s1", "shares": [{"index": 0, "guest_name": "note.md", "is_dir": false, "vcs_policy": "vcs-hooks"}]}`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := ParseRunMeta(strings.NewReader(tc.json)); err == nil {
-				t.Errorf("expected ParseRunMeta to reject %s", tc.name)
-			}
-		})
 	}
 }
 

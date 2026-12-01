@@ -4,11 +4,9 @@
 //   - Commands execute via execve directly (no shell) with Setsid (/dev/tty detached).
 //   - Child processes inherit PR_SET_NO_NEW_PRIVS via a dedicated single-use locked OS thread.
 //   - Startup sweeps /proc/self/fd to set FD_CLOEXEC on any unexpected inherited FDs > 2.
-//   - PATH is sanitized against relative, writable, or foreign-owned dirs and looked up via
-//     lookPathIn instead of Go exec.LookPath against host os.Getenv("PATH").
-//   - cwd is canonicalized, pinned with openat2(RESOLVE_NO_SYMLINKS), verified against both
-//     daemon --allow-cwd and broker allow/deny scopes, and passed via /proc/self/fd/<dirfd>.
-//   - Output is clamped to max 2 MiB combined, with a 16 MiB runaway drain SIGKILL ceiling.
+//   - SanitizePATH removes relative, writable, and foreign-owned dirs. LookPathIn resolves executables.
+//   - PinCWD canonicalizes cwd, pins it with openat2(RESOLVE_NO_SYMLINKS), and checks daemon and broker scopes.
+//   - ExecuteCommand clamps combined output to 2 MiB and sends SIGKILL after 16 MiB of runaway drain.
 package remotedaemon
 
 import (
@@ -98,6 +96,7 @@ func SweepUnexpectedFDs() {
 		if err != nil || fd <= 2 {
 			continue
 		}
+		// Ignore fcntl errors because descriptors can close between ReadDir and FcntlInt.
 		_, _ = unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC)
 	}
 }
@@ -241,6 +240,7 @@ func PinCWD(reqCWD, defaultCWD string, allowCWD []string, allowScope *remoteprot
 	closeOnErr := true
 	defer func() {
 		if closeOnErr {
+			// Ignore close error on the read-only directory descriptor during error cleanup.
 			_ = unix.Close(fd)
 		}
 	}()
@@ -286,13 +286,23 @@ func PinCWD(reqCWD, defaultCWD string, allowCWD []string, allowScope *remoteprot
 
 	for _, ds := range denyScopes {
 		canonDS := canonicalizeScope(ds)
-		if cwdMatchesScope(canonical, canonDS) || cwdMatchesScope(canonical, ds) || cwdMatchesScope(rawClean, ds) {
+		if cwdMatchesScope(canonical, canonDS) ||
+			(len(ds.In) > 0 && cwdMatchesScope(rawClean, ds) && !pathInAny(canonical, canonDS.NotIn)) {
 			return -1, "", fmt.Errorf("cwd %q matched policy deny_cwd_scopes", canonical)
 		}
 	}
 
 	closeOnErr = false
 	return fd, canonical, nil
+}
+
+func pathInAny(path string, roots []string) bool {
+	for _, root := range roots {
+		if remotepolicy.IsPathWithin(path, root) {
+			return true
+		}
+	}
+	return false
 }
 
 func canonicalizeScope(scope remoteproto.CWDScope) remoteproto.CWDScope {
@@ -350,6 +360,10 @@ func openDirNoSymlinks(absClean string) (int, error) {
 	if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EPERM) {
 		return -1, err
 	}
+	return openDirNoSymlinksFallback(absClean)
+}
+
+func openDirNoSymlinksFallback(absClean string) (int, error) {
 	// Component-wise fallback for kernels older than 5.6.
 	curFD, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -364,6 +378,7 @@ func openDirNoSymlinks(absClean string) (int, error) {
 			continue
 		}
 		nextFD, oErr := unix.Openat(curFD, seg, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		// Ignore close error on read-only intermediate directory descriptor.
 		_ = unix.Close(curFD)
 		if oErr != nil {
 			return -1, oErr
@@ -498,6 +513,7 @@ func ExecuteCommand(ctx context.Context, cfg ExecConfig, req remoteproto.ExecReq
 	dirFDClosed := false
 	closeDirFD := func() {
 		if !dirFDClosed {
+			// Ignore close error on read-only pinned directory descriptor.
 			_ = unix.Close(dirFD)
 			dirFDClosed = true
 		}
@@ -515,14 +531,9 @@ func ExecuteCommand(ctx context.Context, cfg ExecConfig, req remoteproto.ExecReq
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.WaitDelay = 2 * time.Second
 
+	// Leave cmd.Stdin nil when empty so os/exec attaches /dev/null.
 	if len(stdinBytes) > 0 {
 		cmd.Stdin = bytes.NewReader(stdinBytes)
-	} else {
-		devNull, err := os.Open(os.DevNull)
-		if err == nil {
-			cmd.Stdin = devNull
-			defer devNull.Close()
-		}
 	}
 
 	budget := &sharedOutputBudget{
@@ -642,6 +653,7 @@ func (b *sharedOutputBudget) setPID(pid int) {
 	alreadyKilled := b.killed
 	b.mu.Unlock()
 	if alreadyKilled && pid > 0 {
+		// Ignore kill error because the process group may have already exited.
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}
 }
@@ -688,6 +700,7 @@ func (w *boundedStreamWriter) Write(p []byte) (int, error) {
 
 	w.mu.Lock()
 	if storeN > 0 {
+		// bytes.Buffer.Write never returns an error.
 		_, _ = w.buf.Write(p[:storeN])
 	}
 	if overflow > 0 {
@@ -697,6 +710,7 @@ func (w *boundedStreamWriter) Write(p []byte) (int, error) {
 
 	if killNow {
 		if killPID > 0 {
+			// Ignore kill error because the process group may have already exited.
 			_ = syscall.Kill(-killPID, syscall.SIGKILL)
 		}
 		return 0, io.ErrClosedPipe

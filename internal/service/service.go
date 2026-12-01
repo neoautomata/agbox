@@ -4,7 +4,7 @@
 //   - ValidateName accepts only sandbox-safe ASCII names and rejects reserved names.
 //   - LoadSpec and SaveSpec reject symlinks with O_NOFOLLOW and write specs at mode 0600.
 //   - ValidateEnvFile and ParseEnvFile require regular files at mode 0600 or stricter with zero symlinks.
-//   - RenderTemplateUnit never embeds secrets and sets KillMode=mixed so the supervisor stops the microVM before FUSE teardown.
+//   - RenderTemplateUnit never embeds secrets and sets KillMode=mixed so the supervisor stops the microVM before FUSE unmounts.
 //   - InstallTemplateUnit rejects symlinked unit directories and files and writes agbox@.service atomically.
 package service
 
@@ -40,7 +40,7 @@ const (
 	maxEnvFileBytes  = 64 * 1024
 )
 
-// Spec stores the validated configuration for one managed agbox service.
+// Spec stores the checked configuration for one managed agbox service.
 type Spec struct {
 	Name         string           `json:"name"`
 	Agent        string           `json:"agent,omitempty"`
@@ -103,7 +103,7 @@ type Controller interface {
 // OSController runs real systemctl, journalctl, and loginctl commands.
 type OSController struct{}
 
-// UnitName returns the systemd instance unit name for a validated service name.
+// UnitName returns the systemd instance unit name for a checked service name.
 func UnitName(name string) string {
 	return "agbox@" + name + ".service"
 }
@@ -152,16 +152,33 @@ func validateSpec(spec Spec) error {
 	if _, err := ValidateName(spec.Name); err != nil {
 		return err
 	}
+	switch spec.Agent {
+	case "", "opencode", "antigravity":
+	default:
+		return fmt.Errorf("service %q has invalid agent %q (expected: opencode or antigravity)", spec.Name, spec.Agent)
+	}
 	switch spec.Mode {
 	case config.RunModeServe:
+		if spec.Agent == "antigravity" {
+			return fmt.Errorf("service %q serve mode supports only the opencode agent", spec.Name)
+		}
 		if spec.Port < 1 || spec.Port > 65535 {
 			return fmt.Errorf("service %q serve mode requires port in 1..65535, got %d", spec.Name, spec.Port)
 		}
 	case config.RunModeCmd:
+		if spec.Port != 0 {
+			return fmt.Errorf("service %q cmd mode does not accept port %d", spec.Name, spec.Port)
+		}
 		if strings.TrimSpace(spec.Cmd) == "" {
 			return fmt.Errorf("service %q cmd mode requires a non-empty command", spec.Name)
 		}
 	case config.RunModeRemoteControl:
+		if spec.Agent == "opencode" {
+			return fmt.Errorf("service %q remote-control mode supports only the antigravity agent", spec.Name)
+		}
+		if spec.Port != 0 {
+			return fmt.Errorf("service %q remote-control mode does not accept port %d", spec.Name, spec.Port)
+		}
 	default:
 		return fmt.Errorf("service %q has invalid mode %q (expected: serve, remote-control, or cmd)", spec.Name, spec.Mode)
 	}
@@ -175,8 +192,23 @@ func validateSpec(spec Spec) error {
 	default:
 		return fmt.Errorf("service %q has invalid default VCS policy %q (expected: mask, vcs, or vcs-hooks)", spec.Name, spec.DefaultVCS)
 	}
+	if spec.ReadOnly && spec.DefaultVCS == config.VCSAllowHooks {
+		return fmt.Errorf("service %q cannot combine read_only with default_vcs=%q", spec.Name, spec.DefaultVCS)
+	}
+	if spec.MaskMode == config.MaskOff && spec.ShareHub {
+		return fmt.Errorf("service %q cannot combine mask_mode=off with share_hub", spec.Name)
+	}
+	if spec.Persist && spec.Profile != "" {
+		return fmt.Errorf("service %q cannot combine persist with profile %q", spec.Name, spec.Profile)
+	}
+	if spec.NoNet && len(spec.NetSpecs) > 0 {
+		return fmt.Errorf("service %q cannot combine no_net with net_specs", spec.Name)
+	}
 	if spec.Remote && spec.NoRemote {
 		return fmt.Errorf("service %q cannot combine remote and no_remote", spec.Name)
+	}
+	if spec.EnvFile != "" && (!filepath.IsAbs(spec.EnvFile) || hasControlChars(spec.EnvFile)) {
+		return fmt.Errorf("service %q env_file %q must be an absolute path without control characters", spec.Name, spec.EnvFile)
 	}
 	return nil
 }
@@ -201,7 +233,7 @@ func SaveSpec(dataDir string, spec Spec) error {
 	return writeFileAtomicNoFollow(SpecPath(dataDir, spec.Name), data, 0o600)
 }
 
-// LoadSpec reads and validates a service Spec without following symlinks.
+// LoadSpec reads and checks a service Spec without following symlinks.
 func LoadSpec(dataDir, name string) (Spec, error) {
 	if _, err := ValidateName(name); err != nil {
 		return Spec{}, err
@@ -313,7 +345,10 @@ func ParseEnvFile(path string) (map[string]string, error) {
 		return nil, fmt.Errorf("open env file %q: %w", path, err)
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	defer func() {
+		// Ignore close errors on a read-only descriptor after reading the env file.
+		_ = f.Close()
+	}()
 
 	info, err := f.Stat()
 	if err != nil {
@@ -464,8 +499,13 @@ func Notify(socketPath, state string) error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	defer func() {
+		// Ignore close errors on a datagram socket after sending the state message.
+		_ = conn.Close()
+	}()
+	if err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return err
+	}
 	_, err = conn.Write([]byte(state))
 	return err
 }
@@ -576,7 +616,10 @@ func readRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	defer func() {
+		// Ignore close errors on a read-only descriptor after reading the file.
+		_ = f.Close()
+	}()
 
 	info, err := f.Stat()
 	if err != nil {
@@ -616,18 +659,22 @@ func writeFileAtomicNoFollow(path string, data []byte, mode os.FileMode) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
+			// Delete the staged temporary file on error paths. Ignore missing-file errors.
 			_ = os.Remove(tmpPath)
 		}
 	}()
 	if err := tmp.Chmod(mode); err != nil {
+		// Ignore close errors because chmod already failed and cleanup deletes tmpPath.
 		_ = tmp.Close()
 		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
+		// Ignore close errors because write already failed and cleanup deletes tmpPath.
 		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
+		// Ignore close errors because sync already failed and cleanup deletes tmpPath.
 		_ = tmp.Close()
 		return err
 	}
@@ -646,7 +693,10 @@ func syncParentDir(dir string) error {
 	if err != nil {
 		return fmt.Errorf("open parent directory %q for sync: %w", dir, err)
 	}
-	defer syscall.Close(dirFD)
+	defer func() {
+		// Ignore close errors on a read-only directory descriptor after fsync.
+		_ = syscall.Close(dirFD)
+	}()
 	if err := syscall.Fsync(dirFD); err != nil && !errors.Is(err, syscall.EINVAL) {
 		return fmt.Errorf("sync parent directory %q: %w", dir, err)
 	}
@@ -733,7 +783,7 @@ func (OSController) Enable(ctx context.Context, unit string, now bool) error {
 	if now {
 		args = append(args, "--now")
 	}
-	args = append(args, unit)
+	args = append(args, "--", unit)
 	return runSystemctl(ctx, args...)
 }
 
@@ -743,30 +793,30 @@ func (OSController) Disable(ctx context.Context, unit string, now bool) error {
 	if now {
 		args = append(args, "--now")
 	}
-	args = append(args, unit)
+	args = append(args, "--", unit)
 	return runSystemctl(ctx, args...)
 }
 
 // Start starts a systemd user unit.
 func (OSController) Start(ctx context.Context, unit string) error {
-	return runSystemctl(ctx, "--user", "start", unit)
+	return runSystemctl(ctx, "--user", "start", "--", unit)
 }
 
 // Stop stops a systemd user unit.
 func (OSController) Stop(ctx context.Context, unit string) error {
-	return runSystemctl(ctx, "--user", "stop", unit)
+	return runSystemctl(ctx, "--user", "stop", "--", unit)
 }
 
 // Restart restarts a systemd user unit.
 func (OSController) Restart(ctx context.Context, unit string) error {
-	return runSystemctl(ctx, "--user", "restart", unit)
+	return runSystemctl(ctx, "--user", "restart", "--", unit)
 }
 
 // Status reads the active state, sub-state, and unit-file state of a user unit.
 func (OSController) Status(ctx context.Context, unit string) (UnitState, error) {
 	cmd := exec.CommandContext(ctx, "systemctl", "--user", "show",
 		"--property=ActiveState,SubState,UnitFileState",
-		unit,
+		"--", unit,
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

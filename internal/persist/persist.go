@@ -421,17 +421,23 @@ func LoadAuthBundle(dataDir string, agents []string) (AuthBundle, error) {
 	if dataDir == "" {
 		return AuthBundle{}, errors.New("data directory path must not be empty")
 	}
-	if err := verifyOptionalDir(dataDir); err != nil {
+	dataExists, err := verifyOptionalDir(dataDir)
+	if err != nil {
 		return AuthBundle{}, err
+	}
+	if !dataExists {
+		return AuthBundle{}, nil
 	}
 	authRoot := filepath.Join(dataDir, "auth")
-	if err := verifyOptionalDir(authRoot); err != nil {
+	authExists, err := verifyOptionalDir(authRoot)
+	if err != nil {
 		return AuthBundle{}, err
 	}
-	if _, err := os.Lstat(authRoot); os.IsNotExist(err) {
+	if !authExists {
 		return AuthBundle{}, nil
 	}
 
+	callerUID := uint32(os.Geteuid())
 	var files []AuthFile
 	seenAgents := make(map[string]bool, len(agents))
 	for _, agent := range agents {
@@ -444,21 +450,34 @@ func LoadAuthBundle(dataDir string, agents []string) (AuthBundle, error) {
 			return AuthBundle{}, err
 		}
 		agentDir := filepath.Join(authRoot, agent)
-		if err := verifyOptionalDir(agentDir); err != nil {
+		agentExists, err := verifyOptionalDir(agentDir)
+		if err != nil {
 			return AuthBundle{}, err
 		}
-		if _, err := os.Lstat(agentDir); os.IsNotExist(err) {
+		if !agentExists {
 			continue
 		}
 		var agentFiles []AuthFile
 		hasRequired := true
 		for _, sp := range specs {
 			p := filepath.Join(agentDir, sp.Name)
-			data, exists, rErr := readSafeRegularFile(p, maxAuthFileBytes)
+			data, st, exists, rErr := readSafeRegularFileWithStat(p, maxAuthFileBytes)
 			if rErr != nil {
 				return AuthBundle{}, rErr
 			}
-			if !exists || len(data) == 0 {
+			if !exists {
+				if sp.Required {
+					hasRequired = false
+				}
+				continue
+			}
+			if st.Mode().Perm()&0o077 != 0 {
+				return AuthBundle{}, fmt.Errorf("credential file %s has unsafe mode %04o. Run chmod 600 %s", p, st.Mode().Perm(), p)
+			}
+			if sysSt, ok := st.Sys().(*syscall.Stat_t); ok && sysSt.Uid != callerUID {
+				return AuthBundle{}, fmt.Errorf("credential file %s owner UID %d does not match current UID %d", p, sysSt.Uid, callerUID)
+			}
+			if len(data) == 0 {
 				if sp.Required {
 					hasRequired = false
 				}
@@ -497,11 +516,11 @@ func AuthStatus(dataDir string) (map[string]bool, error) {
 
 // RemoveAuth deletes saved credentials for antigravity, opencode, or all from $DATA_DIR/auth.
 func RemoveAuth(dataDir, target string) error {
-	if err := verifyOptionalDir(dataDir); err != nil {
+	if _, err := verifyOptionalDir(dataDir); err != nil {
 		return err
 	}
 	authRoot := filepath.Join(dataDir, "auth")
-	if err := verifyOptionalDir(authRoot); err != nil {
+	if _, err := verifyOptionalDir(authRoot); err != nil {
 		return err
 	}
 	var agents []string
@@ -515,7 +534,7 @@ func RemoveAuth(dataDir, target string) error {
 	}
 	for _, ag := range agents {
 		agentDir := filepath.Join(authRoot, ag)
-		if err := verifyOptionalDir(agentDir); err != nil {
+		if _, err := verifyOptionalDir(agentDir); err != nil {
 			return err
 		}
 		if err := os.RemoveAll(agentDir); err != nil && !os.IsNotExist(err) {
@@ -704,6 +723,7 @@ func InstallSkill(skillsDir, srcPath string, force bool) (string, error) {
 		return "", fmt.Errorf("create staging directory: %w", err)
 	}
 	defer func() {
+		// Ignore cleanup error for the temporary staging directory on return.
 		_ = os.RemoveAll(workDir)
 	}()
 
@@ -789,7 +809,7 @@ func RemoveSkill(skillsDir, rawName string) error {
 	if err != nil {
 		return err
 	}
-	if err := verifyOptionalDir(skillsDir); err != nil {
+	if _, err := verifyOptionalDir(skillsDir); err != nil {
 		return err
 	}
 	target := filepath.Join(skillsDir, name)
@@ -806,22 +826,73 @@ func RemoveSkill(skillsDir, rawName string) error {
 	return os.RemoveAll(target)
 }
 
+func guestSymlinkGuardLoop(paths []string) string {
+	var b strings.Builder
+	b.WriteString("for p in")
+	for _, p := range paths {
+		b.WriteByte(' ')
+		b.WriteString(msb.ShellQuote(p))
+	}
+	b.WriteString("; do\n")
+	b.WriteString("  if [ -L \"$p\" ]; then\n")
+	b.WriteString("    echo \"agbox rejects symlinked guest path $p\" >&2\n")
+	b.WriteString("    exit 1\n")
+	b.WriteString("  fi\n")
+	b.WriteString("done\n")
+	return b.String()
+}
+
 // BuildGuestSkillsMountScript returns a root sh script that bind-mounts
 // /home/agent/.agbox-skills read-only into both agy and opencode skill paths.
 func BuildGuestSkillsMountScript() string {
-	return `set -eu
-mkdir -p /home/agent/.gemini/config/skills /home/agent/.config/opencode/skills
-chown 1000:1000 /home/agent/.gemini /home/agent/.gemini/config /home/agent/.config /home/agent/.config/opencode
-chmod 0700 /home/agent/.gemini /home/agent/.gemini/config /home/agent/.config /home/agent/.config/opencode
-if ! grep -Fqs ' /home/agent/.gemini/config/skills ' /proc/self/mountinfo; then
-  mount --bind /home/agent/.agbox-skills /home/agent/.gemini/config/skills
-  mount -o remount,ro,bind /home/agent/.gemini/config/skills
+	return buildGuestSkillsMountScriptForHome(config.GuestHome)
+}
+
+func buildGuestSkillsMountScriptForHome(guestHome string) string {
+	home := filepath.Clean(guestHome)
+	skillsSrc := filepath.Join(home, ".agbox-skills")
+	geminiDir := filepath.Join(home, ".gemini")
+	geminiCfg := filepath.Join(geminiDir, "config")
+	geminiSkills := filepath.Join(geminiCfg, "skills")
+	cfgDir := filepath.Join(home, ".config")
+	ocCfg := filepath.Join(cfgDir, "opencode")
+	ocSkills := filepath.Join(ocCfg, "skills")
+
+	guard := guestSymlinkGuardLoop([]string{
+		home,
+		skillsSrc,
+		geminiDir,
+		geminiCfg,
+		geminiSkills,
+		cfgDir,
+		ocCfg,
+		ocSkills,
+	})
+
+	return fmt.Sprintf(`set -eu
+%smkdir -p %s %s
+chown 1000:1000 %s %s %s %s
+chmod 0700 %s %s %s %s
+if ! grep -Fqs %s /proc/self/mountinfo; then
+  mount --bind %s %s
+  mount -o remount,ro,bind %s
 fi
-if ! grep -Fqs ' /home/agent/.config/opencode/skills ' /proc/self/mountinfo; then
-  mount --bind /home/agent/.agbox-skills /home/agent/.config/opencode/skills
-  mount -o remount,ro,bind /home/agent/.config/opencode/skills
+if ! grep -Fqs %s /proc/self/mountinfo; then
+  mount --bind %s %s
+  mount -o remount,ro,bind %s
 fi
-`
+`,
+		guard,
+		msb.ShellQuote(geminiSkills), msb.ShellQuote(ocSkills),
+		msb.ShellQuote(geminiDir), msb.ShellQuote(geminiCfg), msb.ShellQuote(cfgDir), msb.ShellQuote(ocCfg),
+		msb.ShellQuote(geminiDir), msb.ShellQuote(geminiCfg), msb.ShellQuote(cfgDir), msb.ShellQuote(ocCfg),
+		msb.ShellQuote(" "+geminiSkills+" "),
+		msb.ShellQuote(skillsSrc), msb.ShellQuote(geminiSkills),
+		msb.ShellQuote(geminiSkills),
+		msb.ShellQuote(" "+ocSkills+" "),
+		msb.ShellQuote(skillsSrc), msb.ShellQuote(ocSkills),
+		msb.ShellQuote(ocSkills),
+	)
 }
 
 // ValidateRuleName normalizes and checks a global rule name.
@@ -859,8 +930,12 @@ func InspectRulesDir(rulesDir string) ([]string, error) {
 	if err := validateMountDir(rulesDir, "rules"); err != nil {
 		return nil, err
 	}
-	if err := verifyOptionalDir(rulesDir); err != nil {
+	exists, err := verifyOptionalDir(rulesDir)
+	if err != nil {
 		return nil, err
+	}
+	if !exists {
+		return nil, nil
 	}
 	entries, err := os.ReadDir(rulesDir)
 	if os.IsNotExist(err) {
@@ -965,6 +1040,8 @@ func InstallRule(rulesDir, srcPath, overrideName string, force bool) (string, in
 	dstPath := filepath.Join(rulesDir, ruleName+".md")
 	if _, statErr := os.Lstat(dstPath); statErr == nil && !force {
 		return "", 0, fmt.Errorf("rule %q already exists (pass --force to replace it)", ruleName)
+	} else if statErr != nil && !os.IsNotExist(statErr) {
+		return "", 0, fmt.Errorf("stat rule %q: %w", dstPath, statErr)
 	}
 	if err := writeModeFileAtomic(dstPath, raw, 0o644); err != nil {
 		return "", 0, fmt.Errorf("write rule %q: %w", ruleName, err)
@@ -998,7 +1075,7 @@ func RemoveRule(rulesDir, rawName string) error {
 	if err != nil {
 		return err
 	}
-	if err := verifyOptionalDir(rulesDir); err != nil {
+	if _, err := verifyOptionalDir(rulesDir); err != nil {
 		return err
 	}
 	target := filepath.Join(rulesDir, name+".md")
@@ -1148,62 +1225,118 @@ func BuildGuestRulesMountScript() string {
 // BuildGuestRulesMountScriptWithOptions stages global rules and optional remote instructions
 // into /etc/agbox-global-rules and bind-mounts them read-only for agy and opencode.
 func BuildGuestRulesMountScriptWithOptions(hasRulesMount, includeRemote bool) string {
+	return buildGuestRulesMountScriptForHome(config.GuestHome, msb.GuestRulesMount, "/etc/agbox-global-rules", hasRulesMount, includeRemote)
+}
+
+func buildGuestRulesMountScriptForHome(guestHome, rulesMount, stageRoot string, hasRulesMount, includeRemote bool) string {
+	home := filepath.Clean(guestHome)
+	geminiDir := filepath.Join(home, ".gemini")
+	geminiCfg := filepath.Join(geminiDir, "config")
+	geminiAgents := filepath.Join(geminiCfg, "AGENTS.md")
+	geminiRules := filepath.Join(geminiCfg, "rules")
+	cfgDir := filepath.Join(home, ".config")
+	ocCfg := filepath.Join(cfgDir, "opencode")
+	ocAgents := filepath.Join(ocCfg, "AGENTS.md")
+	remoteDir := filepath.Join(home, ".agbox-remote")
+	remoteInst := filepath.Join(remoteDir, "INSTRUCTIONS.md")
+
+	guardPaths := []string{
+		home,
+		geminiDir,
+		geminiCfg,
+		geminiRules,
+		cfgDir,
+		ocCfg,
+	}
+	if hasRulesMount {
+		guardPaths = append(guardPaths, filepath.Clean(rulesMount))
+	}
+	if includeRemote {
+		guardPaths = append(guardPaths, remoteDir)
+	}
+	guard := guestSymlinkGuardLoop(guardPaths)
+
+	qStage := msb.ShellQuote(stageRoot)
 	var stagePart string
 	if hasRulesMount {
-		stagePart = buildGuestRulesStageScript(msb.GuestRulesMount, "/etc/agbox-global-rules")
+		stagePart = buildGuestRulesStageScript(rulesMount, stageRoot)
 	} else {
-		stagePart = `rm -rf /etc/agbox-global-rules
-mkdir -p /etc/agbox-global-rules/rules
-chmod 0755 /etc/agbox-global-rules /etc/agbox-global-rules/rules
-`
+		stagePart = fmt.Sprintf(`rm -rf %s
+mkdir -p %s
+chmod 0755 %s %s
+`, qStage, msb.ShellQuote(filepath.Join(stageRoot, "rules")), qStage, msb.ShellQuote(filepath.Join(stageRoot, "rules")))
 	}
 	var remotePart string
 	if includeRemote {
-		remotePart = `if [ -f /home/agent/.agbox-remote/INSTRUCTIONS.md ] && [ ! -L /home/agent/.agbox-remote/INSTRUCTIONS.md ]; then
-  if [ -s /etc/agbox-global-rules/AGENTS.md ]; then
-    printf '\n\n' >> /etc/agbox-global-rules/AGENTS.md
+		qStageAgents := msb.ShellQuote(filepath.Join(stageRoot, "AGENTS.md"))
+		qRemoteInst := msb.ShellQuote(remoteInst)
+		remotePart = fmt.Sprintf(`if [ -f %s ] && [ ! -L %s ]; then
+  if [ -s %s ]; then
+    printf '\n\n' >> %s
   fi
-  cat /home/agent/.agbox-remote/INSTRUCTIONS.md >> /etc/agbox-global-rules/AGENTS.md
+  cat %s >> %s
 fi
-`
+`, qRemoteInst, qRemoteInst, qStageAgents, qStageAgents, qRemoteInst, qStageAgents)
 	}
-	return `set -eu
-mkdir -p /home/agent/.gemini/config /home/agent/.config/opencode
-chown 1000:1000 /home/agent/.gemini /home/agent/.gemini/config /home/agent/.config /home/agent/.config/opencode
-chmod 0700 /home/agent/.gemini /home/agent/.gemini/config /home/agent/.config /home/agent/.config/opencode
+	qStageAgents := msb.ShellQuote(filepath.Join(stageRoot, "AGENTS.md"))
+	qStageRules := msb.ShellQuote(filepath.Join(stageRoot, "rules"))
+	return fmt.Sprintf(`set -eu
+%smkdir -p %s %s
+chown 1000:1000 %s %s %s %s
+chmod 0700 %s %s %s %s
 
-for mp in /home/agent/.gemini/config/AGENTS.md /home/agent/.config/opencode/AGENTS.md /home/agent/.gemini/config/rules; do
+for mp in %s %s %s; do
   if grep -Fqs " $mp " /proc/self/mountinfo; then
+    # Ignore unmount errors when prior mount entries already detached.
     umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
   fi
 done
-` + stagePart + remotePart + `if [ -f /etc/agbox-global-rules/AGENTS.md ]; then
-  chmod 0444 /etc/agbox-global-rules/AGENTS.md
+`,
+		guard,
+		msb.ShellQuote(geminiCfg), msb.ShellQuote(ocCfg),
+		msb.ShellQuote(geminiDir), msb.ShellQuote(geminiCfg), msb.ShellQuote(cfgDir), msb.ShellQuote(ocCfg),
+		msb.ShellQuote(geminiDir), msb.ShellQuote(geminiCfg), msb.ShellQuote(cfgDir), msb.ShellQuote(ocCfg),
+		msb.ShellQuote(geminiAgents), msb.ShellQuote(ocAgents), msb.ShellQuote(geminiRules),
+	) + stagePart + remotePart + fmt.Sprintf(`if [ -f %s ]; then
+  chmod 0444 %s
 fi
-if [ -s /etc/agbox-global-rules/AGENTS.md ]; then
-  for dst in /home/agent/.gemini/config/AGENTS.md /home/agent/.config/opencode/AGENTS.md; do
+if [ -s %s ]; then
+  for dst in %s %s; do
     rm -rf "$dst"
     : > "$dst"
     chown 1000:1000 "$dst"
     chmod 0644 "$dst"
-    mount --bind /etc/agbox-global-rules/AGENTS.md "$dst"
+    mount --bind %s "$dst"
     mount -o remount,ro,bind "$dst"
   done
 else
-  for dst in /home/agent/.gemini/config/AGENTS.md /home/agent/.config/opencode/AGENTS.md; do
+  for dst in %s %s; do
     if [ -f "$dst" ] && [ ! -L "$dst" ] && [ ! -s "$dst" ]; then
       rm -f "$dst"
     fi
   done
 fi
-if [ -n "$(ls -A /etc/agbox-global-rules/rules 2>/dev/null)" ]; then
-  mkdir -p /home/agent/.gemini/config/rules
-  chown 1000:1000 /home/agent/.gemini/config/rules
-  chmod 0755 /home/agent/.gemini/config/rules
-  mount --bind /etc/agbox-global-rules/rules /home/agent/.gemini/config/rules
-  mount -o remount,ro,bind /home/agent/.gemini/config/rules
+# Ignore ls stderr when the staged rules directory has no entries.
+if [ -n "$(ls -A %s 2>/dev/null)" ]; then
+  mkdir -p %s
+  chown 1000:1000 %s
+  chmod 0755 %s
+  mount --bind %s %s
+  mount -o remount,ro,bind %s
 fi
-`
+`,
+		qStageAgents, qStageAgents,
+		qStageAgents,
+		msb.ShellQuote(geminiAgents), msb.ShellQuote(ocAgents),
+		qStageAgents,
+		msb.ShellQuote(geminiAgents), msb.ShellQuote(ocAgents),
+		qStageRules,
+		msb.ShellQuote(geminiRules),
+		msb.ShellQuote(geminiRules),
+		msb.ShellQuote(geminiRules),
+		qStageRules, msb.ShellQuote(geminiRules),
+		msb.ShellQuote(geminiRules),
+	)
 }
 
 // ValidateProfileName checks a --profile name.
@@ -1262,6 +1395,7 @@ func (l *ProfileLock) Unlock() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
+	// Closing the file releases the flock even if explicit unlock fails.
 	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
 	err := l.file.Close()
 	l.file = nil
@@ -1289,6 +1423,8 @@ func LockProfile(dataDir, rawName string) (*ProfileLock, error) {
 		if !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("refusing non-regular profile lock %s", lockPath)
 		}
+	} else if !os.IsNotExist(sErr) {
+		return nil, fmt.Errorf("stat profile lock %s: %w", lockPath, sErr)
 	}
 	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
@@ -1300,14 +1436,17 @@ func LockProfile(dataDir, rawName string) (*ProfileLock, error) {
 	f := os.NewFile(uintptr(fd), lockPath)
 	st, err := f.Stat()
 	if err != nil {
+		// Close the lock file before returning the stat error.
 		_ = f.Close()
 		return nil, fmt.Errorf("stat profile lock %s: %w", lockPath, err)
 	}
 	if !st.Mode().IsRegular() {
+		// Close the non-regular file before returning the rejection error.
 		_ = f.Close()
 		return nil, fmt.Errorf("refusing non-regular profile lock %s", lockPath)
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		// Close the lock file before returning the flock error.
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			return nil, fmt.Errorf("another active agbox process holds the lock on profile %q", name)
@@ -1355,12 +1494,16 @@ func saveProfileMetaAt(dataDir string, meta ProfileMeta, now func() time.Time) e
 
 // ListProfiles returns sorted ProfileMeta entries stored under $DATA_DIR/profiles.
 func ListProfiles(dataDir string) ([]ProfileMeta, error) {
-	if err := verifyOptionalDir(dataDir); err != nil {
+	if exists, err := verifyOptionalDir(dataDir); err != nil {
 		return nil, err
+	} else if !exists {
+		return nil, nil
 	}
 	profilesRoot := filepath.Join(dataDir, "profiles")
-	if err := verifyOptionalDir(profilesRoot); err != nil {
+	if exists, err := verifyOptionalDir(profilesRoot); err != nil {
 		return nil, err
+	} else if !exists {
+		return nil, nil
 	}
 	entries, err := os.ReadDir(profilesRoot)
 	if os.IsNotExist(err) {
@@ -1420,15 +1563,15 @@ func RemoveProfileDir(dataDir, rawName string) error {
 	if err != nil {
 		return err
 	}
-	if err := verifyOptionalDir(dataDir); err != nil {
+	if _, err := verifyOptionalDir(dataDir); err != nil {
 		return err
 	}
 	profilesRoot := filepath.Join(dataDir, "profiles")
-	if err := verifyOptionalDir(profilesRoot); err != nil {
+	if _, err := verifyOptionalDir(profilesRoot); err != nil {
 		return err
 	}
 	profDir := filepath.Join(profilesRoot, name)
-	if err := verifyOptionalDir(profDir); err != nil {
+	if _, err := verifyOptionalDir(profDir); err != nil {
 		return err
 	}
 	return os.RemoveAll(profDir)
@@ -1437,73 +1580,153 @@ func RemoveProfileDir(dataDir, rawName string) error {
 // BuildGuestProfileMountScript returns a root sh script that initializes
 // /home/agent/.agbox-profile on ext4 and bind-mounts conversation directories.
 func BuildGuestProfileMountScript() string {
-	return `set -eu
-if ! grep -Fqs ' /home/agent/.agbox-profile ' /proc/self/mountinfo; then
+	return buildGuestProfileMountScriptForHome(config.GuestHome)
+}
+
+func buildGuestProfileMountScriptForHome(guestHome string) string {
+	home := filepath.Clean(guestHome)
+	profRoot := filepath.Join(home, ".agbox-profile")
+	profAgyCLI := filepath.Join(profRoot, "agy-cli")
+	profAgyProj := filepath.Join(profRoot, "agy-projects")
+	profOCData := filepath.Join(profRoot, "opencode-data")
+	profOCState := filepath.Join(profRoot, "opencode-state")
+	geminiDir := filepath.Join(home, ".gemini")
+	geminiAgyCLI := filepath.Join(geminiDir, "antigravity-cli")
+	geminiCfg := filepath.Join(geminiDir, "config")
+	geminiProj := filepath.Join(geminiCfg, "projects")
+	localDir := filepath.Join(home, ".local")
+	localShare := filepath.Join(localDir, "share")
+	localShareOC := filepath.Join(localShare, "opencode")
+	localState := filepath.Join(localDir, "state")
+	localStateOC := filepath.Join(localState, "opencode")
+
+	guard := guestSymlinkGuardLoop([]string{
+		home,
+		profRoot,
+		profAgyCLI,
+		profAgyProj,
+		profOCData,
+		profOCState,
+		geminiDir,
+		geminiAgyCLI,
+		geminiCfg,
+		geminiProj,
+		localDir,
+		localShare,
+		localShareOC,
+		localState,
+		localStateOC,
+	})
+
+	qProfRoot := msb.ShellQuote(profRoot)
+	qProfAgyCLI := msb.ShellQuote(profAgyCLI)
+	qProfAgyProj := msb.ShellQuote(profAgyProj)
+	qProfOCData := msb.ShellQuote(profOCData)
+	qProfOCState := msb.ShellQuote(profOCState)
+	qGeminiDir := msb.ShellQuote(geminiDir)
+	qGeminiAgyCLI := msb.ShellQuote(geminiAgyCLI)
+	qGeminiCfg := msb.ShellQuote(geminiCfg)
+	qGeminiProj := msb.ShellQuote(geminiProj)
+	qLocalDir := msb.ShellQuote(localDir)
+	qLocalShare := msb.ShellQuote(localShare)
+	qLocalShareOC := msb.ShellQuote(localShareOC)
+	qLocalState := msb.ShellQuote(localState)
+	qLocalStateOC := msb.ShellQuote(localStateOC)
+
+	return fmt.Sprintf(`set -eu
+%sif ! grep -Fqs %s /proc/self/mountinfo; then
   echo "agbox cannot find the profile disk at /home/agent/.agbox-profile" >&2
   exit 1
 fi
 mkdir -p \
-  /home/agent/.agbox-profile \
-  /home/agent/.agbox-profile/agy-cli \
-  /home/agent/.agbox-profile/agy-projects \
-  /home/agent/.agbox-profile/opencode-data \
-  /home/agent/.agbox-profile/opencode-state
+  %s \
+  %s \
+  %s \
+  %s \
+  %s
 chown 1000:1000 \
-  /home/agent/.agbox-profile \
-  /home/agent/.agbox-profile/agy-cli \
-  /home/agent/.agbox-profile/agy-projects \
-  /home/agent/.agbox-profile/opencode-data \
-  /home/agent/.agbox-profile/opencode-state
+  %s \
+  %s \
+  %s \
+  %s \
+  %s
 chmod 0700 \
-  /home/agent/.agbox-profile \
-  /home/agent/.agbox-profile/agy-cli \
-  /home/agent/.agbox-profile/agy-projects \
-  /home/agent/.agbox-profile/opencode-data \
-  /home/agent/.agbox-profile/opencode-state
+  %s \
+  %s \
+  %s \
+  %s \
+  %s
 
-if ! grep -Fqs ' /home/agent/.gemini/antigravity-cli ' /proc/self/mountinfo; then
+if ! grep -Fqs %s /proc/self/mountinfo; then
   for sub in bin builtin updater; do
-    if [ -d "/home/agent/.gemini/antigravity-cli/${sub}" ]; then
-      rm -rf "/home/agent/.agbox-profile/agy-cli/${sub}"
-      cp -a "/home/agent/.gemini/antigravity-cli/${sub}" "/home/agent/.agbox-profile/agy-cli/${sub}"
-      chown -R 1000:1000 "/home/agent/.agbox-profile/agy-cli/${sub}"
+    src_sub=%s/"${sub}"
+    dst_sub=%s/"${sub}"
+    if [ -L "$src_sub" ] || [ -L "$dst_sub" ]; then
+      echo "agbox rejects symlinked guest path ${sub}" >&2
+      exit 1
+    fi
+    if [ -d "$src_sub" ]; then
+      rm -rf "$dst_sub"
+      cp -a "$src_sub" "$dst_sub"
+      chown -R 1000:1000 "$dst_sub"
     fi
   done
-  if [ -f "/home/agent/.gemini/antigravity-cli/settings.json" ] && [ ! -e "/home/agent/.agbox-profile/agy-cli/settings.json" ]; then
-    install -m 0600 -o 1000 -g 1000 "/home/agent/.gemini/antigravity-cli/settings.json" "/home/agent/.agbox-profile/agy-cli/settings.json"
+  src_settings=%s/settings.json
+  dst_settings=%s/settings.json
+  if [ -L "$src_settings" ] || [ -L "$dst_settings" ]; then
+    echo "agbox rejects symlinked settings.json" >&2
+    exit 1
+  fi
+  if [ -f "$src_settings" ] && [ ! -e "$dst_settings" ]; then
+    install -m 0600 -o 1000 -g 1000 "$src_settings" "$dst_settings"
   fi
 fi
 
 mkdir -p \
-  /home/agent/.gemini/antigravity-cli \
-  /home/agent/.gemini/config/projects \
-  /home/agent/.local/share/opencode \
-  /home/agent/.local/state/opencode
+  %s \
+  %s \
+  %s \
+  %s
 chown 1000:1000 \
-  /home/agent/.gemini \
-  /home/agent/.gemini/antigravity-cli \
-  /home/agent/.gemini/config \
-  /home/agent/.gemini/config/projects \
-  /home/agent/.local \
-  /home/agent/.local/share \
-  /home/agent/.local/share/opencode \
-  /home/agent/.local/state \
-  /home/agent/.local/state/opencode
+  %s \
+  %s \
+  %s \
+  %s \
+  %s \
+  %s \
+  %s \
+  %s \
+  %s
 
-if ! grep -Fqs ' /home/agent/.gemini/antigravity-cli ' /proc/self/mountinfo; then
-  mount --bind /home/agent/.agbox-profile/agy-cli /home/agent/.gemini/antigravity-cli
+if ! grep -Fqs %s /proc/self/mountinfo; then
+  mount --bind %s %s
 fi
-if ! grep -Fqs ' /home/agent/.gemini/config/projects ' /proc/self/mountinfo; then
-  mount --bind /home/agent/.agbox-profile/agy-projects /home/agent/.gemini/config/projects
+if ! grep -Fqs %s /proc/self/mountinfo; then
+  mount --bind %s %s
 fi
-if ! grep -Fqs ' /home/agent/.local/share/opencode ' /proc/self/mountinfo; then
-  mount --bind /home/agent/.agbox-profile/opencode-data /home/agent/.local/share/opencode
+if ! grep -Fqs %s /proc/self/mountinfo; then
+  mount --bind %s %s
 fi
-if ! grep -Fqs ' /home/agent/.local/state/opencode ' /proc/self/mountinfo; then
-  mount --bind /home/agent/.agbox-profile/opencode-state /home/agent/.local/state/opencode
+if ! grep -Fqs %s /proc/self/mountinfo; then
+  mount --bind %s %s
 fi
 sync
-`
+`,
+		guard,
+		msb.ShellQuote(" "+profRoot+" "),
+		qProfRoot, qProfAgyCLI, qProfAgyProj, qProfOCData, qProfOCState,
+		qProfRoot, qProfAgyCLI, qProfAgyProj, qProfOCData, qProfOCState,
+		qProfRoot, qProfAgyCLI, qProfAgyProj, qProfOCData, qProfOCState,
+		msb.ShellQuote(" "+geminiAgyCLI+" "),
+		qGeminiAgyCLI, qProfAgyCLI,
+		qGeminiAgyCLI, qProfAgyCLI,
+		qGeminiAgyCLI, qGeminiProj, qLocalShareOC, qLocalStateOC,
+		qGeminiDir, qGeminiAgyCLI, qGeminiCfg, qGeminiProj, qLocalDir, qLocalShare, qLocalShareOC, qLocalState, qLocalStateOC,
+		msb.ShellQuote(" "+geminiAgyCLI+" "), qProfAgyCLI, qGeminiAgyCLI,
+		msb.ShellQuote(" "+geminiProj+" "), qProfAgyProj, qGeminiProj,
+		msb.ShellQuote(" "+localShareOC+" "), qProfOCData, qLocalShareOC,
+		msb.ShellQuote(" "+localStateOC+" "), qProfOCState, qLocalStateOC,
+	)
 }
 
 // ValidateSessionID checks a conversation or session ID passed to --session or --conversation.
@@ -1529,24 +1752,24 @@ func ValidateSessionID(raw string) (string, error) {
 	return raw, nil
 }
 
-func verifyOptionalDir(dir string) error {
+func verifyOptionalDir(dir string) (bool, error) {
 	if dir == "" {
-		return errors.New("directory path must not be empty")
+		return false, errors.New("directory path must not be empty")
 	}
 	info, err := os.Lstat(dir)
 	if os.IsNotExist(err) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing symlinked directory %q", dir)
+		return false, fmt.Errorf("refusing symlinked directory %q", dir)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("path %q is not a directory", dir)
+		return false, fmt.Errorf("path %q is not a directory", dir)
 	}
-	return nil
+	return true, nil
 }
 
 func readRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
@@ -1566,7 +1789,10 @@ func readRegularNoFollowWithStat(path string, maxBytes int64) ([]byte, os.FileIn
 		return nil, nil, err
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	defer func() {
+		// Ignore close error on read-only file descriptor.
+		_ = f.Close()
+	}()
 
 	st, err := f.Stat()
 	if err != nil {
@@ -1589,14 +1815,19 @@ func readRegularNoFollowWithStat(path string, maxBytes int64) ([]byte, os.FileIn
 }
 
 func readSafeRegularFile(path string, maxBytes int64) ([]byte, bool, error) {
-	raw, err := readRegularNoFollow(path, maxBytes)
+	raw, _, ok, err := readSafeRegularFileWithStat(path, maxBytes)
+	return raw, ok, err
+}
+
+func readSafeRegularFileWithStat(path string, maxBytes int64) ([]byte, os.FileInfo, bool, error) {
+	raw, st, err := readRegularNoFollowWithStat(path, maxBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
-		return nil, false, err
+		return nil, nil, false, err
 	}
-	return raw, true, nil
+	return raw, st, true, nil
 }
 
 func writePrivateFileAtomic(path string, content []byte) error {
@@ -1628,6 +1859,7 @@ func writeModeFileAtomic(path string, content []byte, mode fs.FileMode) error {
 		return fmt.Errorf("create staging directory: %w", err)
 	}
 	defer func() {
+		// Ignore cleanup error for the temporary staging directory on return.
 		_ = os.RemoveAll(stageDir)
 	}()
 
@@ -1637,14 +1869,17 @@ func writeModeFileAtomic(path string, content []byte, mode fs.FileMode) error {
 	}
 	tmpName := tmp.Name()
 	if err := tmp.Chmod(mode); err != nil {
+		// Close the temporary file before returning the chmod error.
 		_ = tmp.Close()
 		return err
 	}
 	if _, err := tmp.Write(content); err != nil {
+		// Close the temporary file before returning the write error.
 		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
+		// Close the temporary file before returning the sync error.
 		_ = tmp.Close()
 		return err
 	}
@@ -1662,7 +1897,10 @@ func syncParentDir(dir string) error {
 	if err != nil {
 		return fmt.Errorf("open parent directory %q for sync: %w", dir, err)
 	}
-	defer syscall.Close(dirFD)
+	defer func() {
+		// Ignore close error on read-only directory descriptor.
+		_ = syscall.Close(dirFD)
+	}()
 	if err := syscall.Fsync(dirFD); err != nil && !errors.Is(err, syscall.EINVAL) {
 		return fmt.Errorf("sync parent directory %q: %w", dir, err)
 	}

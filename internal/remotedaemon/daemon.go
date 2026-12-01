@@ -98,12 +98,14 @@ type Daemon struct {
 
 func (d *Daemon) logOut(format string, args ...any) {
 	d.logMu.Lock()
+	// Ignore terminal stdout write error so logging never aborts the daemon.
 	_, _ = fmt.Fprintf(d.cfg.Stdout, format, args...)
 	d.logMu.Unlock()
 }
 
 func (d *Daemon) logErr(format string, args ...any) {
 	d.logMu.Lock()
+	// Ignore terminal stderr write error so logging never aborts the daemon.
 	_, _ = fmt.Fprintf(d.cfg.Stderr, format, args...)
 	d.logMu.Unlock()
 }
@@ -116,7 +118,7 @@ func (d *Daemon) resetIdleTimer() {
 	d.idleMu.Unlock()
 }
 
-// New validates Config, sweeps unexpected FDs, sanitizes PATH, canonicalizes CWD,
+// New checks Config, sweeps unexpected FDs, sanitizes PATH, canonicalizes CWD,
 // and prepares a Daemon ready to Listen and Serve.
 func New(cfg Config) (*Daemon, error) {
 	SweepUnexpectedFDs()
@@ -164,12 +166,21 @@ func New(cfg Config) (*Daemon, error) {
 	// Normalize all --allow-from prefixes via Addr().Unmap() for dual-stack IPv4-mapped IPv6 parity.
 	normAllow := make([]netip.Prefix, 0, len(cfg.AllowFrom))
 	for _, pfx := range cfg.AllowFrom {
-		u := pfx.Addr().Unmap()
-		bits := pfx.Bits()
-		if pfx.Addr().Is4In6() && bits >= 96 {
-			bits -= 96
+		if !pfx.IsValid() {
+			return nil, fmt.Errorf("invalid --allow-from prefix %q", pfx.String())
 		}
-		normAllow = append(normAllow, netip.PrefixFrom(u, bits).Masked())
+		if pfx.Addr().Is4In6() && pfx.Bits() < 96 {
+			return nil, fmt.Errorf("invalid --allow-from IPv4-mapped prefix %q: prefix length must be at least 96", pfx.String())
+		}
+		pfx = pfx.Masked()
+		norm := pfx
+		if pfx.Addr().Is4In6() {
+			norm = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked()
+		}
+		if !norm.IsValid() {
+			return nil, fmt.Errorf("invalid --allow-from prefix %q", pfx.String())
+		}
+		normAllow = append(normAllow, norm)
 	}
 	cfg.AllowFrom = normAllow
 
@@ -212,6 +223,7 @@ func New(cfg Config) (*Daemon, error) {
 	if u, err := user.Current(); err == nil && u.Username != "" {
 		uName = u.Username
 	}
+	// Fall back to "remote" if the OS hostname lookup fails.
 	hName, _ := os.Hostname()
 	if hName == "" {
 		hName = "remote"
@@ -291,7 +303,7 @@ func (d *Daemon) PrintBanner() {
 	d.logOut("[agbox-remote-serve] Waiting for host broker connection...\n")
 }
 
-// Serve accepts connections until ctx is canceled, BYE arrives, idle timeout fires, or reconnect grace expires.
+// Serve accepts connections until the caller cancels ctx, BYE arrives, idle timeout fires, or reconnect grace expires.
 func (d *Daemon) Serve(ctx context.Context) error {
 	if d.ln == nil {
 		if _, err := d.Listen(); err != nil {
@@ -325,6 +337,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 			d.logErr("[agbox-remote-serve] Idle timeout reached. Exiting.\n")
 			cancelServe()
 		}
+		// Ignore listener close error during shutdown.
 		_ = d.ln.Close()
 	}()
 
@@ -349,6 +362,7 @@ func (d *Daemon) Close() {
 		close(d.doneCh)
 	})
 	if d.ln != nil {
+		// Ignore listener close error during shutdown.
 		_ = d.ln.Close()
 	}
 	d.cancelActiveCommand()
@@ -360,6 +374,7 @@ func (d *Daemon) Close() {
 	oldCancel := d.activeConnCancel
 	d.activeConnCancel = nil
 	if d.activeConn != nil {
+		// Ignore connection close error during daemon shutdown.
 		_ = d.activeConn.Close()
 		d.activeConn = nil
 	}
@@ -427,7 +442,10 @@ func (d *Daemon) getPinnedClientFP() ([32]byte, bool) {
 }
 
 func (d *Daemon) handleConn(ctx context.Context, rawConn net.Conn) {
-	defer rawConn.Close()
+	defer func() {
+		// Ignore socket close error when the connection handler exits.
+		_ = rawConn.Close()
+	}()
 
 	peerIP, allowed := d.allowPeerIP(rawConn.RemoteAddr())
 	if !allowed {
@@ -454,6 +472,7 @@ func (d *Daemon) handleConn(ctx context.Context, rawConn net.Conn) {
 
 	tlsCfg := remoteproto.ServerTLSConfig(d.id, d.getPinnedClientFP)
 	tlsConn := tls.Server(rawConn, tlsCfg)
+	// Ignore deadline error because the TLS handshake fails closed on a broken socket.
 	_ = tlsConn.SetDeadline(time.Now().Add(remoteproto.HandshakeTimeout))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		d.recordFailure(peerIP)
@@ -497,6 +516,7 @@ func (d *Daemon) handleInitialPairing(ctx context.Context, tlsConn *tls.Conn, pe
 		return
 	}
 
+	// Ignore deadline error because subsequent frame I/O fails closed on a broken socket.
 	_ = tlsConn.SetDeadline(time.Now().Add(remoteproto.CommitRevealTimeout))
 	helloR := remoteproto.HelloPayload{
 		ProtoVer:          remoteproto.ProtocolVersion,
@@ -556,7 +576,7 @@ func (d *Daemon) handleInitialPairing(ctx context.Context, tlsConn *tls.Conn, pe
 		return
 	}
 
-	// Vaudenay Move 3: receive N_H from host and verify Commit_H.
+	// Vaudenay Move 3: receive N_H from host and check Commit_H.
 	typ, revealBytes, _, err := remoteproto.ReadFrame(tlsConn, remoteproto.PreAuthMaxFrameBytes)
 	if err != nil || typ != remoteproto.FrameReveal {
 		d.recordFailure(peerIP)
@@ -585,6 +605,7 @@ func (d *Daemon) handleInitialPairing(ctx context.Context, tlsConn *tls.Conn, pe
 	if d.promptBusy {
 		d.promptMu.Unlock()
 		d.recordFailure(peerIP)
+		// Send best-effort busy notice before closing the rejected connection.
 		_, _ = remoteproto.WriteFrame(tlsConn, remoteproto.FramePairReject, remoteproto.PairDecisionPayload{Reason: "pairing busy"}, remoteproto.PreAuthMaxFrameBytes)
 		return
 	}
@@ -607,6 +628,7 @@ func (d *Daemon) handleInitialPairing(ctx context.Context, tlsConn *tls.Conn, pe
 	promptCtx, cancelPrompt := context.WithTimeout(ctx, remoteproto.PairingPromptTimeout)
 	defer cancelPrompt()
 
+	// Ignore deadline error because the prompt reader fails closed on a broken socket.
 	_ = tlsConn.SetDeadline(time.Now().Add(remoteproto.PairingPromptTimeout + 5*time.Second))
 
 	type peerPairRes struct {
@@ -626,7 +648,9 @@ func (d *Daemon) handleInitialPairing(ctx context.Context, tlsConn *tls.Conn, pe
 	confirmed, err := d.confirmPairing(promptCtx, peerAddr, sas)
 	if err != nil || !confirmed {
 		d.recordFailure(peerIP)
+		// Send best-effort rejection frame before closing the connection.
 		_, _ = remoteproto.WriteFrame(tlsConn, remoteproto.FramePairReject, remoteproto.PairDecisionPayload{Reason: "rejected"}, remoteproto.PreAuthMaxFrameBytes)
+		// Unblock the peer reader goroutine with an immediate deadline.
 		_ = tlsConn.SetReadDeadline(time.Now())
 		<-peerCh
 		d.logOut("[agbox-remote-serve] Pairing rejected.\n")
@@ -634,6 +658,7 @@ func (d *Daemon) handleInitialPairing(ctx context.Context, tlsConn *tls.Conn, pe
 	}
 
 	if _, err := remoteproto.WriteFrame(tlsConn, remoteproto.FramePairAck, remoteproto.PairDecisionPayload{}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+		// Unblock the peer reader goroutine with an immediate deadline.
 		_ = tlsConn.SetReadDeadline(time.Now())
 		<-peerCh
 		return
@@ -647,7 +672,9 @@ func (d *Daemon) handleInitialPairing(ctx context.Context, tlsConn *tls.Conn, pe
 		if errors.Is(promptCtx.Err(), context.DeadlineExceeded) {
 			reason = "timeout"
 		}
+		// Send best-effort rejection frame before closing the timed-out connection.
 		_, _ = remoteproto.WriteFrame(tlsConn, remoteproto.FramePairReject, remoteproto.PairDecisionPayload{Reason: reason}, remoteproto.PreAuthMaxFrameBytes)
+		// Unblock the peer reader goroutine with an immediate deadline.
 		_ = tlsConn.SetReadDeadline(time.Now())
 		<-peerCh
 		d.logOut("[agbox-remote-serve] Pairing canceled before peer confirmation.\n")
@@ -682,6 +709,7 @@ func (d *Daemon) handleInitialPairing(ctx context.Context, tlsConn *tls.Conn, pe
 }
 
 func (d *Daemon) handleResume(ctx context.Context, tlsConn *tls.Conn, peerIP netip.Addr, wantSID [32]byte, releasePreAuth func()) {
+	// Ignore deadline error because subsequent frame I/O fails closed on a broken socket.
 	_ = tlsConn.SetDeadline(time.Now().Add(remoteproto.CommitRevealTimeout))
 	typ, payload, _, err := remoteproto.ReadFrame(tlsConn, remoteproto.PreAuthMaxFrameBytes)
 	if err != nil || typ != remoteproto.FrameResume {
@@ -725,6 +753,7 @@ func (d *Daemon) handleResume(ctx context.Context, tlsConn *tls.Conn, peerIP net
 		oldConnCancel()
 	}
 	if oldConn != nil {
+		// Ignore close error when superseding a previous connection.
 		_ = oldConn.Close()
 	}
 	if oldCmdCancel != nil {
@@ -833,6 +862,7 @@ func (d *Daemon) servePairedLoop(connCtx context.Context, connCancel context.Can
 	}()
 
 	for {
+		// Ignore deadline error because ReadFrame fails closed on a broken socket.
 		_ = tlsConn.SetReadDeadline(time.Now().Add(remoteproto.ReadDeadTimeout))
 		typ, payload, _, err := remoteproto.ReadFrame(tlsConn, remoteproto.PostAuthMaxFrameBytes)
 		if err != nil {
@@ -840,6 +870,7 @@ func (d *Daemon) servePairedLoop(connCtx context.Context, connCancel context.Can
 		}
 		switch typ {
 		case remoteproto.FramePing:
+			// Ignore pong write error because the read loop detects socket disconnect.
 			_ = d.writeActiveFrame(tlsConn, mySeq, remoteproto.FramePong, nil)
 		case remoteproto.FramePong:
 		case remoteproto.FrameBye:
@@ -874,6 +905,7 @@ func (d *Daemon) writeActiveFrame(tlsConn *tls.Conn, mySeq uint64, frameType str
 
 	d.activeWriteMu.Lock()
 	defer d.activeWriteMu.Unlock()
+	// Ignore deadline error because WriteFrame returns any socket failure.
 	_ = tlsConn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	_, err := remoteproto.WriteFrame(tlsConn, frameType, payload, remoteproto.PostAuthMaxFrameBytes)
 	return err
@@ -890,6 +922,7 @@ func (d *Daemon) dispatchExec(connCtx context.Context, tlsConn *tls.Conn, mySeq 
 	if d.activeCancel != nil {
 		d.cmdMu.Unlock()
 		d.sessMu.Unlock()
+		// Ignore write error because the read loop detects socket disconnect.
 		_ = d.writeActiveFrame(tlsConn, mySeq, remoteproto.FrameExecResp, remoteproto.DeniedResponse(req.ReqID, ""))
 		return
 	}
@@ -917,6 +950,7 @@ func (d *Daemon) dispatchExec(connCtx context.Context, tlsConn *tls.Conn, mySeq 
 			remoteproto.SanitizeLine(req.ReqID),
 			remoteproto.FormatShellPreview(req.Executable, req.Args))
 		resp := ExecuteCommand(cmdCtx, d.execCfg, req)
+		// Ignore write error because the read loop handles disconnect and reconnect grace.
 		_ = d.writeActiveFrame(tlsConn, mySeq, remoteproto.FrameExecResp, resp)
 		d.resetIdleTimer()
 	}()
@@ -959,16 +993,16 @@ func (d *Daemon) confirmPairing(ctx context.Context, peerAddr, sas string) (bool
 	if d.cfg.PromptConfirm != nil {
 		return d.cfg.PromptConfirm(ctx, peerAddr, sas)
 	}
-	d.logMu.Lock()
-	fmt.Fprintf(d.cfg.Stdout, "\n[agbox-remote-serve] Incoming pairing from %s\n", remoteproto.SanitizeLine(peerAddr))
-	fmt.Fprintf(d.cfg.Stdout, "[agbox-remote-serve] Target: %s@%s (uid=%d)\n", remoteproto.SanitizeLine(d.userStr), remoteproto.SanitizeLine(d.hostStr), d.uid)
+	var prompt strings.Builder
+	fmt.Fprintf(&prompt, "\n[agbox-remote-serve] Incoming pairing from %s\n", remoteproto.SanitizeLine(peerAddr))
+	fmt.Fprintf(&prompt, "[agbox-remote-serve] Target: %s@%s (uid=%d)\n", remoteproto.SanitizeLine(d.userStr), remoteproto.SanitizeLine(d.hostStr), d.uid)
 	if d.uid == 0 {
-		fmt.Fprintln(d.cfg.Stdout, "[WARNING: REMOTE DAEMON IS RUNNING AS ROOT]")
+		prompt.WriteString("[WARNING: REMOTE DAEMON IS RUNNING AS ROOT]\n")
 	}
-	fmt.Fprintf(d.cfg.Stdout, "[agbox-remote-serve] Default cwd: %s\n", remoteproto.SanitizeLine(d.execCfg.DefaultCWD))
-	fmt.Fprintf(d.cfg.Stdout, "[agbox-remote-serve] Pairing code: %s\n", sas)
-	fmt.Fprint(d.cfg.Stdout, "[agbox-remote-serve] Confirm match [y/N]: ")
-	d.logMu.Unlock()
+	fmt.Fprintf(&prompt, "[agbox-remote-serve] Default cwd: %s\n", remoteproto.SanitizeLine(d.execCfg.DefaultCWD))
+	fmt.Fprintf(&prompt, "[agbox-remote-serve] Pairing code: %s\n", sas)
+	prompt.WriteString("[agbox-remote-serve] Confirm match [y/N]: ")
+	d.logOut("%s", prompt.String())
 
 	line, err := readLineWithContext(ctx, d.cfg.Stdin)
 	if err != nil {
@@ -1039,7 +1073,10 @@ func readLineFilePoll(ctx context.Context, fd int) (string, error) {
 			return string(buf), rErr
 		}
 		if rn == 0 {
-			return string(buf), io.EOF
+			if len(buf) > 0 {
+				return string(buf), nil
+			}
+			return "", io.EOF
 		}
 	}
 }
@@ -1050,6 +1087,7 @@ func discoverReachableIPs() []string {
 		if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil && !ua.IP.IsLoopback() {
 			primary = ua.IP.String()
 		}
+		// Ignore close error on temporary route-probe UDP socket.
 		_ = conn.Close()
 	}
 

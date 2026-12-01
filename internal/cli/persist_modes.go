@@ -40,7 +40,7 @@ func (a *appRuntime) auth(ctx context.Context, args []string) error {
 			if st[ag] {
 				stateStr = "configured"
 			}
-			fmt.Fprintf(a.Stdout, "%s: %s\n", ag, stateStr)
+			a.outf("%s: %s\n", ag, stateStr)
 		}
 		return nil
 
@@ -121,12 +121,15 @@ func (a *appRuntime) auth(ctx context.Context, args []string) error {
 		Env:     msb.GuestEnvFlags(),
 		Command: []string{"sh", "-c", loginCmd},
 	})
-	_, _ = a.MSB.Run(authCtx, msb.CommandRequest{
+	loginRes, loginErr := a.MSB.Run(authCtx, msb.CommandRequest{
 		Args:        execArgs,
 		Interactive: true,
 	})
 	if authCtx.Err() != nil {
 		return authCtx.Err()
+	}
+	if loginErr != nil {
+		return formatMSBError(fmt.Sprintf("run %s login", agent), loginRes, loginErr)
 	}
 
 	capScript, err := persist.BuildAuthCaptureScript(agent)
@@ -176,11 +179,11 @@ func (a *appRuntime) skills(ctx context.Context, args []string) error {
 			return err
 		}
 		if len(names) == 0 {
-			fmt.Fprintf(a.Stdout, "No global skills installed in %s.\n", skillsDir)
+			a.outf("No global skills installed in %s.\n", skillsDir)
 			return nil
 		}
 		for _, n := range names {
-			fmt.Fprintln(a.Stdout, n)
+			a.outln(n)
 		}
 		return nil
 
@@ -223,11 +226,11 @@ func (a *appRuntime) rules(ctx context.Context, args []string) error {
 			return err
 		}
 		if len(names) == 0 {
-			fmt.Fprintf(a.Stdout, "No global rules installed in %s.\n", rulesDir)
+			a.outf("No global rules installed in %s.\n", rulesDir)
 			return nil
 		}
 		for _, n := range names {
-			fmt.Fprintln(a.Stdout, n)
+			a.outln(n)
 		}
 		return nil
 
@@ -248,9 +251,13 @@ func (a *appRuntime) rules(ctx context.Context, args []string) error {
 			if err != nil {
 				return err
 			}
-			_, _ = a.Stdout.Write(raw)
+			if _, wErr := a.Stdout.Write(raw); wErr != nil {
+				return wErr
+			}
 			if len(raw) > 0 && raw[len(raw)-1] != '\n' {
-				fmt.Fprintln(a.Stdout)
+				if _, wErr := fmt.Fprintln(a.Stdout); wErr != nil {
+					return wErr
+				}
 			}
 			return nil
 		}
@@ -259,7 +266,7 @@ func (a *appRuntime) rules(ctx context.Context, args []string) error {
 			return err
 		}
 		if len(names) == 0 {
-			fmt.Fprintf(a.Stdout, "No global rules installed in %s.\n", rulesDir)
+			a.outf("No global rules installed in %s.\n", rulesDir)
 			return nil
 		}
 		for idx, n := range names {
@@ -268,12 +275,20 @@ func (a *appRuntime) rules(ctx context.Context, args []string) error {
 				return rErr
 			}
 			if idx > 0 {
-				fmt.Fprintln(a.Stdout)
+				if _, wErr := fmt.Fprintln(a.Stdout); wErr != nil {
+					return wErr
+				}
 			}
-			fmt.Fprintf(a.Stdout, "== %s.md ==\n", n)
-			_, _ = a.Stdout.Write(raw)
+			if _, wErr := fmt.Fprintf(a.Stdout, "== %s.md ==\n", n); wErr != nil {
+				return wErr
+			}
+			if _, wErr := a.Stdout.Write(raw); wErr != nil {
+				return wErr
+			}
 			if len(raw) > 0 && raw[len(raw)-1] != '\n' {
-				fmt.Fprintln(a.Stdout)
+				if _, wErr := fmt.Fprintln(a.Stdout); wErr != nil {
+					return wErr
+				}
 			}
 		}
 		return nil
@@ -324,18 +339,18 @@ func (a *appRuntime) profile(ctx context.Context, args []string) error {
 		seen := make(map[string]bool, len(profiles))
 		for _, pm := range profiles {
 			seen[pm.Volume] = true
-			fmt.Fprintf(a.Stdout, "%s\tvolume=%s\tsize=%s\n", pm.Name, pm.Volume, pm.Size)
+			a.outf("%s\tvolume=%s\tsize=%s\n", pm.Name, pm.Volume, pm.Size)
 		}
 		hasExtra := false
 		for _, v := range vols {
 			if persist.IsProfileVolumeName(v) && !seen[v] {
 				hasExtra = true
 				name := strings.TrimPrefix(v, persist.ProfileVolumePrefix)
-				fmt.Fprintf(a.Stdout, "%s\tvolume=%s\tsize=unknown\n", name, v)
+				a.outf("%s\tvolume=%s\tsize=unknown\n", name, v)
 			}
 		}
 		if len(profiles) == 0 && !hasExtra {
-			fmt.Fprintln(a.Stdout, "No conversation profiles configured.")
+			a.outln("No conversation profiles configured.")
 		}
 		return nil
 
@@ -344,7 +359,10 @@ func (a *appRuntime) profile(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		defer func() { _ = lock.Unlock() }()
+		defer func() {
+			// Ignore unlock error because process exit releases the profile flock.
+			_ = lock.Unlock()
+		}()
 
 		if opts.Size != "" {
 			if existing, lErr := persist.ListProfiles(a.Env.DataDir); lErr == nil {
@@ -394,7 +412,10 @@ func (a *appRuntime) profile(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		defer func() { _ = lock.Unlock() }()
+		defer func() {
+			// Ignore unlock error because process exit releases the profile flock.
+			_ = lock.Unlock()
+		}()
 
 		dirExists = false
 		if _, stErr := os.Lstat(profDir); stErr == nil {
@@ -620,8 +641,8 @@ func (a *appRuntime) suspendSandboxOnExit(sandbox, runFilterDir string, meta con
 	saveErr := config.SaveRunMeta(suspendedPath, savedMeta)
 	if saveErr != nil {
 		a.warnf("Could not save suspended metadata for %s: %v", sandbox, saveErr)
-	} else {
-		_ = os.Remove(filepath.Join(runFilterDir, "detached"))
+	} else if rErr := os.Remove(filepath.Join(runFilterDir, "detached")); rErr != nil && !os.IsNotExist(rErr) {
+		a.warnf("Could not delete detached marker for %s: %v", sandbox, rErr)
 	}
 	if uErr := mounttab.UnmountFilterDir(runFilterDir, a.MountCtl); uErr != nil {
 		a.warnf("Could not unmount shares in %s: %v", runFilterDir, uErr)
@@ -918,7 +939,7 @@ func buildTUIInvokeCommand(meta config.RunMeta) string {
 }
 
 func (a *appRuntime) printPersistenceStatus(ctx context.Context) {
-	fmt.Fprintln(a.Stdout, "\n== persistence ==")
+	a.outln("\n== persistence ==")
 	if authSt, err := persist.AuthStatus(a.Env.DataDir); err == nil {
 		var configured []string
 		for _, ag := range []string{"antigravity", "opencode"} {
@@ -927,46 +948,46 @@ func (a *appRuntime) printPersistenceStatus(ctx context.Context) {
 			}
 		}
 		if len(configured) == 0 {
-			fmt.Fprintln(a.Stdout, "auth: none")
+			a.outln("auth: none")
 		} else {
-			fmt.Fprintf(a.Stdout, "auth: %s\n", strings.Join(configured, ", "))
+			a.outf("auth: %s\n", strings.Join(configured, ", "))
 		}
 	} else {
-		fmt.Fprintf(a.Stdout, "auth: error (%v)\n", err)
+		a.outf("auth: error (%v)\n", err)
 	}
 	agentsDir := filepath.Join(a.Env.DataDir, "agents")
 	if cached, err := persist.InspectAgentsDir(agentsDir); err == nil {
 		if len(cached) == 0 {
-			fmt.Fprintln(a.Stdout, "cached_agents: none")
+			a.outln("cached_agents: none")
 		} else {
 			var entries []string
 			for _, info := range cached {
 				entries = append(entries, fmt.Sprintf("%s (%s)", info.Agent, info.Version))
 			}
-			fmt.Fprintf(a.Stdout, "cached_agents: %s\n", strings.Join(entries, ", "))
+			a.outf("cached_agents: %s\n", strings.Join(entries, ", "))
 		}
 	} else {
-		fmt.Fprintf(a.Stdout, "cached_agents: error (%v)\n", err)
+		a.outf("cached_agents: error (%v)\n", err)
 	}
 	skillsDir := filepath.Join(a.Env.DataDir, "skills")
 	if skills, err := persist.InspectSkillsDir(skillsDir); err == nil {
 		if len(skills) == 0 {
-			fmt.Fprintln(a.Stdout, "global_skills: none")
+			a.outln("global_skills: none")
 		} else {
-			fmt.Fprintf(a.Stdout, "global_skills: %s\n", strings.Join(skills, ", "))
+			a.outf("global_skills: %s\n", strings.Join(skills, ", "))
 		}
 	} else {
-		fmt.Fprintf(a.Stdout, "global_skills: error (%v)\n", err)
+		a.outf("global_skills: error (%v)\n", err)
 	}
 	rulesDir := filepath.Join(a.Env.DataDir, "rules")
 	if rules, err := persist.InspectRulesDir(rulesDir); err == nil {
 		if len(rules) == 0 {
-			fmt.Fprintln(a.Stdout, "global_rules: none")
+			a.outln("global_rules: none")
 		} else {
-			fmt.Fprintf(a.Stdout, "global_rules: %s\n", strings.Join(rules, ", "))
+			a.outf("global_rules: %s\n", strings.Join(rules, ", "))
 		}
 	} else {
-		fmt.Fprintf(a.Stdout, "global_rules: error (%v)\n", err)
+		a.outf("global_rules: error (%v)\n", err)
 	}
 	var profNames []string
 	profs, profErr := persist.ListProfiles(a.Env.DataDir)
@@ -990,7 +1011,7 @@ func (a *appRuntime) printPersistenceStatus(ctx context.Context) {
 		}
 	}
 	if profErr != nil && len(profNames) == 0 {
-		fmt.Fprintf(a.Stdout, "profiles: error (%v)\n", profErr)
+		a.outf("profiles: error (%v)\n", profErr)
 		return
 	}
 	if profErr != nil {
@@ -998,8 +1019,8 @@ func (a *appRuntime) printPersistenceStatus(ctx context.Context) {
 	}
 	slices.Sort(profNames)
 	if len(profNames) == 0 {
-		fmt.Fprintln(a.Stdout, "profiles: none")
+		a.outln("profiles: none")
 	} else {
-		fmt.Fprintf(a.Stdout, "profiles: %s\n", strings.Join(profNames, ", "))
+		a.outf("profiles: %s\n", strings.Join(profNames, ", "))
 	}
 }

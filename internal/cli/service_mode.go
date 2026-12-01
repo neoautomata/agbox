@@ -364,6 +364,8 @@ func parseServiceAddArgs(opts serviceOpts, args []string) (serviceOpts, error) {
 			continue
 		}
 		switch rawRun[i] {
+		case "-h", "--help":
+			return serviceOpts{}, errHelp
 		case "--force":
 			opts.Force = true
 		case "--enable":
@@ -786,12 +788,13 @@ func (a *appRuntime) serviceRemove(ctx context.Context, opts serviceOpts) error 
 
 	remaining, err := service.ListSpecs(a.Env.DataDir)
 	if err == nil && len(remaining) == 0 {
-		if unitPath, pErr := a.serviceUnitPath(); pErr == nil {
-			if rErr := service.RemoveTemplateUnit(unitPath); rErr != nil {
-				a.warnf("Could not delete %s: %v", unitPath, rErr)
-			} else {
-				_ = ctl.DaemonReload(ctx)
-			}
+		unitPath, pErr := a.serviceUnitPath()
+		if pErr != nil {
+			a.warnf("Could not resolve template unit path: %v", pErr)
+		} else if rErr := service.RemoveTemplateUnit(unitPath); rErr != nil {
+			a.warnf("Could not delete %s: %v", unitPath, rErr)
+		} else if dErr := ctl.DaemonReload(ctx); dErr != nil {
+			a.warnf("Could not reload systemd user daemon: %v", dErr)
 		}
 	}
 	a.logf("Deleted service %s.", opts.Name)
@@ -811,9 +814,9 @@ func (a *appRuntime) serviceLinger(ctx context.Context, cmd string) error {
 			return err
 		}
 		if enabled {
-			fmt.Fprintf(a.Stdout, "linger: enabled (%s)\n", username)
+			a.outf("linger: enabled (%s)\n", username)
 		} else {
-			fmt.Fprintf(a.Stdout, "linger: disabled (%s)\n", username)
+			a.outf("linger: disabled (%s)\n", username)
 		}
 		return nil
 	case "enable":
@@ -832,12 +835,12 @@ func (a *appRuntime) serviceList(ctx context.Context) error {
 	if username, err := a.currentUsername(); err == nil {
 		if enabled, lErr := ctl.LingerEnabled(ctx, username); lErr == nil {
 			if enabled {
-				fmt.Fprintf(a.Stdout, "linger: enabled (%s)\n", username)
+				a.outf("linger: enabled (%s)\n", username)
 			} else {
-				fmt.Fprintf(a.Stdout, "linger: disabled (%s)\n", username)
+				a.outf("linger: disabled (%s)\n", username)
 			}
 		} else {
-			fmt.Fprintf(a.Stdout, "linger: unknown (%v)\n", lErr)
+			a.outf("linger: unknown (%v)\n", lErr)
 		}
 	}
 
@@ -846,7 +849,7 @@ func (a *appRuntime) serviceList(ctx context.Context) error {
 		return err
 	}
 	if len(specs) == 0 {
-		fmt.Fprintln(a.Stdout, "services: none")
+		a.outln("services: none")
 		return nil
 	}
 	for _, spec := range specs {
@@ -861,7 +864,7 @@ func (a *appRuntime) serviceList(ctx context.Context) error {
 				stateStr = fmt.Sprintf("%s, %s", uf, act)
 			}
 		}
-		fmt.Fprintf(a.Stdout, "%s  [%s]  %s  (%s)\n", spec.Name, describeServiceLifecycle(spec), describeServiceMode(spec), stateStr)
+		a.outf("%s  [%s]  %s  (%s)\n", spec.Name, describeServiceLifecycle(spec), describeServiceMode(spec), stateStr)
 	}
 	return nil
 }
@@ -869,7 +872,7 @@ func (a *appRuntime) serviceList(ctx context.Context) error {
 func (a *appRuntime) printServiceStatus(ctx context.Context) {
 	specs, err := service.ListSpecs(a.Env.DataDir)
 	if err != nil {
-		fmt.Fprintf(a.Stdout, "services: error (%v)\n", err)
+		a.outf("services: error (%v)\n", err)
 		return
 	}
 	if len(specs) == 0 {
@@ -889,7 +892,7 @@ func (a *appRuntime) printServiceStatus(ctx context.Context) {
 			}
 		}
 	}
-	fmt.Fprintf(a.Stdout, "services: %s (linger: %s)\n", strings.Join(names, ", "), lingerStr)
+	a.outf("services: %s (linger: %s)\n", strings.Join(names, ", "), lingerStr)
 }
 
 func (a *appRuntime) cleanupManagedServices(ctx context.Context) {
@@ -905,16 +908,19 @@ func (a *appRuntime) cleanupManagedServices(ctx context.Context) {
 			a.warnf("Could not stop or disable %s during remove: %v", unit, dErr)
 		}
 	}
-	if unitPath, pErr := a.serviceUnitPath(); pErr == nil {
-		if _, stErr := os.Lstat(unitPath); stErr == nil {
-			hadUnits = true
-			if rErr := service.RemoveTemplateUnit(unitPath); rErr != nil {
-				a.warnf("Could not delete %s during remove: %v", unitPath, rErr)
-			}
+	unitPath, pErr := a.serviceUnitPath()
+	if pErr != nil {
+		a.warnf("Could not resolve template unit path during remove: %v", pErr)
+	} else if _, stErr := os.Lstat(unitPath); stErr == nil {
+		hadUnits = true
+		if rErr := service.RemoveTemplateUnit(unitPath); rErr != nil {
+			a.warnf("Could not delete %s during remove: %v", unitPath, rErr)
 		}
 	}
 	if hadUnits {
-		_ = ctl.DaemonReload(ctx)
+		if dErr := ctl.DaemonReload(ctx); dErr != nil {
+			a.warnf("Could not reload systemd user daemon during remove: %v", dErr)
+		}
 	}
 }
 
@@ -1002,6 +1008,12 @@ func (a *appRuntime) recoverStaleServiceSandbox(ctx context.Context, spec servic
 	runDir := filepath.Join(a.Env.DataDir, "run", dirID)
 	suspendedPath := filepath.Join(runDir, "suspended")
 	if spec.Persist {
+		if rErr := os.Remove(filepath.Join(runDir, "deleting")); rErr != nil && !os.IsNotExist(rErr) {
+			return fmt.Errorf("clear stale deleting marker for %q: %w", sandbox, rErr)
+		}
+		if rErr := os.Remove(filepath.Join(runDir, "suspending")); rErr != nil && !os.IsNotExist(rErr) {
+			return fmt.Errorf("clear stale suspending marker for %q: %w", sandbox, rErr)
+		}
 		if hasMarker(suspendedPath) {
 			return nil
 		}
@@ -1017,7 +1029,9 @@ func (a *appRuntime) recoverStaleServiceSandbox(ctx context.Context, spec servic
 		if sErr := config.SaveRunMeta(suspendedPath, meta); sErr != nil {
 			return fmt.Errorf("recover suspended metadata for %q: %w", sandbox, sErr)
 		}
-		_ = os.Remove(filepath.Join(runDir, "detached"))
+		if rErr := os.Remove(filepath.Join(runDir, "detached")); rErr != nil && !os.IsNotExist(rErr) {
+			a.warnf("Could not delete detached marker for %s: %v", sandbox, rErr)
+		}
 		a.logf("Recovered stopped persistent sandbox %s after prior shutdown.", sandbox)
 		return nil
 	}
@@ -1055,6 +1069,7 @@ func (a *appRuntime) notifySystemd(state string) {
 		return
 	}
 	if a.Getenv != nil {
+		// Ignore systemd notification errors because NOTIFY_SOCKET is optional.
 		_ = service.Notify(a.Getenv("NOTIFY_SOCKET"), state)
 	}
 }

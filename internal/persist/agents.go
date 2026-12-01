@@ -73,6 +73,8 @@ func lockAgentsCache(agentsDir string) (*os.File, error) {
 		if !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("refusing non-regular agents lock %s", lockPath)
 		}
+	} else if !os.IsNotExist(sErr) {
+		return nil, fmt.Errorf("stat agents lock %s: %w", lockPath, sErr)
 	}
 	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
@@ -84,18 +86,64 @@ func lockAgentsCache(agentsDir string) (*os.File, error) {
 	f := os.NewFile(uintptr(fd), lockPath)
 	st, err := f.Stat()
 	if err != nil {
+		// Close the lock file before returning the stat error.
 		_ = f.Close()
 		return nil, fmt.Errorf("stat agents lock %s: %w", lockPath, err)
 	}
 	if !st.Mode().IsRegular() {
+		// Close the non-regular file before returning the rejection error.
 		_ = f.Close()
 		return nil, fmt.Errorf("refusing non-regular agents lock %s", lockPath)
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX); err != nil {
+		// Close the lock file before returning the flock error.
 		_ = f.Close()
 		return nil, fmt.Errorf("lock agents cache: %w", err)
 	}
 	return f, nil
+}
+
+func ensureAgentsLockFile(agentsDir string) error {
+	dataDir := filepath.Dir(agentsDir)
+	if err := config.EnsurePrivateDir(dataDir); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(dataDir, ".agents.lock")
+	if info, sErr := os.Lstat(lockPath); sErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlinked agents lock %s", lockPath)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing non-regular agents lock %s", lockPath)
+		}
+	} else if !os.IsNotExist(sErr) {
+		return fmt.Errorf("stat agents lock %s: %w", lockPath, sErr)
+	}
+	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return fmt.Errorf("refusing symlinked agents lock %s", lockPath)
+		}
+		return fmt.Errorf("open agents lock %s: %w", lockPath, err)
+	}
+	f := os.NewFile(uintptr(fd), lockPath)
+	st, err := f.Stat()
+	if err != nil {
+		// Close the lock file before returning the stat error.
+		_ = f.Close()
+		return fmt.Errorf("stat agents lock %s: %w", lockPath, err)
+	}
+	if !st.Mode().IsRegular() {
+		// Close the non-regular file before returning the rejection error.
+		_ = f.Close()
+		return fmt.Errorf("refusing non-regular agents lock %s", lockPath)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		// Close the lock file before returning the chmod error.
+		_ = f.Close()
+		return fmt.Errorf("chmod agents lock %s: %w", lockPath, err)
+	}
+	return f.Close()
 }
 
 func lockAgentsCacheSharedIfExists(agentsDir string) (*os.File, error) {
@@ -113,14 +161,17 @@ func lockAgentsCacheSharedIfExists(agentsDir string) (*os.File, error) {
 	f := os.NewFile(uintptr(fd), lockPath)
 	st, err := f.Stat()
 	if err != nil {
+		// Close the lock file before returning the stat error.
 		_ = f.Close()
 		return nil, fmt.Errorf("stat agents lock %s: %w", lockPath, err)
 	}
 	if !st.Mode().IsRegular() {
+		// Close the non-regular file before returning the rejection error.
 		_ = f.Close()
 		return nil, fmt.Errorf("refusing non-regular agents lock %s", lockPath)
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_SH); err != nil {
+		// Close the lock file before returning the flock error.
 		_ = f.Close()
 		return nil, fmt.Errorf("lock agents cache: %w", err)
 	}
@@ -131,14 +182,20 @@ func unlockAgentsCache(f *os.File) {
 	if f == nil {
 		return
 	}
+	// Closing the file releases the flock even if explicit unlock fails.
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	// Ignore close error during lock release cleanup.
 	_ = f.Close()
 }
 
-// EnsureAgentsDir creates $DATA_DIR/agents (0700) and $DATA_DIR/agents/bin (0755).
+// EnsureAgentsDir creates $DATA_DIR/agents (0700), $DATA_DIR/agents/bin (0755),
+// and $DATA_DIR/.agents.lock (0600).
 // It rejects symlinks, control characters, and mount delimiters.
 func EnsureAgentsDir(agentsDir string) error {
 	if err := validateMountDir(agentsDir, "agents"); err != nil {
+		return err
+	}
+	if err := ensureAgentsLockFile(agentsDir); err != nil {
 		return err
 	}
 	if err := config.EnsurePrivateDir(agentsDir); err != nil {
@@ -152,6 +209,8 @@ func EnsureAgentsDir(agentsDir string) error {
 		if !info.IsDir() {
 			return fmt.Errorf("agents bin path %q is not a directory", binDir)
 		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat agents bin dir %q: %w", binDir, err)
 	}
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return fmt.Errorf("create agents bin dir %q: %w", binDir, err)
@@ -160,7 +219,10 @@ func EnsureAgentsDir(agentsDir string) error {
 	if err != nil {
 		return fmt.Errorf("open agents bin dir %q: %w", binDir, err)
 	}
-	defer syscall.Close(dirFD)
+	defer func() {
+		// Ignore close error on read-only directory descriptor.
+		_ = syscall.Close(dirFD)
+	}()
 	if err := syscall.Fchmod(dirFD, 0o755); err != nil {
 		return fmt.Errorf("chmod agents bin dir %q: %w", binDir, err)
 	}
@@ -306,7 +368,10 @@ func verifyAgentBinaryFile(path string) (string, int64, error) {
 		return "", 0, fmt.Errorf("open %s: %w", path, err)
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	defer func() {
+		// Ignore close error on read-only file descriptor.
+		_ = f.Close()
+	}()
 
 	info, err := f.Stat()
 	if err != nil {
@@ -331,6 +396,7 @@ func verifyAgentBinaryFile(path string) (string, int64, error) {
 	}
 
 	h := sha256.New()
+	// hash.Hash.Write never returns an error.
 	_, _ = h.Write(hdr[:])
 	nRest, err := io.Copy(h, io.LimitReader(f, maxAgentBinaryBytes))
 	if err != nil {
@@ -338,7 +404,7 @@ func verifyAgentBinaryFile(path string) (string, int64, error) {
 	}
 	total := int64(len(hdr)) + nRest
 	if total != info.Size() {
-		return "", 0, fmt.Errorf("size changed while verifying %s", path)
+		return "", 0, fmt.Errorf("size changed while checking %s", path)
 	}
 	return hex.EncodeToString(h.Sum(nil)), total, nil
 }
@@ -380,11 +446,13 @@ func NewAgentBinaryCaptureWriter(agentsDir, agent string) (*AgentBinaryCaptureWr
 	}
 	tmp, err := os.CreateTemp(stageDir, ".tmp-"+binName+"-*")
 	if err != nil {
+		// Delete the empty staging directory before returning the create error.
 		_ = os.RemoveAll(stageDir)
 		return nil, fmt.Errorf("create temp agent binary: %w", err)
 	}
 	if err := tmp.Chmod(0o600); err != nil {
 		tmpName := tmp.Name()
+		// Close and delete temporary staging files before returning the chmod error.
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		_ = os.RemoveAll(stageDir)
@@ -420,6 +488,7 @@ func (w *AgentBinaryCaptureWriter) Write(p []byte) (int, error) {
 	}
 	n, err := w.tmpFile.Write(p)
 	if n > 0 {
+		// hash.Hash.Write never returns an error.
 		_, _ = w.hasher.Write(p[:n])
 		w.written += int64(n)
 	}
@@ -434,14 +503,17 @@ func (w *AgentBinaryCaptureWriter) Written() int64 {
 // Abort closes and deletes the temporary staging files without modifying the cache.
 func (w *AgentBinaryCaptureWriter) Abort() {
 	if w.tmpFile != nil {
+		// Ignore close error on aborted staging file.
 		_ = w.tmpFile.Close()
 		w.tmpFile = nil
 	}
 	if w.tmpPath != "" {
+		// Ignore delete error when the staging file already moved or vanished.
 		_ = os.Remove(w.tmpPath)
 		w.tmpPath = ""
 	}
 	if w.stageDir != "" {
+		// Ignore cleanup error for the aborted staging directory.
 		_ = os.RemoveAll(w.stageDir)
 		w.stageDir = ""
 	}
@@ -551,12 +623,19 @@ func (w *AgentBinaryCaptureWriter) Commit(version string) (CachedAgentInfo, erro
 }
 
 func copyBinaryForBackup(srcPath, dstPath string) error {
+	return copyBinaryForBackupWithLimit(srcPath, dstPath, maxAgentBinaryBytes)
+}
+
+func copyBinaryForBackupWithLimit(srcPath, dstPath string, maxBytes int64) error {
 	fd, err := syscall.Open(srcPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
 	in := os.NewFile(uintptr(fd), srcPath)
-	defer in.Close()
+	defer func() {
+		// Ignore close error on read-only source file.
+		_ = in.Close()
+	}()
 
 	st, err := in.Stat()
 	if err != nil {
@@ -565,19 +644,31 @@ func copyBinaryForBackup(srcPath, dstPath string) error {
 	if !st.Mode().IsRegular() {
 		return fmt.Errorf("refusing non-regular source %s", srcPath)
 	}
+	if st.Size() > maxBytes {
+		return fmt.Errorf("source %s exceeds %d bytes", srcPath, maxBytes)
+	}
 	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, io.LimitReader(in, maxAgentBinaryBytes)); err != nil {
+	copied, err := io.Copy(out, io.LimitReader(in, maxBytes+1))
+	if err != nil {
+		// Close the temporary backup file before returning the copy error.
 		_ = out.Close()
 		return err
 	}
+	if copied > maxBytes {
+		// Close the oversized temporary backup file before returning the error.
+		_ = out.Close()
+		return fmt.Errorf("source %s exceeds %d bytes", srcPath, maxBytes)
+	}
 	if err := out.Chmod(0o755); err != nil {
+		// Close the temporary backup file before returning the chmod error.
 		_ = out.Close()
 		return err
 	}
 	if err := out.Sync(); err != nil {
+		// Close the temporary backup file before returning the sync error.
 		_ = out.Close()
 		return err
 	}
@@ -654,7 +745,10 @@ func RemoveCachedAgent(agentsDir, target string) error {
 	}
 
 	for _, ag := range targets {
-		binName, _ := agentBinName(ag)
+		binName, err := agentBinName(ag)
+		if err != nil {
+			return err
+		}
 		binPath := filepath.Join(binDir, binName)
 		if info, lErr := os.Lstat(binPath); lErr == nil {
 			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
@@ -776,13 +870,30 @@ su - %s -c "opencode --version" >/tmp/agbox-opencode-version.txt
 
 // BuildGuestAgentsMountScript returns a root sh script that bind-mounts cached binaries read-only.
 func BuildGuestAgentsMountScript() string {
+	return buildGuestAgentsMountScriptForHome(config.GuestHome, msb.GuestAgentsMount)
+}
+
+func buildGuestAgentsMountScriptForHome(guestHome, agentsMount string) string {
+	home := filepath.Clean(guestHome)
+	localDir := filepath.Join(home, ".local")
+	localBin := filepath.Join(localDir, "bin")
+	agyDst := filepath.Join(localBin, "agy")
+	guard := guestSymlinkGuardLoop([]string{
+		home,
+		filepath.Clean(agentsMount),
+		localDir,
+		localBin,
+	})
+	qLocalBin := msb.ShellQuote(localBin)
+	qAgyDst := msb.ShellQuote(agyDst)
 	return fmt.Sprintf(`set -eu
-src=%s
-umount /home/agent/.local/bin/agy 2>/dev/null || true
+%ssrc=%s
+# Ignore unmount errors when prior bind mounts do not exist.
+umount %s 2>/dev/null || true
 umount /usr/local/bin/opencode 2>/dev/null || true
 
-if [ -f /home/agent/.local/bin/agy ] && [ ! -L /home/agent/.local/bin/agy ] && [ ! -s /home/agent/.local/bin/agy ]; then
-  rm -f /home/agent/.local/bin/agy
+if [ -f %s ] && [ ! -L %s ] && [ ! -s %s ]; then
+  rm -f %s
 fi
 if [ -L /usr/local/bin/agy ] && [ ! -e /usr/local/bin/agy ]; then
   rm -f /usr/local/bin/agy
@@ -797,15 +908,15 @@ if [ -f /usr/local/bin/opencode ] && [ ! -L /usr/local/bin/opencode ] && [ ! -s 
 fi
 
 if [ -f "$src/bin/agy" ] && [ ! -L "$src/bin/agy" ]; then
-  mkdir -p /home/agent/.local/bin
-  chown 1000:1000 /home/agent/.local/bin
-  if [ -L /home/agent/.local/bin/agy ] || [ ! -f /home/agent/.local/bin/agy ]; then
-    rm -f /home/agent/.local/bin/agy
-    install -m 0755 -o 1000 -g 1000 /dev/null /home/agent/.local/bin/agy
+  mkdir -p %s
+  chown 1000:1000 %s
+  if [ -L %s ] || [ ! -f %s ]; then
+    rm -f %s
+    install -m 0755 -o 1000 -g 1000 /dev/null %s
   fi
-  mount --bind "$src/bin/agy" /home/agent/.local/bin/agy
-  mount -o remount,ro,bind /home/agent/.local/bin/agy
-  ln -sfn /home/agent/.local/bin/agy /usr/local/bin/agy
+  mount --bind "$src/bin/agy" %s
+  mount -o remount,ro,bind %s
+  ln -sfn %s /usr/local/bin/agy
 fi
 
 if [ -f "$src/bin/opencode" ] && [ ! -L "$src/bin/opencode" ]; then
@@ -816,5 +927,16 @@ if [ -f "$src/bin/opencode" ] && [ ! -L "$src/bin/opencode" ]; then
   mount --bind "$src/bin/opencode" /usr/local/bin/opencode
   mount -o remount,ro,bind /usr/local/bin/opencode
 fi
-`, msb.ShellQuote(msb.GuestAgentsMount))
+`,
+		guard,
+		msb.ShellQuote(agentsMount),
+		qAgyDst,
+		qAgyDst, qAgyDst, qAgyDst, qAgyDst,
+		qLocalBin,
+		qLocalBin,
+		qAgyDst, qAgyDst, qAgyDst, qAgyDst,
+		qAgyDst,
+		qAgyDst,
+		qAgyDst,
+	)
 }

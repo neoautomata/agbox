@@ -6,20 +6,37 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"agbox/internal/remotepolicy"
 	"agbox/internal/remoteproto"
 
 	"golang.org/x/sys/unix"
 )
+
+// closeIgnoreTestErr closes a test pipe, socket, or rejected connection during cleanup.
+// The helper ignores close errors because teardown runs after assertions finish.
+func closeIgnoreTestErr(c io.Closer) {
+	if c != nil {
+		// Teardown ignores close errors after test assertions finish.
+		_ = c.Close()
+	}
+}
+
+// closeTestFD closes a test file descriptor after an assertion or failed expectation.
+// The helper ignores close errors because tests handle prior descriptor checks directly.
+func closeTestFD(fd int) {
+	// Teardown ignores close errors on test file descriptors.
+	_ = unix.Close(fd)
+}
 
 func TestValidatePassEnvAndSanitizePATH(t *testing.T) {
 	for _, bad := range []string{"LD_PRELOAD", "LD_AUDIT", "PATH", "PWD", "IFS", "BASH_ENV", "PYTHONPATH", "NODE_OPTIONS", "GIT_SSH_COMMAND", "FOO=bar", "1BAD", ""} {
@@ -39,7 +56,9 @@ func TestValidatePassEnvAndSanitizePATH(t *testing.T) {
 	if err := os.Mkdir(wwDir, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Chmod(wwDir, 0o777)
+	if err := os.Chmod(wwDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
 
 	safeDir := filepath.Join(tmp, "safe-bin")
 	if err := os.Mkdir(safeDir, 0o700); err != nil {
@@ -93,7 +112,7 @@ func TestPinCWDAndSymlinkEscape(t *testing.T) {
 
 	// Symlink inside allowed pointing to secret must fail allowCWD check.
 	if fd, _, err := PinCWD(escapeLink, allowed, []string{allowed}, nil, nil); err == nil {
-		_ = os.NewFile(uintptr(fd), "").Close()
+		closeTestFD(fd)
 		t.Fatal("expected symlink escape outside allowCWD to be rejected")
 	}
 
@@ -102,7 +121,9 @@ func TestPinCWDAndSymlinkEscape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PinCWD(allowed) failed: %v", err)
 	}
-	_ = os.NewFile(uintptr(fd), "").Close()
+	if err := unix.Close(fd); err != nil {
+		t.Fatalf("close pinned fd: %v", err)
+	}
 	if canon == "" {
 		t.Fatal("expected non-empty canonical cwd")
 	}
@@ -110,7 +131,7 @@ func TestPinCWDAndSymlinkEscape(t *testing.T) {
 	// Separate deny_cwd_scopes rejects secret even if allowCWD is empty.
 	deny := []remoteproto.CWDScope{{In: []string{secret}}}
 	if fd, _, err := PinCWD(escapeLink, allowed, nil, nil, deny); err == nil {
-		_ = os.NewFile(uintptr(fd), "").Close()
+		closeTestFD(fd)
 		t.Fatal("expected symlink target in deny_cwd_scopes to be rejected")
 	}
 }
@@ -137,7 +158,10 @@ func TestExecuteCommandIsolationNoNewPrivsAndSetsid(t *testing.T) {
 	if resp.Status != remoteproto.StatusCompleted || resp.ExitCode != 0 {
 		t.Fatalf("unexpected resp: %+v", resp)
 	}
-	outBytes, _ := base64.StdEncoding.DecodeString(resp.StdoutB64)
+	outBytes, err := base64.StdEncoding.DecodeString(resp.StdoutB64)
+	if err != nil {
+		t.Fatalf("decode stdout: %v", err)
+	}
 	out := string(outBytes)
 	if !strings.Contains(out, "NoNewPrivs:\t1") {
 		t.Errorf("expected NoNewPrivs: 1 in child /proc/self/status, got %q", out)
@@ -152,7 +176,10 @@ func TestExecuteCommandIsolationNoNewPrivsAndSetsid(t *testing.T) {
 		Executable: "cat",
 		StdinB64:   base64.StdEncoding.EncodeToString([]byte("hello-stdin\n")),
 	})
-	out2, _ := base64.StdEncoding.DecodeString(resp2.StdoutB64)
+	out2, err := base64.StdEncoding.DecodeString(resp2.StdoutB64)
+	if err != nil {
+		t.Fatalf("decode cat stdout: %v", err)
+	}
 	if resp2.Status != remoteproto.StatusCompleted || string(out2) != "hello-stdin\n" {
 		t.Fatalf("unexpected cat stdin resp: %+v out=%q", resp2, string(out2))
 	}
@@ -202,35 +229,157 @@ func TestPinCWDCanonicalizedScopesAndUnlinkedDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// H4: allowScope with symlink parent matches canonical appDir.
+	// allowScope with symlink parent matches canonical appDir.
 	allowScope := &remoteproto.CWDScope{In: []string{filepath.Join(symRoot, "app")}}
 	fd, canon, err := PinCWD(appDir, appDir, nil, allowScope, nil)
 	if err != nil {
 		t.Fatalf("expected symlinked allowScope root to canonicalize and match: %v", err)
 	}
-	_ = unix.Close(fd)
+	if err := unix.Close(fd); err != nil {
+		t.Fatalf("close pinned fd: %v", err)
+	}
 	if canon != appDir {
 		t.Fatalf("canon = %q, want %q", canon, appDir)
 	}
 
-	// H4: denyScopes with symlink parent denies canonical secretDir even when passed directly.
+	// denyScopes with symlink parent denies canonical secretDir even when passed directly.
 	denyScopes := []remoteproto.CWDScope{{In: []string{filepath.Join(symRoot, "secret")}}}
 	if fd, _, err := PinCWD(secretDir, appDir, nil, nil, denyScopes); err == nil {
-		_ = unix.Close(fd)
+		closeTestFD(fd)
 		t.Fatal("expected symlinked denyScopes root to canonicalize and reject secretDir")
 	}
 
-	// Unlinked directory is rejected.
-	goneDir := filepath.Join(realRoot, "gone")
-	if err := os.Mkdir(goneDir, 0o700); err != nil {
+	// Symlinked parent with NotIn-only deny scope (cwd_deny) must not false-positive on the excluded dir.
+	notInDeny := []remoteproto.CWDScope{{NotIn: []string{filepath.Join(symRoot, "app")}}}
+	for _, reqPath := range []string{filepath.Join(symRoot, "app"), appDir} {
+		fd, gotCanon, err := PinCWD(reqPath, appDir, nil, nil, notInDeny)
+		if err != nil {
+			t.Fatalf("PinCWD(%q) with NotIn-only symlinked deny scope false-positived: %v", reqPath, err)
+		}
+		if err := unix.Close(fd); err != nil {
+			t.Fatalf("close pinned fd: %v", err)
+		}
+		if gotCanon != appDir {
+			t.Fatalf("PinCWD(%q) canon = %q, want %q", reqPath, gotCanon, appDir)
+		}
+	}
+	if fd, _, err := PinCWD(secretDir, appDir, nil, nil, notInDeny); err == nil {
+		closeTestFD(fd)
+		t.Fatal("expected NotIn-only deny scope to deny non-excluded secretDir")
+	}
+
+	// Symlinked parent with both In and NotIn deny scope allows excluded dir and denies sibling.
+	bothDeny := []remoteproto.CWDScope{{In: []string{symRoot}, NotIn: []string{filepath.Join(symRoot, "app")}}}
+	for _, reqPath := range []string{filepath.Join(symRoot, "app"), appDir} {
+		fd, _, err := PinCWD(reqPath, appDir, nil, nil, bothDeny)
+		if err != nil {
+			t.Fatalf("PinCWD(%q) with In+NotIn symlinked deny scope false-positived: %v", reqPath, err)
+		}
+		if err := unix.Close(fd); err != nil {
+			t.Fatalf("close pinned fd: %v", err)
+		}
+	}
+	if fd, _, err := PinCWD(secretDir, appDir, nil, nil, bothDeny); err == nil {
+		closeTestFD(fd)
+		t.Fatal("expected In+NotIn deny scope to deny secretDir")
+	}
+
+	// Integration with remotepolicy: CWD-scoped ask rule populates DenyCWDScopes for PinCWD.
+	polJSON := fmt.Sprintf(`{
+		"version": 1,
+		"default_action": "deny",
+		"rules": [
+			{"id": "ask-outside-app", "action": "ask", "executables": ["echo"], "args": {"exact": ["ok"]}, "cwd_deny": [%q]},
+			{"id": "allow-echo", "action": "allow", "executables": ["echo"], "args": {"exact": ["ok"]}}
+		]
+	}`, filepath.Join(symRoot, "app"))
+	pol, _, err := remotepolicy.Parse([]byte(polJSON))
+	if err != nil {
+		t.Fatalf("parse policy: %v", err)
+	}
+	dec := remotepolicy.Evaluate(pol, remotepolicy.EvalInput{
+		Executable: "echo",
+		Args:       []string{"ok"},
+		CWD:        filepath.Join(symRoot, "app"),
+		DefaultCWD: appDir,
+	}, nil)
+	if dec.Action != remotepolicy.ActionAllow || len(dec.DenyCWDScopes) != 1 {
+		t.Fatalf("Evaluate = %+v, want ActionAllow with 1 DenyCWDScope", dec)
+	}
+	fd, _, err = PinCWD(filepath.Join(symRoot, "app"), appDir, nil, dec.AllowCWDScope, dec.DenyCWDScopes)
+	if err != nil {
+		t.Fatalf("PinCWD with policy DenyCWDScopes failed on allowed symlinked path: %v", err)
+	}
+	if err := unix.Close(fd); err != nil {
+		t.Fatalf("close pinned fd: %v", err)
+	}
+	if fd, _, err := PinCWD(secretDir, appDir, nil, dec.AllowCWDScope, dec.DenyCWDScopes); err == nil {
+		closeTestFD(fd)
+		t.Fatal("expected PinCWD with policy DenyCWDScopes to reject secretDir")
+	}
+
+	// Nonexistent directory is rejected.
+	missingDir := filepath.Join(realRoot, "does-not-exist")
+	if fd, _, err := PinCWD(missingDir, appDir, nil, nil, nil); err == nil {
+		closeTestFD(fd)
+		t.Fatal("expected nonexistent directory to be rejected")
+	}
+
+	// Component-wise fallback walks valid directories and rejects symlink components.
+	fbFD, err := openDirNoSymlinksFallback(appDir)
+	if err != nil {
+		t.Fatalf("openDirNoSymlinksFallback(valid) failed: %v", err)
+	}
+	if err := unix.Close(fbFD); err != nil {
+		t.Fatalf("close fallback fd: %v", err)
+	}
+	if fbFD, err := openDirNoSymlinksFallback(filepath.Join(symRoot, "app")); err == nil {
+		closeTestFD(fbFD)
+		t.Fatal("expected openDirNoSymlinksFallback to reject symlink component")
+	}
+}
+
+func TestPinCWDDenyScopeSymlinkOutsideIn(t *testing.T) {
+	base := t.TempDir()
+	inDir := filepath.Join(base, "in-scope")
+	outsideDir := filepath.Join(base, "outside-target")
+	excludedDir := filepath.Join(base, "excluded-target")
+	for _, dir := range []string{inDir, outsideDir, excludedDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	linkToOutside := filepath.Join(inDir, "to-outside")
+	if err := os.Symlink(outsideDir, linkToOutside); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(goneDir); err != nil {
+	linkToExcluded := filepath.Join(inDir, "to-excluded")
+	if err := os.Symlink(excludedDir, linkToExcluded); err != nil {
 		t.Fatal(err)
 	}
-	if fd, _, err := PinCWD(goneDir, appDir, nil, nil, nil); err == nil {
-		_ = unix.Close(fd)
-		t.Fatal("expected unlinked directory to be rejected")
+
+	denyScopes := []remoteproto.CWDScope{{
+		In:    []string{inDir},
+		NotIn: []string{excludedDir},
+	}}
+
+	// Symlink inside ds.In pointing outside ds.In to a target not in ds.NotIn must be denied.
+	if fd, _, err := PinCWD(linkToOutside, excludedDir, nil, nil, denyScopes); err == nil {
+		closeTestFD(fd)
+		t.Fatal("expected symlink inside ds.In pointing outside ds.NotIn to be denied")
+	}
+
+	// Symlink inside ds.In pointing outside ds.In to a target in ds.NotIn must be allowed.
+	fd, canon, err := PinCWD(linkToExcluded, excludedDir, nil, nil, denyScopes)
+	if err != nil {
+		t.Fatalf("expected symlink inside ds.In pointing to ds.NotIn target to be allowed: %v", err)
+	}
+	if err := unix.Close(fd); err != nil {
+		t.Fatalf("close pinned fd: %v", err)
+	}
+	if canon != excludedDir {
+		t.Fatalf("canon = %q, want %q", canon, excludedDir)
 	}
 }
 
@@ -255,7 +404,10 @@ func TestBuildCleanEnvSweepFDsAndExecBoundaries(t *testing.T) {
 	counts := make(map[string]int)
 	vals := make(map[string]string)
 	for _, kv := range env {
-		k, v, _ := strings.Cut(kv, "=")
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			t.Fatalf("env entry %q lacks separator", kv)
+		}
 		counts[k]++
 		vals[k] = v
 	}
@@ -276,8 +428,8 @@ func TestBuildCleanEnvSweepFDsAndExecBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pr.Close()
-	defer pw.Close()
+	defer closeIgnoreTestErr(pr)
+	defer closeIgnoreTestErr(pw)
 	if _, err := unix.FcntlInt(pr.Fd(), unix.F_SETFD, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -329,8 +481,14 @@ func TestBuildCleanEnvSweepFDsAndExecBoundaries(t *testing.T) {
 		Args:       []string{"-c", "head -c 100 /dev/zero | tr '\\0' 'A'; head -c 100 /dev/zero | tr '\\0' 'B' >&2"},
 		CWD:        wd,
 	})
-	outB, _ := base64.StdEncoding.DecodeString(respTrunc.StdoutB64)
-	errB, _ := base64.StdEncoding.DecodeString(respTrunc.StderrB64)
+	outB, err := base64.StdEncoding.DecodeString(respTrunc.StdoutB64)
+	if err != nil {
+		t.Fatalf("decode stdout: %v", err)
+	}
+	errB, err := base64.StdEncoding.DecodeString(respTrunc.StderrB64)
+	if err != nil {
+		t.Fatalf("decode stderr: %v", err)
+	}
 	if respTrunc.Status != remoteproto.StatusCompleted || len(outB)+len(errB) > 128 || (!respTrunc.StdoutTruncated && !respTrunc.StderrTruncated) {
 		t.Fatalf("expected combined output <= 128 and truncated flag, got len=%d+%d resp=%+v", len(outB), len(errB), respTrunc)
 	}
@@ -377,37 +535,40 @@ type testClientSession struct {
 	helloR    remoteproto.HelloPayload
 }
 
-func pairTestClient(t *testing.T, addr string, cliID remoteproto.EphemeralIdentity, accept bool) (*testClientSession, error) {
+func handshakeToReveal(t *testing.T, addr string, cliID remoteproto.EphemeralIdentity, corruptReveal bool) (*testClientSession, error) {
 	t.Helper()
 	raw, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		return nil, err
 	}
 	tlsConn := tls.Client(raw, remoteproto.ClientTLSConfig(cliID, nil))
-	_ = tlsConn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := tlsConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		closeIgnoreTestErr(tlsConn)
+		return nil, err
+	}
 	if err := tlsConn.Handshake(); err != nil {
-		_ = tlsConn.Close()
+		closeIgnoreTestErr(tlsConn)
 		return nil, err
 	}
 	srvDER := tlsConn.ConnectionState().PeerCertificates[0].Raw
 	srvFP, _, err := remoteproto.VerifyPeerEd25519Cert([][]byte{srvDER}, nil)
 	if err != nil {
-		_ = tlsConn.Close()
+		closeIgnoreTestErr(tlsConn)
 		return nil, err
 	}
 	ekm, err := remoteproto.ExportPairingEKM(tlsConn)
 	if err != nil {
-		_ = tlsConn.Close()
+		closeIgnoreTestErr(tlsConn)
 		return nil, err
 	}
 	typ, payloadR, rawHelloR, err := remoteproto.ReadFrame(tlsConn, remoteproto.PreAuthMaxFrameBytes)
 	if err != nil || typ != remoteproto.FrameHello {
-		_ = tlsConn.Close()
+		closeIgnoreTestErr(tlsConn)
 		return nil, io.ErrUnexpectedEOF
 	}
 	var helloR remoteproto.HelloPayload
 	if err := remoteproto.DecodeStrict(payloadR, &helloR); err != nil {
-		_ = tlsConn.Close()
+		closeIgnoreTestErr(tlsConn)
 		return nil, err
 	}
 	rawHelloH, err := remoteproto.WriteFrame(tlsConn, remoteproto.FrameHello, remoteproto.HelloPayload{
@@ -415,59 +576,48 @@ func pairTestClient(t *testing.T, addr string, cliID remoteproto.EphemeralIdenti
 		Role:     "host",
 	}, remoteproto.PreAuthMaxFrameBytes)
 	if err != nil {
-		_ = tlsConn.Close()
+		closeIgnoreTestErr(tlsConn)
 		return nil, err
 	}
 	tr := remoteproto.ComputeTranscript(ekm, cliID.DER, srvDER, rawHelloR, rawHelloH)
 	nH, err := remoteproto.RandomBytes32()
 	if err != nil {
-		_ = tlsConn.Close()
+		closeIgnoreTestErr(tlsConn)
 		return nil, err
 	}
 	commit := remoteproto.ComputeCommit(nH, tr)
 	if _, err := remoteproto.WriteFrame(tlsConn, remoteproto.FrameCommit, remoteproto.CommitPayload{
 		CommitHex: hex.EncodeToString(commit[:]),
 	}, remoteproto.PreAuthMaxFrameBytes); err != nil {
-		_ = tlsConn.Close()
+		closeIgnoreTestErr(tlsConn)
 		return nil, err
 	}
 	typ, nonceRBytes, _, err := remoteproto.ReadFrame(tlsConn, remoteproto.PreAuthMaxFrameBytes)
 	if err != nil || typ != remoteproto.FrameNonce {
-		_ = tlsConn.Close()
+		closeIgnoreTestErr(tlsConn)
 		return nil, io.ErrUnexpectedEOF
 	}
 	var nonceRMsg remoteproto.NoncePayload
 	if err := remoteproto.DecodeStrict(nonceRBytes, &nonceRMsg); err != nil {
-		_ = tlsConn.Close()
+		closeIgnoreTestErr(tlsConn)
 		return nil, err
 	}
 	nR, err := remoteproto.DecodeHex32(nonceRMsg.NonceHex)
 	if err != nil {
-		_ = tlsConn.Close()
+		closeIgnoreTestErr(tlsConn)
 		return nil, err
 	}
+	revealNonce := nH
+	if corruptReveal {
+		revealNonce[0] ^= 0xff
+	}
 	if _, err := remoteproto.WriteFrame(tlsConn, remoteproto.FrameReveal, remoteproto.NoncePayload{
-		NonceHex: hex.EncodeToString(nH[:]),
+		NonceHex: hex.EncodeToString(revealNonce[:]),
 	}, remoteproto.PreAuthMaxFrameBytes); err != nil {
-		_ = tlsConn.Close()
+		closeIgnoreTestErr(tlsConn)
 		return nil, err
 	}
 	sas, sid := remoteproto.DeriveSASAndSession(tr, nH, nR)
-	if !accept {
-		_, _ = remoteproto.WriteFrame(tlsConn, remoteproto.FramePairReject, remoteproto.PairDecisionPayload{Reason: "mismatch"}, remoteproto.PreAuthMaxFrameBytes)
-		_ = tlsConn.Close()
-		return nil, nil
-	}
-	if _, err := remoteproto.WriteFrame(tlsConn, remoteproto.FramePairAck, remoteproto.PairDecisionPayload{}, remoteproto.PreAuthMaxFrameBytes); err != nil {
-		_ = tlsConn.Close()
-		return nil, err
-	}
-	typ, _, _, err = remoteproto.ReadFrame(tlsConn, remoteproto.PreAuthMaxFrameBytes)
-	if err != nil || typ != remoteproto.FramePairAck {
-		_ = tlsConn.Close()
-		return nil, io.ErrUnexpectedEOF
-	}
-	_ = tlsConn.SetDeadline(time.Time{})
 	return &testClientSession{
 		id:        cliID,
 		conn:      tlsConn,
@@ -476,6 +626,36 @@ func pairTestClient(t *testing.T, addr string, cliID remoteproto.EphemeralIdenti
 		sas:       sas,
 		helloR:    helloR,
 	}, nil
+}
+
+func pairTestClient(t *testing.T, addr string, cliID remoteproto.EphemeralIdentity, accept bool) (*testClientSession, error) {
+	t.Helper()
+	sess, err := handshakeToReveal(t, addr, cliID, false)
+	if err != nil {
+		return nil, err
+	}
+	if !accept {
+		if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FramePairReject, remoteproto.PairDecisionPayload{Reason: "mismatch"}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+			closeIgnoreTestErr(sess.conn)
+			return nil, err
+		}
+		closeIgnoreTestErr(sess.conn)
+		return nil, nil
+	}
+	if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FramePairAck, remoteproto.PairDecisionPayload{}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+		closeIgnoreTestErr(sess.conn)
+		return nil, err
+	}
+	typ, _, _, err := remoteproto.ReadFrame(sess.conn, remoteproto.PreAuthMaxFrameBytes)
+	if err != nil || typ != remoteproto.FramePairAck {
+		closeIgnoreTestErr(sess.conn)
+		return nil, io.ErrUnexpectedEOF
+	}
+	if err := sess.conn.SetDeadline(time.Time{}); err != nil {
+		closeIgnoreTestErr(sess.conn)
+		return nil, err
+	}
+	return sess, nil
 }
 
 func TestDaemonPairingResumeConcurrencyAndGrace(t *testing.T) {
@@ -548,7 +728,9 @@ func TestDaemonPairingResumeConcurrencyAndGrace(t *testing.T) {
 	}
 
 	// Read response for concurrent-2 (must be StatusDenied).
-	_ = sess1.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := sess1.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	typ, payload, _, err := remoteproto.ReadFrame(sess1.conn, remoteproto.PostAuthMaxFrameBytes)
 	if err != nil || typ != remoteproto.FrameExecResp {
 		t.Fatalf("expected exec_resp for concurrent-2, got typ=%q err=%v", typ, err)
@@ -565,35 +747,41 @@ func TestDaemonPairingResumeConcurrencyAndGrace(t *testing.T) {
 			return nil, err
 		}
 		tc := tls.Client(raw, remoteproto.ClientTLSConfig(cliID, &sess1.serverFP))
-		_ = tc.SetDeadline(time.Now().Add(2 * time.Second))
+		if err := tc.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			closeIgnoreTestErr(tc)
+			return nil, err
+		}
 		if err := tc.Handshake(); err != nil {
-			_ = tc.Close()
+			closeIgnoreTestErr(tc)
 			return nil, err
 		}
 		if _, err := remoteproto.WriteFrame(tc, remoteproto.FrameResume, remoteproto.ResumePayload{
 			SessionIDHex: sidHex,
 			ConnSeq:      seq,
 		}, remoteproto.PreAuthMaxFrameBytes); err != nil {
-			_ = tc.Close()
+			closeIgnoreTestErr(tc)
 			return nil, err
 		}
 		rTyp, rPay, _, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes)
 		if err != nil || rTyp != remoteproto.FrameResumeOK {
-			_ = tc.Close()
+			closeIgnoreTestErr(tc)
 			return nil, io.ErrUnexpectedEOF
 		}
 		var okMsg remoteproto.ResumeOKPayload
 		if err := remoteproto.DecodeStrict(rPay, &okMsg); err != nil || okMsg.ConnSeq != seq {
-			_ = tc.Close()
+			closeIgnoreTestErr(tc)
 			return nil, io.ErrUnexpectedEOF
 		}
-		_ = tc.SetDeadline(time.Time{})
+		if err := tc.SetDeadline(time.Time{}); err != nil {
+			closeIgnoreTestErr(tc)
+			return nil, err
+		}
 		return tc, nil
 	}
 
 	// Note: reset IP rate limiter between deliberate failure probes in this unit test.
 	if cBad, err := dialResume(strings.Repeat("0", 64), 2); err == nil {
-		_ = cBad.Close()
+		closeIgnoreTestErr(cBad)
 		t.Fatal("expected RESUME with wrong session_id to fail")
 	}
 	d.rateMu.Lock()
@@ -601,7 +789,7 @@ func TestDaemonPairingResumeConcurrencyAndGrace(t *testing.T) {
 	d.rateMu.Unlock()
 
 	if cStale, err := dialResume(hex.EncodeToString(sess1.sessionID[:]), 1); err == nil {
-		_ = cStale.Close()
+		closeIgnoreTestErr(cStale)
 		t.Fatal("expected RESUME with stale seq=1 to fail")
 	}
 	d.rateMu.Lock()
@@ -613,7 +801,7 @@ func TestDaemonPairingResumeConcurrencyAndGrace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid RESUME(seq=2) failed: %v", err)
 	}
-	_ = sess1.conn.Close()
+	closeIgnoreTestErr(sess1.conn)
 
 	// Wait longer than ReconnectGrace to prove closing stale seq=1 did NOT trigger grace expiry on seq=2.
 	time.Sleep(300 * time.Millisecond)
@@ -626,7 +814,9 @@ func TestDaemonPairingResumeConcurrencyAndGrace(t *testing.T) {
 	}, remoteproto.PostAuthMaxFrameBytes); err != nil {
 		t.Fatalf("write EXEC_REQ on seq=2 failed: %v", err)
 	}
-	_ = conn2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := conn2.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	typ, payload, _, err = remoteproto.ReadFrame(conn2, remoteproto.PostAuthMaxFrameBytes)
 	if err != nil || typ != remoteproto.FrameExecResp {
 		t.Fatalf("expected EXEC_RESP on seq=2, got typ=%q err=%v", typ, err)
@@ -637,7 +827,7 @@ func TestDaemonPairingResumeConcurrencyAndGrace(t *testing.T) {
 	}
 
 	// Dropping conn2 without BYE starts ReconnectGrace and cleanly exits Serve after 200 ms.
-	_ = conn2.Close()
+	closeIgnoreTestErr(conn2)
 	select {
 	case err := <-serveDone:
 		if err != nil {
@@ -683,7 +873,7 @@ func TestDaemonImmediateExecAfterResumeWhileCommandRunning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initial pairing failed: %v", err)
 	}
-	defer sess1.conn.Close()
+	defer closeIgnoreTestErr(sess1.conn)
 
 	// Start a long-running command on seq=1 and poll until it holds activeCancel.
 	if _, err := remoteproto.WriteFrame(sess1.conn, remoteproto.FrameExecReq, remoteproto.ExecRequest{
@@ -715,8 +905,10 @@ func TestDaemonImmediateExecAfterResumeWhileCommandRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn2 := tls.Client(raw, remoteproto.ClientTLSConfig(cliID, &sess1.serverFP))
-	defer conn2.Close()
-	_ = conn2.SetDeadline(time.Now().Add(5 * time.Second))
+	defer closeIgnoreTestErr(conn2)
+	if err := conn2.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	if err := conn2.Handshake(); err != nil {
 		t.Fatal(err)
 	}
@@ -752,12 +944,17 @@ func TestDaemonImmediateExecAfterResumeWhileCommandRunning(t *testing.T) {
 	if err := remoteproto.DecodeStrict(payload, &resp); err != nil {
 		t.Fatalf("decode EXEC_RESP failed: %v", err)
 	}
-	outBytes, _ := base64.StdEncoding.DecodeString(resp.StdoutB64)
+	outBytes, err := base64.StdEncoding.DecodeString(resp.StdoutB64)
+	if err != nil {
+		t.Fatalf("decode immediate stdout: %v", err)
+	}
 	if resp.ReqID != "immediate-2" || resp.Status != remoteproto.StatusCompleted || string(outBytes) != "immediate-ok\n" {
 		t.Fatalf("expected immediate EXEC_REQ after RESUME to succeed, got %+v out=%q", resp, string(outBytes))
 	}
 
-	_, _ = remoteproto.WriteFrame(conn2, remoteproto.FrameBye, nil, remoteproto.PostAuthMaxFrameBytes)
+	if _, err := remoteproto.WriteFrame(conn2, remoteproto.FrameBye, nil, remoteproto.PostAuthMaxFrameBytes); err != nil {
+		t.Fatalf("write BYE frame: %v", err)
+	}
 	select {
 	case err := <-serveDone:
 		if err != nil {
@@ -795,51 +992,31 @@ func TestDaemonPairRejectAbortsPromptAndPromptBusySerializer(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = d.Serve(ctx) }()
-	defer d.Close()
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- d.Serve(ctx) }()
+	defer func() {
+		cancel()
+		d.Close()
+		if err := <-serveDone; err != nil {
+			t.Errorf("Serve returned error: %v", err)
+		}
+	}()
 
 	// Start client 1 through commit-reveal so daemon enters PromptConfirm and sets promptBusy=true.
-	id1, _ := remoteproto.GenerateEphemeralIdentity("c1")
-	id2, _ := remoteproto.GenerateEphemeralIdentity("c2")
-
-	startHandshakeOnly := func(cliID remoteproto.EphemeralIdentity) *tls.Conn {
-		raw, err := net.DialTimeout("tcp", addr.String(), 2*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tc := tls.Client(raw, remoteproto.ClientTLSConfig(cliID, nil))
-		_ = tc.SetDeadline(time.Now().Add(5 * time.Second))
-		if err := tc.Handshake(); err != nil {
-			t.Fatal(err)
-		}
-		srvDER := tc.ConnectionState().PeerCertificates[0].Raw
-		ekm, err := remoteproto.ExportPairingEKM(tc)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _, rawHelloR, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rawHelloH, err := remoteproto.WriteFrame(tc, remoteproto.FrameHello, remoteproto.HelloPayload{
-			ProtoVer: remoteproto.ProtocolVersion,
-			Role:     "host",
-		}, remoteproto.PreAuthMaxFrameBytes)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tr := remoteproto.ComputeTranscript(ekm, cliID.DER, srvDER, rawHelloR, rawHelloH)
-		nH, _ := remoteproto.RandomBytes32()
-		commit := remoteproto.ComputeCommit(nH, tr)
-		_, _ = remoteproto.WriteFrame(tc, remoteproto.FrameCommit, remoteproto.CommitPayload{CommitHex: hex.EncodeToString(commit[:])}, remoteproto.PreAuthMaxFrameBytes)
-		_, _, _, _ = remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes)
-		_, _ = remoteproto.WriteFrame(tc, remoteproto.FrameReveal, remoteproto.NoncePayload{NonceHex: hex.EncodeToString(nH[:])}, remoteproto.PreAuthMaxFrameBytes)
-		return tc
+	id1, err := remoteproto.GenerateEphemeralIdentity("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := remoteproto.GenerateEphemeralIdentity("c2")
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	c1 := startHandshakeOnly(id1)
-	defer c1.Close()
+	s1, err := handshakeToReveal(t, addr.String(), id1, false)
+	if err != nil {
+		t.Fatalf("handshake client 1: %v", err)
+	}
+	defer closeIgnoreTestErr(s1.conn)
 
 	select {
 	case <-promptStarted:
@@ -848,9 +1025,12 @@ func TestDaemonPairRejectAbortsPromptAndPromptBusySerializer(t *testing.T) {
 	}
 
 	// Second concurrent entrant receives FramePairReject ("pairing busy") immediately.
-	c2 := startHandshakeOnly(id2)
-	defer c2.Close()
-	typ, payload, _, err := remoteproto.ReadFrame(c2, remoteproto.PreAuthMaxFrameBytes)
+	s2, err := handshakeToReveal(t, addr.String(), id2, false)
+	if err != nil {
+		t.Fatalf("handshake client 2: %v", err)
+	}
+	defer closeIgnoreTestErr(s2.conn)
+	typ, payload, _, err := remoteproto.ReadFrame(s2.conn, remoteproto.PreAuthMaxFrameBytes)
 	if err != nil || typ != remoteproto.FramePairReject {
 		t.Fatalf("expected FramePairReject for busy prompt entrant, got typ=%q err=%v", typ, err)
 	}
@@ -861,7 +1041,7 @@ func TestDaemonPairRejectAbortsPromptAndPromptBusySerializer(t *testing.T) {
 
 	// Client 1 sends PAIR_REJECT and aborts daemon's PromptConfirm immediately.
 	startRej := time.Now()
-	if _, err := remoteproto.WriteFrame(c1, remoteproto.FramePairReject, remoteproto.PairDecisionPayload{Reason: "nope"}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+	if _, err := remoteproto.WriteFrame(s1.conn, remoteproto.FramePairReject, remoteproto.PairDecisionPayload{Reason: "nope"}, remoteproto.PreAuthMaxFrameBytes); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -885,17 +1065,655 @@ func TestDaemonPairRejectAbortsPromptAndPromptBusySerializer(t *testing.T) {
 		hostStr: "prod-box",
 		uid:     0,
 	}
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_, _ = dPrompt.confirmPairing(context.Background(), "127.0.0.1:50000", "ABCD-EFGH-JKMN")
-	}()
-	wg.Wait()
+	confirmed, err := dPrompt.confirmPairing(context.Background(), "127.0.0.1:50000", "ABCD-EFGH-JKMN")
+	if err != nil || confirmed {
+		t.Fatalf("confirmPairing(\"n\\n\") = (%v, %v), want (false, nil)", confirmed, err)
+	}
 	promptText := pOut.String()
 	for _, want := range []string{"root@prod-box (uid=0)", "[WARNING: REMOTE DAEMON IS RUNNING AS ROOT]", "/srv/app", "ABCD-EFGH-JKMN"} {
 		if !strings.Contains(promptText, want) {
 			t.Errorf("confirmPairing prompt missing %q: %s", want, promptText)
 		}
+	}
+}
+
+func TestNewConfigValidationAndAllowFromBoundaries(t *testing.T) {
+	wd := t.TempDir()
+
+	// Exceeding hard limits, bad pass-env, bad allow-cwd, invalid zero prefix, and IPv4-mapped < 96 fail closed.
+	cases := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{
+			name: "max_output_exceeded",
+			cfg:  Config{AllowCWD: []string{wd}, MaxOutputBytes: remoteproto.MaxOutputBytes + 1},
+			want: "--max-output",
+		},
+		{
+			name: "max_stdin_exceeded",
+			cfg:  Config{AllowCWD: []string{wd}, MaxStdinBytes: remoteproto.MaxStdinBytes + 1},
+			want: "--max-stdin",
+		},
+		{
+			name: "dangerous_pass_env",
+			cfg:  Config{AllowCWD: []string{wd}, PassEnv: []string{"LD_PRELOAD"}},
+			want: "LD_PRELOAD",
+		},
+		{
+			name: "missing_allow_cwd",
+			cfg:  Config{AllowCWD: []string{filepath.Join(wd, "missing")}},
+			want: "--allow-cwd",
+		},
+		{
+			name: "invalid_zero_prefix",
+			cfg:  Config{AllowCWD: []string{wd}, AllowFrom: []netip.Prefix{{}}},
+			want: "--allow-from",
+		},
+		{
+			name: "ipv4_mapped_below_96",
+			cfg:  Config{AllowCWD: []string{wd}, AllowFrom: []netip.Prefix{netip.MustParsePrefix("::ffff:127.0.0.1/64")}},
+			want: "at least 96",
+		},
+		{
+			name: "ipv4_mapped_95",
+			cfg:  Config{AllowCWD: []string{wd}, AllowFrom: []netip.Prefix{netip.MustParsePrefix("::ffff:127.0.0.1/95")}},
+			want: "at least 96",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := New(tc.cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("New(%s) = err %v, want substring %q", tc.name, err, tc.want)
+			}
+		})
+	}
+
+	// Valid IPv4-mapped >= 96 prefixes normalize cleanly.
+	d, err := New(Config{
+		AllowCWD: []string{wd},
+		AllowFrom: []netip.Prefix{
+			netip.MustParsePrefix("::ffff:127.0.0.1/104"),
+			netip.MustParsePrefix("::ffff:10.0.0.1/96"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(valid IPv4-mapped >= 96): %v", err)
+	}
+	if len(d.cfg.AllowFrom) != 2 || d.cfg.AllowFrom[0].String() != "127.0.0.0/8" || d.cfg.AllowFrom[1].String() != "0.0.0.0/0" {
+		t.Fatalf("normalized AllowFrom = %v, want [127.0.0.0/8 0.0.0.0/0]", d.cfg.AllowFrom)
+	}
+}
+
+func TestPrintBannerAndDiscoverReachableIPs(t *testing.T) {
+	wd := t.TempDir()
+
+	// Calling PrintBanner before Listen is a safe no-op.
+	var noOpOut, noOpErr bytes.Buffer
+	dNil, err := New(Config{ListenAddr: "127.0.0.1:0", AllowCWD: []string{wd}, Stdout: &noOpOut, Stderr: &noOpErr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dNil.PrintBanner()
+	if noOpOut.Len() != 0 || noOpErr.Len() != 0 {
+		t.Fatalf("expected PrintBanner before Listen to emit nothing, got out=%q err=%q", noOpOut.String(), noOpErr.String())
+	}
+
+	// Wildcard without --allow-from warns on stderr.
+	var wcOut, wcErr bytes.Buffer
+	dWC, err := New(Config{ListenAddr: "0.0.0.0:0", AllowCWD: []string{wd}, Stdout: &wcOut, Stderr: &wcErr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dWC.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	defer dWC.Close()
+	dWC.PrintBanner()
+	if !strings.Contains(wcErr.String(), "without --allow-from") {
+		t.Errorf("expected wildcard warning without --allow-from, got stderr=%q", wcErr.String())
+	}
+	if !strings.Contains(wcOut.String(), "Waiting for host broker connection") {
+		t.Errorf("expected waiting line in banner, got stdout=%q", wcOut.String())
+	}
+
+	// Wildcard with --allow-from omits the open-interface warning.
+	var wcAllowOut, wcAllowErr bytes.Buffer
+	dWCAllow, err := New(Config{
+		ListenAddr: "0.0.0.0:0",
+		AllowCWD:   []string{wd},
+		AllowFrom:  []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		Stdout:     &wcAllowOut,
+		Stderr:     &wcAllowErr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dWCAllow.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	defer dWCAllow.Close()
+	dWCAllow.PrintBanner()
+	if strings.Contains(wcAllowErr.String(), "without --allow-from") {
+		t.Errorf("unexpected --allow-from warning when AllowFrom is set: %q", wcAllowErr.String())
+	}
+
+	// Loopback listener prints exact connect host:port without warning.
+	var loOut, loErr bytes.Buffer
+	dLo, err := New(Config{ListenAddr: "127.0.0.1:0", AllowCWD: []string{wd}, Stdout: &loOut, Stderr: &loErr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loAddr, err := dLo.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dLo.Close()
+	dLo.PrintBanner()
+	if !strings.Contains(loOut.String(), "agbox remote connect "+loAddr.String()) {
+		t.Errorf("expected loopback connect command %q in stdout: %q", loAddr.String(), loOut.String())
+	}
+	if loErr.Len() != 0 {
+		t.Errorf("unexpected stderr on loopback banner: %q", loErr.String())
+	}
+
+	// discoverReachableIPs returns valid non-loopback, non-link-local IP strings.
+	for _, s := range discoverReachableIPs() {
+		ip := net.ParseIP(s)
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
+			t.Errorf("discoverReachableIPs returned invalid or excluded IP %q", s)
+		}
+	}
+}
+
+func TestConfirmPairingAndReadLineFilePollWithPipe(t *testing.T) {
+	t.Run("confirm_yes", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeIgnoreTestErr(pr)
+		if _, err := pw.WriteString("y\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := pw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		d := &Daemon{
+			cfg:     Config{Stdin: pr, Stdout: io.Discard, Stderr: io.Discard},
+			execCfg: ExecConfig{DefaultCWD: "/tmp"},
+			userStr: "agent",
+			hostStr: "host",
+			uid:     1000,
+		}
+		ok, err := d.confirmPairing(context.Background(), "127.0.0.1:1234", "ABCD-EFGH-JKMN")
+		if err != nil || !ok {
+			t.Fatalf("confirmPairing(y) = (%v, %v), want (true, nil)", ok, err)
+		}
+	})
+
+	t.Run("confirm_no", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeIgnoreTestErr(pr)
+		if _, err := pw.WriteString("n\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := pw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		d := &Daemon{
+			cfg:     Config{Stdin: pr, Stdout: io.Discard, Stderr: io.Discard},
+			execCfg: ExecConfig{DefaultCWD: "/tmp"},
+			userStr: "agent",
+			hostStr: "host",
+			uid:     1000,
+		}
+		ok, err := d.confirmPairing(context.Background(), "127.0.0.1:1234", "ABCD-EFGH-JKMN")
+		if err != nil || ok {
+			t.Fatalf("confirmPairing(n) = (%v, %v), want (false, nil)", ok, err)
+		}
+	})
+
+	t.Run("eof_without_trailing_newline", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeIgnoreTestErr(pr)
+		if _, err := pw.WriteString("yes"); err != nil {
+			t.Fatal(err)
+		}
+		if err := pw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		line, err := readLineFilePoll(context.Background(), int(pr.Fd()))
+		if err != nil || line != "yes" {
+			t.Fatalf("readLineFilePoll(eof non-empty) = (%q, %v), want (\"yes\", nil)", line, err)
+		}
+	})
+
+	t.Run("closed_pipe_eof", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeIgnoreTestErr(pr)
+		if err := pw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		line, err := readLineFilePoll(context.Background(), int(pr.Fd()))
+		if err != io.EOF || line != "" {
+			t.Fatalf("readLineFilePoll(empty EOF) = (%q, %v), want (\"\", io.EOF)", line, err)
+		}
+	})
+
+	t.Run("context_cancel", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeIgnoreTestErr(pr)
+		defer closeIgnoreTestErr(pw)
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		_, err = readLineFilePoll(ctx, int(pr.Fd()))
+		if err != context.DeadlineExceeded {
+			t.Fatalf("readLineFilePoll(cancel) err = %v, want DeadlineExceeded", err)
+		}
+	})
+}
+
+func TestDaemonSecurityRejectionsCancelPingAndIdleTimeout(t *testing.T) {
+	t.Run("commit_mismatch_and_rate_limit", func(t *testing.T) {
+		wd := t.TempDir()
+		d, err := New(Config{
+			ListenAddr:  "127.0.0.1:0",
+			AllowCWD:    []string{wd},
+			IdleTimeout: 30 * time.Second,
+			Stdout:      io.Discard,
+			Stderr:      io.Discard,
+			PromptConfirm: func(_ context.Context, _, _ string) (bool, error) {
+				return true, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr, err := d.Listen()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- d.Serve(ctx) }()
+		defer func() {
+			cancel()
+			d.Close()
+			if err := <-serveDone; err != nil {
+				t.Errorf("Serve returned error: %v", err)
+			}
+		}()
+
+		cliID, err := remoteproto.GenerateEphemeralIdentity("bad-commit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess, err := handshakeToReveal(t, addr.String(), cliID, true)
+		if err != nil {
+			t.Fatalf("handshakeToReveal(corrupt): %v", err)
+		}
+		defer closeIgnoreTestErr(sess.conn)
+		// Daemon must close the connection on Vaudenay commit mismatch.
+		if err := sess.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if typ, _, _, rErr := remoteproto.ReadFrame(sess.conn, remoteproto.PreAuthMaxFrameBytes); rErr == nil {
+			t.Fatalf("expected daemon to close connection on commit mismatch, got frame %q", typ)
+		}
+		// Wait briefly for daemon to recordFailure, then verify rate limit rejects immediate retry.
+		deadline := time.Now().Add(2 * time.Second)
+		for d.checkRateLimit(netip.MustParseAddr("127.0.0.1")) {
+			if time.Now().After(deadline) {
+				t.Fatal("expected IP rate limiter to engage after commit mismatch")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		raw, err := net.DialTimeout("tcp", addr.String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeIgnoreTestErr(raw)
+		if err := raw.SetReadDeadline(time.Now().Add(1 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 1)
+		if _, err := raw.Read(buf); err == nil {
+			t.Fatal("expected rate-limited connection to be dropped immediately")
+		}
+	})
+
+	t.Run("operator_rejects_pairing", func(t *testing.T) {
+		wd := t.TempDir()
+		d, err := New(Config{
+			ListenAddr:  "127.0.0.1:0",
+			AllowCWD:    []string{wd},
+			IdleTimeout: 30 * time.Second,
+			Stdout:      io.Discard,
+			Stderr:      io.Discard,
+			PromptConfirm: func(_ context.Context, _, _ string) (bool, error) {
+				return false, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr, err := d.Listen()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- d.Serve(ctx) }()
+		defer func() {
+			cancel()
+			d.Close()
+			if err := <-serveDone; err != nil {
+				t.Errorf("Serve returned error: %v", err)
+			}
+		}()
+
+		cliID, err := remoteproto.GenerateEphemeralIdentity("op-reject")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess, err := handshakeToReveal(t, addr.String(), cliID, false)
+		if err != nil {
+			t.Fatalf("handshakeToReveal: %v", err)
+		}
+		defer closeIgnoreTestErr(sess.conn)
+		typ, payload, _, err := remoteproto.ReadFrame(sess.conn, remoteproto.PreAuthMaxFrameBytes)
+		if err != nil || typ != remoteproto.FramePairReject {
+			t.Fatalf("expected FramePairReject on operator rejection, got typ=%q err=%v", typ, err)
+		}
+		var rej remoteproto.PairDecisionPayload
+		if err := remoteproto.DecodeStrict(payload, &rej); err != nil || rej.Reason != "rejected" {
+			t.Fatalf("unexpected reject payload: %+v err=%v", rej, err)
+		}
+	})
+
+	t.Run("ping_pong_cancel_and_foreign_cert", func(t *testing.T) {
+		wd := t.TempDir()
+		d, err := New(Config{
+			ListenAddr:  "127.0.0.1:0",
+			AllowCWD:    []string{wd},
+			IdleTimeout: 30 * time.Second,
+			Stdout:      io.Discard,
+			Stderr:      io.Discard,
+			PromptConfirm: func(_ context.Context, _, _ string) (bool, error) {
+				return true, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr, err := d.Listen()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- d.Serve(ctx) }()
+		defer func() {
+			cancel()
+			d.Close()
+			if err := <-serveDone; err != nil {
+				t.Errorf("Serve returned error: %v", err)
+			}
+		}()
+
+		cliID, err := remoteproto.GenerateEphemeralIdentity("paired-cli")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess, err := pairTestClient(t, addr.String(), cliID, true)
+		if err != nil {
+			t.Fatalf("pairTestClient: %v", err)
+		}
+		defer closeIgnoreTestErr(sess.conn)
+
+		// 1. FramePing -> FramePong.
+		if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FramePing, nil, remoteproto.PostAuthMaxFrameBytes); err != nil {
+			t.Fatal(err)
+		}
+		if err := sess.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		typ, _, _, err := remoteproto.ReadFrame(sess.conn, remoteproto.PostAuthMaxFrameBytes)
+		if err != nil || typ != remoteproto.FramePong {
+			t.Fatalf("expected FramePong, got typ=%q err=%v", typ, err)
+		}
+
+		// 2. Foreign client cert post-pairing is rejected during TLS handshake.
+		foreignID, err := remoteproto.GenerateEphemeralIdentity("foreign-cli")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawF, err := net.DialTimeout("tcp", addr.String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsF := tls.Client(rawF, remoteproto.ClientTLSConfig(foreignID, &sess.serverFP))
+		if err := tlsF.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			closeIgnoreTestErr(tlsF)
+			t.Fatal(err)
+		}
+		if err := tlsF.Handshake(); err == nil {
+			// TLS 1.3 delivers alert on first read if handshake returns early on client side.
+			if _, _, _, rErr := remoteproto.ReadFrame(tlsF, remoteproto.PreAuthMaxFrameBytes); rErr == nil {
+				t.Fatal("expected foreign client cert post-pairing to be rejected")
+			}
+		}
+		closeIgnoreTestErr(tlsF)
+
+		// 3. FrameCancel aborts a running command via cancelCommandByID.
+		if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FrameExecReq, remoteproto.ExecRequest{
+			ReqID:          "cancel-me",
+			Executable:     "sleep",
+			Args:           []string{"30"},
+			CWD:            wd,
+			ExecTimeoutSec: 30,
+		}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			d.cmdMu.Lock()
+			active := d.activeCmdID == "cancel-me"
+			d.cmdMu.Unlock()
+			if active {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for cancel-me command to start")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		// Daemon ignores wrong ID. Matching ID cancels the command.
+		if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FrameCancel, remoteproto.CancelPayload{ReqID: "other-id"}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FrameCancel, remoteproto.CancelPayload{ReqID: "cancel-me"}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+			t.Fatal(err)
+		}
+		if err := sess.conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		rTyp, rPay, _, err := remoteproto.ReadFrame(sess.conn, remoteproto.PostAuthMaxFrameBytes)
+		if err != nil || rTyp != remoteproto.FrameExecResp {
+			t.Fatalf("expected FrameExecResp after FrameCancel, got typ=%q err=%v", rTyp, err)
+		}
+		var cancelResp remoteproto.ExecResponse
+		if err := remoteproto.DecodeStrict(rPay, &cancelResp); err != nil || cancelResp.ReqID != "cancel-me" || cancelResp.Status != remoteproto.StatusDenied {
+			t.Fatalf("expected StatusDenied for canceled command, got %+v err=%v", cancelResp, err)
+		}
+	})
+
+	t.Run("idle_timeout_and_reset", func(t *testing.T) {
+		wd := t.TempDir()
+		var errBuf bytes.Buffer
+		d, err := New(Config{
+			ListenAddr:  "127.0.0.1:0",
+			AllowCWD:    []string{wd},
+			IdleTimeout: 150 * time.Millisecond,
+			Stdout:      io.Discard,
+			Stderr:      &errBuf,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Listen(); err != nil {
+			t.Fatal(err)
+		}
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- d.Serve(context.Background()) }()
+		defer d.Close()
+
+		// Wait until idleTimer is armed, reset it once, and confirm it extends past the initial window.
+		armDeadline := time.Now().Add(time.Second)
+		for {
+			d.idleMu.Lock()
+			armed := d.idleTimer != nil
+			d.idleMu.Unlock()
+			if armed {
+				break
+			}
+			if time.Now().After(armDeadline) {
+				t.Fatal("idleTimer was not armed")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(80 * time.Millisecond)
+		d.resetIdleTimer()
+		select {
+		case err := <-serveDone:
+			t.Fatalf("Serve exited prematurely after resetIdleTimer: %v", err)
+		case <-time.After(80 * time.Millisecond):
+		}
+		select {
+		case err := <-serveDone:
+			if err != nil {
+				t.Fatalf("Serve returned error on idle timeout: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected Serve to exit on idle timeout")
+		}
+		if !strings.Contains(errBuf.String(), "Idle timeout reached") {
+			t.Errorf("expected idle timeout message on stderr, got %q", errBuf.String())
+		}
+	})
+}
+
+func TestExecuteCommandEdges(t *testing.T) {
+	wd := t.TempDir()
+	baseCfg := ExecConfig{
+		SanitizedPATH:  SanitizePATH("", true, os.Geteuid()),
+		DefaultCWD:     wd,
+		AllowCWD:       []string{wd},
+		MaxOutputBytes: 4096,
+		MaxStdinBytes:  16,
+		ExecTimeout:    10 * time.Second,
+	}
+
+	// 1. AllowNewPrivs: true runs child directly without locking an OS thread for prctl.
+	allowNPCfg := baseCfg
+	allowNPCfg.AllowNewPrivs = true
+	respNP := ExecuteCommand(context.Background(), allowNPCfg, remoteproto.ExecRequest{
+		ReqID:      "np-true",
+		Executable: "echo",
+		Args:       []string{"ok"},
+		CWD:        wd,
+	})
+	if respNP.Status != remoteproto.StatusCompleted || respNP.ExitCode != 0 {
+		t.Fatalf("AllowNewPrivs=true failed: %+v", respNP)
+	}
+
+	// 2. Missing executable returns exit code 127 with diagnostic stderr.
+	respMissing := ExecuteCommand(context.Background(), baseCfg, remoteproto.ExecRequest{
+		ReqID:      "missing-exe",
+		Executable: "definitely-no-such-binary-agbox",
+		CWD:        wd,
+	})
+	if respMissing.Status != remoteproto.StatusCompleted || respMissing.ExitCode != 127 {
+		t.Fatalf("missing executable = %+v, want Completed exit 127", respMissing)
+	}
+
+	// 3. Invalid base64 stdin and oversized stdin return StatusDenied.
+	respBadB64 := ExecuteCommand(context.Background(), baseCfg, remoteproto.ExecRequest{
+		ReqID:      "bad-b64",
+		Executable: "cat",
+		StdinB64:   "!!!not-base64!!!",
+		CWD:        wd,
+	})
+	if respBadB64.Status != remoteproto.StatusDenied {
+		t.Fatalf("bad stdin base64 = %+v, want StatusDenied", respBadB64)
+	}
+	respBigStdin := ExecuteCommand(context.Background(), baseCfg, remoteproto.ExecRequest{
+		ReqID:      "big-stdin",
+		Executable: "cat",
+		StdinB64:   base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("a"), 32)),
+		CWD:        wd,
+	})
+	if respBigStdin.Status != remoteproto.StatusDenied {
+		t.Fatalf("oversized stdin = %+v, want StatusDenied", respBigStdin)
+	}
+
+	// 4. Signaled child exit maps to 128 + signal (SIGTERM = 15 -> 143).
+	respSig := ExecuteCommand(context.Background(), baseCfg, remoteproto.ExecRequest{
+		ReqID:      "sig-term",
+		Executable: "/bin/sh",
+		Args:       []string{"-c", "kill -TERM $$"},
+		CWD:        wd,
+	})
+	if respSig.Status != remoteproto.StatusCompleted || respSig.ExitCode != 128+int(unix.SIGTERM) {
+		t.Fatalf("signaled child = %+v, want exit %d", respSig, 128+int(unix.SIGTERM))
+	}
+
+	// 5. Canceled parent context returns StatusDenied.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+	}()
+	respCanceled := ExecuteCommand(ctx, baseCfg, remoteproto.ExecRequest{
+		ReqID:      "ctx-cancel",
+		Executable: "sleep",
+		Args:       []string{"10"},
+		CWD:        wd,
+	})
+	if respCanceled.Status != remoteproto.StatusDenied {
+		t.Fatalf("canceled ctx = %+v, want StatusDenied", respCanceled)
+	}
+
+	// 6. SanitizePATH returns "" when no safe directories exist.
+	origDefaults := defaultTrustedPATHDirs
+	defaultTrustedPATHDirs = nil
+	t.Cleanup(func() { defaultTrustedPATHDirs = origDefaults })
+	if got := SanitizePATH("relative:.:/nonexistent-agbox-dir", false, os.Geteuid()); got != "" {
+		t.Fatalf("SanitizePATH with zero valid dirs = %q, want empty", got)
+	}
+	emptyPathCfg := baseCfg
+	emptyPathCfg.SanitizedPATH = ""
+	respNoPath := ExecuteCommand(context.Background(), emptyPathCfg, remoteproto.ExecRequest{
+		ReqID:      "empty-path",
+		Executable: "echo",
+		Args:       []string{"hi"},
+		CWD:        wd,
+	})
+	if respNoPath.Status != remoteproto.StatusCompleted || respNoPath.ExitCode != 127 {
+		t.Fatalf("empty SanitizedPATH lookup = %+v, want exit 127", respNoPath)
 	}
 }

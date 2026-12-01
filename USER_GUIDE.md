@@ -645,11 +645,11 @@ Every decision needs a letter plus Enter. Bare Enter, EOF, or timeout defaults t
 
 | Key | Action |
 |---|---|
-| `a` | Approve and send redacted output and exit code to the guest. |
+| `a` | Approve and send output and exit code to the guest. When redacted, `agbox-remote` prints `the host broker redacted <N> secret pattern(s).`. |
 | `v` | View full sanitized output in `$PAGER` (shown when output is non-empty). |
 | `r` | Redact the single non-empty UTF-8 stream in `$EDITOR` and return to Phase 2. |
 | `r1`, `r2` | Redact stdout (`r1`) or stderr (`r2`) when both streams are non-empty UTF-8. |
-| `x` | Drop output streams and return only the exit code with a drop note. |
+| `x` | Drop output streams and return only the exit code. `agbox-remote` prints `the operator dropped command output.`. |
 | `m` | Deny with a one-line operator note. |
 | `d` | Deny and drop the entire response with uniform `exit 126` (default). |
 
@@ -713,10 +713,10 @@ Every decision needs a letter plus Enter. Bare Enter, EOF, or timeout defaults t
 | Option or exit code | Meaning |
 |---|---|
 | `--cwd DIR` | Absolute remote working directory. |
-| `--exec-timeout DUR` | Requested timeout in seconds or Go duration (alias: `--timeout`). |
+| `--exec-timeout DUR` | Requested timeout in seconds or Go duration (max `24h`, alias: `--timeout`). |
 | `--reason "TEXT"` | Short explanation shown to the host operator during Phase 1 review. |
 | `--stdin` | Read opt-in stdin from a pipe, heredoc, or file redirect (max 256 KiB, rejects TTY). |
-| `--stdin-file PATH` | Read opt-in stdin from a regular guest file (max 256 KiB). |
+| `--stdin-file PATH` | Read opt-in stdin from a regular guest file only (rejects non-regular files, max 256 KiB). |
 | Exit `0..255` | Remote command exit code on completed runs. |
 | Exit `126` | Command denied by policy or operator, or no host broker attached. |
 | Exit `124` | Approved command timed out on the remote machine. |
@@ -828,7 +828,7 @@ Run `agbox <mode> --help` for the flags of each mode. Run `agbox --help` for the
 | `agbox remove [-y]` | Deletes all `agbox` state. See [Delete all state](#delete-all-state-agbox-remove). |
 | `agbox status` | Shows base config, `auth`, `cached_agents`, skills, rules, profiles, `services`, `remote` (`default_policy` and live bridges), sandboxes, snapshots, and storage. |
 
-Every mode accepts `--allow-root` (or `AGBOX_ALLOW_ROOT=1`) for host `root`.
+Every mode (including `version` and `--version`) rejects host `root` unless you pass `--allow-root` or set `AGBOX_ALLOW_ROOT=1`.
 
 ### `agbox run` options
 
@@ -885,7 +885,7 @@ Options also accept the `--name=NAME` form. A `--` argument ends option parsing.
 | `AGBOX_ROOT_DISK` | `50G` | Default sparse root disk size for `create-base` and `edit-base`. |
 | `AGBOX_PROFILE_DISK` | `10G` | Default `ext4` disk size for `agbox profile create` and `run --profile`. |
 | `AGBOX_MASK_VCS` | `strict` | VCS filter policy: `strict`, `auto`, or `off`. |
-| `AGBOX_REMOTE` | `1` | Set to `0` to disable the remote FUSE bridge by default on `agbox run` and `agbox service add`. |
+| `AGBOX_REMOTE` | `1` | Enables or disables the remote FUSE bridge on `agbox run` and `agbox service add`. Accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` and rejects invalid values. |
 | `AGBOX_ALLOW_OUTSIDE_HOME` | `0` | Set to `1` to allow shares outside `$HOME`. The blocklists still apply. |
 | `AGBOX_OPENCODE_VERSION` | `latest` | The npm version or tag of `opencode-ai` for `create-base` and `update`. |
 | `AGBOX_AGY_INSTALLER_URL` | `https://antigravity.google/cli/install.sh` | The `agy` installer URL for `create-base` and `update`. It must use HTTPS. |
@@ -894,7 +894,7 @@ Options also accept the `--name=NAME` form. A `--` argument ends option parsing.
 
 The values `1`, `true`, and `yes` mean `strict` for `AGBOX_MASK_VCS`. The values `0`, `false`, and `no` mean `off`.
 
-`strict` fails when the Workspace Hub cannot start. `DATA_DIR` must not contain whitespace or backslashes in that case.
+`strict` fails when the Workspace Hub cannot start. `DATA_DIR` forbids control characters, whitespace, and backslashes for FUSE mounts. It also forbids `:` and `,` for the remote FUSE bridge.
 
 > [!WARNING]
 >
@@ -930,6 +930,6 @@ agbox remove --yes
 | Antigravity truncates a global rule | Antigravity caps inline loading at 24,000 bytes per rule file. | Shorten the rule file or split it into smaller `.md` files under `$DATA_DIR/rules`. |
 | `agbox-remote` exits `126` (`command denied`) | No host broker attached, or the policy or operator denied the request. | Start `agbox remote connect`, check `agbox status`, or test the command with `agbox remote policy test`. |
 | `remote bridge requires a static agbox binary` | The host binary links dynamically (`PT_INTERP` present) and cannot run inside the guest. | Rebuild with `CGO_ENABLED=0 go build ./cmd/agbox` (or run `./install.sh`), or pass `--no-remote`. |
-| `interactive TTY required` on `remote serve` or `connect` | Standard input or output is not a terminal (common over plain `ssh`). | Run from an interactive terminal, or pass `ssh -t` when starting `agbox remote serve` over SSH. |
+| `agbox requires an interactive TTY for SAS pairing` (`serve`) or `for pairing and command review` (`connect`) | Standard input or output is not a terminal (common over plain `ssh`). | Run from an interactive terminal. Pass `ssh -t` when starting `agbox remote serve` over SSH. |
 | Broker switches policy to `DENY-ALL` | Policy hot-reload failed on permissions, symlinks, missing file, or invalid JSON. | Run `chmod 600` on the policy file, fix syntax errors, and check it with `agbox remote policy check`. |
 | `remote FUSE bridge failed` | `/dev/fuse` or `fusermount3` failed while mounting `/home/agent/.agbox-remote`. | Fix FUSE access on the host, or pass `--no-remote` (or set `AGBOX_REMOTE=0`). |

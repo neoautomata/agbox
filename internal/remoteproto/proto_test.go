@@ -9,6 +9,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"math/big"
 	"net"
 	"strings"
@@ -122,24 +124,36 @@ func TestDurationAndByteSizeParsers(t *testing.T) {
 	sizeCases := []struct {
 		in      string
 		want    int
-		wantErr bool
+		wantErr string
 	}{
-		{"1024", 1024, false},
-		{"256K", 256 * 1024, false},
-		{"256KiB", 256 * 1024, false},
-		{"2M", 2 * 1024 * 1024, false},
-		{"2MiB", 2 * 1024 * 1024, false},
-		{"0", 0, true},
-		{"-1K", 0, true},
-		{"bad", 0, true},
+		{"1024", 1024, ""},
+		{"512B", 512, ""},
+		{"256K", 256 * 1024, ""},
+		{"4KB", 4 * 1024, ""},
+		{"256KiB", 256 * 1024, ""},
+		{"2M", 2 * 1024 * 1024, ""},
+		{"3MB", 3 * 1024 * 1024, ""},
+		{"2MiB", 2 * 1024 * 1024, ""},
+		{"", 0, "must not be empty"},
+		{"0", 0, "must be positive"},
+		{"-1K", 0, "invalid byte size"},
+		{"bad", 0, "invalid byte size"},
+		{"2048M", 0, "exceeds supported range"},
+		{"99999999999999999999999", 0, "exceeds supported range"},
 	}
 	for _, tc := range sizeCases {
 		got, err := ParseByteSize(tc.in)
-		if (err != nil) != tc.wantErr {
-			t.Errorf("ParseByteSize(%q) err=%v, wantErr=%v", tc.in, err, tc.wantErr)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("ParseByteSize(%q) err=%v, want substring %q", tc.in, err, tc.wantErr)
+			}
 			continue
 		}
-		if !tc.wantErr && got != tc.want {
+		if err != nil {
+			t.Errorf("ParseByteSize(%q) unexpected err=%v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
 			t.Errorf("ParseByteSize(%q) = %d, want %d", tc.in, got, tc.want)
 		}
 	}
@@ -180,13 +194,24 @@ func TestVaudenayTLS13CommitRevealAndPinning(t *testing.T) {
 		t.Fatal("expected VerifyPeerEd25519Cert to reject ECDSA cert")
 	}
 
-	// Complete TLS 1.3 handshake over net.Pipe and verify identical EKM + SAS.
+	// Complete TLS 1.3 handshake over net.Pipe and check identical EKM and SAS.
 	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
+	defer func() {
+		// Closing an in-memory test pipe cannot fail in a meaningful way.
+		_ = c1.Close()
+	}()
+	defer func() {
+		// Closing an in-memory test pipe cannot fail in a meaningful way.
+		_ = c2.Close()
+	}()
 
 	srvTLS := tls.Server(c1, ServerTLSConfig(srvID, nil))
 	cliTLS := tls.Client(c2, ClientTLSConfig(cliID, nil))
+
+	// Reject ExportPairingEKM before the TLS handshake completes.
+	if _, err := ExportPairingEKM(cliTLS); err == nil {
+		t.Fatal("expected ExportPairingEKM to fail before TLS handshake")
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -225,8 +250,14 @@ func TestVaudenayTLS13CommitRevealAndPinning(t *testing.T) {
 		t.Fatal("tampered hello produced identical transcript")
 	}
 
-	nH, _ := RandomBytes32()
-	nR, _ := RandomBytes32()
+	nH, err := RandomBytes32()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nR, err := RandomBytes32()
+	if err != nil {
+		t.Fatal(err)
+	}
 	commit := ComputeCommit(nH, trC)
 	if commit != ComputeCommit(nH, trS) {
 		t.Fatal("commit mismatch")
@@ -240,8 +271,11 @@ func TestVaudenayTLS13CommitRevealAndPinning(t *testing.T) {
 		t.Fatalf("unexpected SAS format %q (want XXXX-XXXX-XXXX)", sasC)
 	}
 
-	// MITM grinding a different nonce or cert fails commit verification.
-	otherN, _ := RandomBytes32()
+	// MITM grinding a different nonce or cert fails commit check.
+	otherN, err := RandomBytes32()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if ComputeCommit(otherN, trC) == commit {
 		t.Fatal("different nonce matched commitment")
 	}
@@ -394,16 +428,27 @@ func TestPinnedTLS13HandshakeAndVerifyCertEdges(t *testing.T) {
 
 	runHandshake := func(sCfg, cCfg *tls.Config) (error, error) {
 		c1, c2 := net.Pipe()
-		defer c1.Close()
-		defer c2.Close()
+		defer func() {
+			// Closing an in-memory test pipe cannot fail in a meaningful way.
+			_ = c1.Close()
+		}()
+		defer func() {
+			// Closing an in-memory test pipe cannot fail in a meaningful way.
+			_ = c2.Close()
+		}()
 		srvTLS := tls.Server(c1, sCfg)
 		cliTLS := tls.Client(c2, cCfg)
-		_ = srvTLS.SetDeadline(time.Now().Add(2 * time.Second))
-		_ = cliTLS.SetDeadline(time.Now().Add(2 * time.Second))
+		if err := srvTLS.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if err := cliTLS.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		sErrCh := make(chan error, 1)
 		go func() { sErrCh <- srvTLS.Handshake() }()
 		cErr := cliTLS.Handshake()
 		if cErr != nil {
+			// Unblock the server goroutine after client handshake failure.
 			_ = c2.Close()
 		}
 		sErr := <-sErrCh
@@ -445,8 +490,8 @@ func TestSanitizeMultilinePreviewAstralAndSASAlphabet(t *testing.T) {
 		t.Fatalf("unexpected SanitizeMultiline output: %q", ml)
 	}
 	capped := SanitizeMultiline("abcdefghij", "|", 10, 5)
-	if capped != "|abcde" {
-		t.Fatalf("expected byte-capped SanitizeMultiline '|abcde', got %q", capped)
+	if capped != "|abcde\n|... (5 more byte(s) truncated)" {
+		t.Fatalf("expected byte-capped SanitizeMultiline with truncation indicator, got %q", capped)
 	}
 
 	// FormatShellPreview quotes spaces, empty tokens, single quotes, and escapes controls.
@@ -483,6 +528,362 @@ func TestSanitizeMultilinePreviewAstralAndSASAlphabet(t *testing.T) {
 			if !strings.ContainsRune(crockfordAlphabet, ch) || strings.ContainsRune("ILOU", ch) {
 				t.Fatalf("SAS %q contains disallowed character %q", sas, ch)
 			}
+		}
+	}
+}
+
+func TestDeniedResponseAndCryptoHelpers(t *testing.T) {
+	resp := DeniedResponse("req-42", "blocked by policy")
+	if resp.ReqID != "req-42" || resp.Status != StatusDenied || resp.ExitCode != DenyExitCode || resp.OperatorNote != "blocked by policy" {
+		t.Fatalf("unexpected DeniedResponse: %+v", resp)
+	}
+
+	id1, err := RandomHex16()
+	if err != nil {
+		t.Fatalf("RandomHex16 failed: %v", err)
+	}
+	id2, err := RandomHex16()
+	if err != nil {
+		t.Fatalf("RandomHex16 second call failed: %v", err)
+	}
+	if len(id1) != 32 || len(id2) != 32 {
+		t.Fatalf("expected 32 hex chars, got %d and %d", len(id1), len(id2))
+	}
+	if id1 != strings.ToLower(id1) {
+		t.Fatalf("expected lowercase hex from RandomHex16, got %q", id1)
+	}
+	if _, err := hex.DecodeString(id1); err != nil {
+		t.Fatalf("RandomHex16 returned invalid hex %q: %v", id1, err)
+	}
+	if id1 == id2 {
+		t.Fatalf("expected distinct RandomHex16 values, got duplicate %q", id1)
+	}
+
+	var want32 [32]byte
+	for i := range want32 {
+		want32[i] = byte(i)
+	}
+	validHex := hex.EncodeToString(want32[:])
+	decCases := []struct {
+		name    string
+		in      string
+		wantErr bool
+	}{
+		{"valid lowercase", validHex, false},
+		{"valid uppercase with spaces", "  " + strings.ToUpper(validHex) + "\n", false},
+		{"empty", "", true},
+		{"short", validHex[:62], true},
+		{"long", validHex + "00", true},
+		{"non-hex", strings.Repeat("z", 64), true},
+	}
+	for _, tc := range decCases {
+		got, err := DecodeHex32(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("DecodeHex32(%s) err=%v, wantErr=%v", tc.name, err, tc.wantErr)
+			continue
+		}
+		if !tc.wantErr && got != want32 {
+			t.Errorf("DecodeHex32(%s) = %x, want %x", tc.name, got, want32)
+		}
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, errors.New("write failed")
+}
+
+func TestWriteFrameAndDecodeStrictBoundaries(t *testing.T) {
+	var buf bytes.Buffer
+	if _, err := WriteFrame(&buf, "", nil, PreAuthMaxFrameBytes); err == nil {
+		t.Fatal("expected error for empty frame type")
+	}
+	if _, err := WriteFrame(&buf, FramePing, func() {}, PreAuthMaxFrameBytes); err == nil {
+		t.Fatal("expected error for unmarshalable payload")
+	}
+	if _, err := WriteFrame(&buf, FramePing, map[string]string{"k": strings.Repeat("a", 64)}, 32); err == nil {
+		t.Fatal("expected error when encoded frame exceeds maxBytes")
+	}
+	if _, err := WriteFrame(failingWriter{}, FramePing, nil, PreAuthMaxFrameBytes); err == nil {
+		t.Fatal("expected write error to propagate from WriteFrame")
+	}
+
+	// WriteFrame with nil payload round-trips cleanly with empty payload.
+	raw, err := WriteFrame(&buf, FramePing, nil, PreAuthMaxFrameBytes)
+	if err != nil {
+		t.Fatalf("WriteFrame(nil payload) failed: %v", err)
+	}
+	typ, payload, rawRecv, err := ReadFrame(&buf, PreAuthMaxFrameBytes)
+	if err != nil {
+		t.Fatalf("ReadFrame(nil payload) failed: %v", err)
+	}
+	if typ != FramePing || len(payload) != 0 || !bytes.Equal(raw, rawRecv) {
+		t.Fatalf("unexpected nil-payload round-trip: typ=%q payload=%q", typ, string(payload))
+	}
+
+	strictCases := []struct {
+		name    string
+		raw     []byte
+		wantErr bool
+	}{
+		{"valid", []byte(`{"conn_seq":7}`), false},
+		{"empty", nil, true},
+		{"unknown field", []byte(`{"conn_seq":7,"extra":1}`), true},
+		{"trailing token", []byte(`{"conn_seq":7}{"conn_seq":8}`), true},
+		{"malformed JSON", []byte(`{"conn_seq":`), true},
+	}
+	for _, tc := range strictCases {
+		var dst ResumeOKPayload
+		err := DecodeStrict(tc.raw, &dst)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("DecodeStrict(%s) err=%v, wantErr=%v", tc.name, err, tc.wantErr)
+			continue
+		}
+		if !tc.wantErr && dst.ConnSeq != 7 {
+			t.Errorf("DecodeStrict(%s) ConnSeq=%d, want 7", tc.name, dst.ConnSeq)
+		}
+	}
+}
+
+func TestSanitizeMultilineUTF8Boundaries(t *testing.T) {
+	cases := []struct {
+		name         string
+		in           string
+		prefix       string
+		maxLines     int
+		maxBytes     int
+		want         string
+		forbidSubstr string
+	}{
+		{
+			name:         "2-byte rune split",
+			in:           "a\u00e9bc",
+			prefix:       "| ",
+			maxLines:     10,
+			maxBytes:     2,
+			want:         "| a\n| ... (4 more byte(s) truncated)",
+			forbidSubstr: `\xc3`,
+		},
+		{
+			name:         "2-byte rune exact boundary",
+			in:           "a\u00e9bc",
+			prefix:       "| ",
+			maxLines:     10,
+			maxBytes:     3,
+			want:         "| a\\u00e9\n| ... (2 more byte(s) truncated)",
+			forbidSubstr: `\xc3`,
+		},
+		{
+			name:         "3-byte CJK rune split",
+			in:           "日本語",
+			prefix:       "> ",
+			maxLines:     10,
+			maxBytes:     5,
+			want:         "> \\u65e5\n> ... (6 more byte(s) truncated)",
+			forbidSubstr: `\xe6`,
+		},
+		{
+			name:         "4-byte emoji split inside rune",
+			in:           "a\U0001f600b",
+			prefix:       "",
+			maxLines:     10,
+			maxBytes:     4,
+			want:         "a\n... (5 more byte(s) truncated)",
+			forbidSubstr: `\xf0`,
+		},
+		{
+			name:         "4-byte emoji exact boundary",
+			in:           "a\U0001f600b",
+			prefix:       "",
+			maxLines:     10,
+			maxBytes:     5,
+			want:         "a\\U0001f600\n... (1 more byte(s) truncated)",
+			forbidSubstr: `\xf0`,
+		},
+		{
+			name:         "4-byte emoji at index zero",
+			in:           "\U0001f600b",
+			prefix:       "> ",
+			maxLines:     10,
+			maxBytes:     2,
+			want:         "> \n> ... (5 more byte(s) truncated)",
+			forbidSubstr: `\xf0`,
+		},
+		{
+			name:     "invalid continuation bytes keep byte cap",
+			in:       "\x80\x80\x80\x80\x80",
+			prefix:   "",
+			maxLines: 10,
+			maxBytes: 4,
+			want:     `\x80\x80\x80\x80` + "\n... (1 more byte(s) truncated)",
+		},
+	}
+	for _, tc := range cases {
+		got := SanitizeMultiline(tc.in, tc.prefix, tc.maxLines, tc.maxBytes)
+		if got != tc.want {
+			t.Errorf("SanitizeMultiline(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+		if tc.forbidSubstr != "" && strings.Contains(got, tc.forbidSubstr) {
+			t.Errorf("SanitizeMultiline(%s) emitted split UTF-8 byte %q in %q", tc.name, tc.forbidSubstr, got)
+		}
+	}
+}
+
+func TestRedactorConfigPatternsAndIdempotency(t *testing.T) {
+	// Nil receiver is a safe no-op.
+	var nilRed *Redactor
+	if out, n := nilRed.RedactBytes([]byte("AKIAIOSFODNN7EXAMPLE")); string(out) != "AKIAIOSFODNN7EXAMPLE" || n != 0 {
+		t.Fatalf("nil Redactor.RedactBytes changed input: out=%q n=%d", string(out), n)
+	}
+	if out, n := nilRed.RedactString("AKIAIOSFODNN7EXAMPLE"); out != "AKIAIOSFODNN7EXAMPLE" || n != 0 {
+		t.Fatalf("nil Redactor.RedactString changed input: out=%q n=%d", out, n)
+	}
+
+	// enableBuiltin=false with nil extraPatterns produces a no-op disabled redactor.
+	disabledRed, err := NewRedactor(false, nil)
+	if err != nil {
+		t.Fatalf("NewRedactor(false, nil) failed: %v", err)
+	}
+	if out, n := disabledRed.RedactString("AKIAIOSFODNN7EXAMPLE"); out != "AKIAIOSFODNN7EXAMPLE" || n != 0 {
+		t.Fatalf("disabled redactor modified input: out=%q n=%d", out, n)
+	}
+
+	// enableBuiltin=false with valid extraPatterns compiles and applies only custom patterns.
+	customOnly, err := NewRedactor(false, []string{`MYSECRET-[0-9]{4}`})
+	if err != nil {
+		t.Fatalf("NewRedactor(false, custom) failed: %v", err)
+	}
+	customOut, customCount := customOnly.RedactString("aws=AKIAIOSFODNN7EXAMPLE custom=MYSECRET-4242")
+	if customCount != 1 || customOut != "aws=AKIAIOSFODNN7EXAMPLE custom=[REDACTED:CUSTOM]" {
+		t.Fatalf("custom-only redactor got out=%q count=%d", customOut, customCount)
+	}
+
+	// Extra pattern caps and syntax checks run regardless of enableBuiltin.
+	tooMany := make([]string, MaxExtraRedactPatterns+1)
+	for i := range tooMany {
+		tooMany[i] = "secret"
+	}
+	errCases := []struct {
+		name          string
+		enableBuiltin bool
+		patterns      []string
+	}{
+		{"invalid regex disabled builtin", false, []string{"[unclosed"}},
+		{"invalid regex enabled builtin", true, []string{"[unclosed"}},
+		{"empty pattern disabled builtin", false, []string{""}},
+		{"empty pattern enabled builtin", true, []string{""}},
+		{"oversized pattern disabled builtin", false, []string{strings.Repeat("a", MaxRedactPatternBytes+1)}},
+		{"oversized pattern enabled builtin", true, []string{strings.Repeat("a", MaxRedactPatternBytes+1)}},
+		{"too many patterns disabled builtin", false, tooMany},
+		{"too many patterns enabled builtin", true, tooMany},
+	}
+	for _, tc := range errCases {
+		if _, err := NewRedactor(tc.enableBuiltin, tc.patterns); err == nil {
+			t.Errorf("NewRedactor(%s) expected error, got nil", tc.name)
+		}
+	}
+
+	// Single-count idempotent redaction for overlapping and extended built-in patterns.
+	red, err := NewRedactor(true, nil)
+	if err != nil {
+		t.Fatalf("NewRedactor(true, nil) failed: %v", err)
+	}
+	cases := []struct {
+		name      string
+		in        string
+		wantOut   string
+		wantCount int
+	}{
+		{
+			name:      "Authorization Bearer with GitHub token",
+			in:        "Authorization: Bearer ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+			wantOut:   "Authorization: Bearer [REDACTED:TOKEN]",
+			wantCount: 1,
+		},
+		{
+			name:      "URL userinfo with GitHub token",
+			in:        "https://u:ghp_1234567890abcdefghijklmnopqrstuvwxyz@host/repo",
+			wantOut:   "https://u:[REDACTED:TOKEN]@host/repo",
+			wantCount: 1,
+		},
+		{
+			name:      "PGP private key complete",
+			in:        "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBG...\n-----END PGP PRIVATE KEY BLOCK-----\nafter",
+			wantOut:   "before\n[REDACTED:PRIVATE_KEY]\nafter",
+			wantCount: 1,
+		},
+		{
+			name:      "PGP private key truncated",
+			in:        "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGtruncated",
+			wantOut:   "[REDACTED:PRIVATE_KEY]",
+			wantCount: 1,
+		},
+		{
+			name:      "GitHub OAuth gho token",
+			in:        "tok=gho_1234567890abcdefghijklmnopqrstuvwxyz",
+			wantOut:   "tok=[REDACTED:TOKEN]",
+			wantCount: 1,
+		},
+		{
+			name:      "GitHub user ghu token",
+			in:        "tok=ghu_1234567890abcdefghijklmnopqrstuvwxyz",
+			wantOut:   "tok=[REDACTED:TOKEN]",
+			wantCount: 1,
+		},
+		{
+			name:      "GitHub server ghs token",
+			in:        "tok=ghs_1234567890abcdefghijklmnopqrstuvwxyz",
+			wantOut:   "tok=[REDACTED:TOKEN]",
+			wantCount: 1,
+		},
+		{
+			name:      "GitHub refresh ghr token",
+			in:        "tok=ghr_1234567890abcdefghijklmnopqrstuvwxyz",
+			wantOut:   "tok=[REDACTED:TOKEN]",
+			wantCount: 1,
+		},
+		{
+			name:      "double-quoted password with spaces",
+			in:        `password="my secret"`,
+			wantOut:   `password="[REDACTED:SECRET]"`,
+			wantCount: 1,
+		},
+		{
+			name:      "single-quoted password with spaces",
+			in:        `password='my secret'`,
+			wantOut:   `password='[REDACTED:SECRET]'`,
+			wantCount: 1,
+		},
+		{
+			name:      "JSON quoted password with spaces",
+			in:        `{"password": "my db secret", "user": "alice"}`,
+			wantOut:   `{"password": "[REDACTED:SECRET]", "user": "alice"}`,
+			wantCount: 1,
+		},
+		{
+			name:      "JSON quoted token does not double-redact",
+			in:        `{"password": "ghp_1234567890abcdefghijklmnopqrstuvwxyz"}`,
+			wantOut:   `{"password": "[REDACTED:TOKEN]"}`,
+			wantCount: 1,
+		},
+		{
+			name:      "Cookie header idempotent",
+			in:        "Cookie: session_id=abc123def456",
+			wantOut:   "Cookie: [REDACTED:COOKIE]",
+			wantCount: 1,
+		},
+	}
+	for _, tc := range cases {
+		got, count := red.RedactString(tc.in)
+		if got != tc.wantOut || count != tc.wantCount {
+			t.Errorf("RedactString(%s) = (%q, %d), want (%q, %d)", tc.name, got, count, tc.wantOut, tc.wantCount)
+			continue
+		}
+		// Second pass must be strictly idempotent with zero additional matches.
+		got2, count2 := red.RedactString(got)
+		if got2 != got || count2 != 0 {
+			t.Errorf("RedactString(%s) not idempotent on second pass: (%q, %d)", tc.name, got2, count2)
 		}
 	}
 }

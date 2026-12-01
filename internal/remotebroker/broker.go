@@ -69,10 +69,15 @@ type Config struct {
 }
 
 type queuedRequest struct {
-	slotID    string
-	sandbox   string
-	req       remoteproto.GuestRequest
-	cancelled atomic.Bool
+	slotID   string
+	sandbox  string
+	req      remoteproto.GuestRequest
+	canceled atomic.Bool
+}
+
+type lineReadResult struct {
+	line string
+	err  error
 }
 
 type switchRequest struct {
@@ -89,8 +94,8 @@ type editRequestPayload struct {
 	OutputReview   bool     `json:"output_review"`
 }
 
-// Broker pairs with a remote daemon, attaches to a sandbox remote.sock, evaluates policy,
-// and mediates Phase 1 and Phase 2 interactive review through a single-owner TTY actor.
+// Broker pairs with a remote daemon and attaches to a sandbox remote.sock.
+// It evaluates policy and runs Phase 1 and Phase 2 review in one TTY actor.
 type Broker struct {
 	cfg            Config
 	id             remoteproto.EphemeralIdentity
@@ -99,18 +104,17 @@ type Broker struct {
 	cliRedactRules []*regexp.Regexp
 
 	// Remote TLS link state.
-	remoteMu     sync.Mutex
-	remoteConn   *tls.Conn
-	remoteHello  remoteproto.HelloPayload
-	pinnedSrvFP  [32]byte
-	sessionID    [32]byte
-	connSeq      uint64
-	paired       bool
-	remoteWrite  sync.Mutex
-	respMu       sync.Mutex
-	respWaiters  map[string]chan remoteproto.ExecResponse
-	reqCounter   atomic.Uint64
-	remoteClosed chan struct{}
+	remoteMu    sync.Mutex
+	remoteConn  *tls.Conn
+	remoteHello remoteproto.HelloPayload
+	pinnedSrvFP [32]byte
+	sessionID   [32]byte
+	connSeq     uint64
+	paired      bool
+	remoteWrite sync.Mutex
+	respMu      sync.Mutex
+	respWaiters map[string]chan remoteproto.ExecResponse
+	reqCounter  atomic.Uint64
 
 	// Sandbox bridge attachment state.
 	sbMu         sync.Mutex
@@ -133,16 +137,49 @@ type Broker struct {
 	sessionGrants []remotepolicy.SessionGrant
 	outputReview  bool
 
-	wakeR     int
-	wakeW     int
-	wakeMu    sync.Mutex
-	sigCh     chan os.Signal
-	sigPaused atomic.Bool
-	logMu     sync.Mutex
-	logBuf    []string
+	wakeR          int
+	wakeW          int
+	wakeMu         sync.Mutex
+	lineReaderOnce sync.Once
+	lineReaderCh   chan lineReadResult
+	sigCh          chan os.Signal
+	sigPaused      atomic.Bool
+	logMu          sync.Mutex
+	logBuf         []string
 }
 
-// New validates policy and flags before dialing the remote daemon.
+func (b *Broker) out(args ...any) {
+	// Ignore terminal stdout write error so UI output never aborts the broker.
+	_, _ = fmt.Fprint(b.cfg.Stdout, args...)
+}
+
+func (b *Broker) outf(format string, args ...any) {
+	// Ignore terminal stdout write error so UI output never aborts the broker.
+	_, _ = fmt.Fprintf(b.cfg.Stdout, format, args...)
+}
+
+func (b *Broker) outln(args ...any) {
+	// Ignore terminal stdout write error so UI output never aborts the broker.
+	_, _ = fmt.Fprintln(b.cfg.Stdout, args...)
+}
+
+func (b *Broker) errf(format string, args ...any) {
+	// Ignore terminal stderr write error so diagnostic output never aborts the broker.
+	_, _ = fmt.Fprintf(b.cfg.Stderr, format, args...)
+}
+
+func (b *Broker) errln(args ...any) {
+	// Ignore terminal stderr write error so diagnostic output never aborts the broker.
+	_, _ = fmt.Fprintln(b.cfg.Stderr, args...)
+}
+
+func (b *Broker) logAudit(entry AuditEntry) {
+	if err := b.audit.Log(entry); err != nil {
+		b.errf("[agbox-remote] WARN: failed to write audit log entry: %v\n", err)
+	}
+}
+
+// New checks policy and flags before dialing the remote daemon.
 func New(cfg Config) (*Broker, error) {
 	if strings.TrimSpace(cfg.RemoteAddr) == "" {
 		return nil, errors.New("remote address <HOST:PORT> must not be empty")
@@ -178,7 +215,7 @@ func New(cfg Config) (*Broker, error) {
 		cliRedactRules = append(cliRedactRules, re)
 	}
 
-	// Resolve default policy path ($DATA_DIR/remote-policy.json) when neither --policy nor --no-policy is set.
+	// Resolve default policy path ($DATA_DIR/remote-policy.json) when the caller omits --policy and --no-policy.
 	policyPath := cfg.PolicyPath
 	if policyPath == "" && !cfg.NoPolicy && cfg.DataDir != "" {
 		defPath := filepath.Join(cfg.DataDir, "remote-policy.json")
@@ -191,7 +228,8 @@ func New(cfg Config) (*Broker, error) {
 		return nil, fmt.Errorf("load policy: %w", err)
 	}
 	for _, w := range warnings {
-		fmt.Fprintf(cfg.Stderr, "[agbox-remote] WARN: %s\n", w)
+		// Ignore terminal stderr write error for startup policy warnings.
+		_, _ = fmt.Fprintf(cfg.Stderr, "[agbox-remote] WARN: %s\n", w)
 	}
 
 	auditPath := cfg.AuditLogPath
@@ -233,7 +271,7 @@ func New(cfg Config) (*Broker, error) {
 		if err == nil {
 			for _, c := range cands {
 				if c.Name == b.targetSB && c.IsRunning && c.NoRemote {
-					return nil, fmt.Errorf("sandbox %s was started with --no-remote. Restart it without --no-remote", c.Name)
+					return nil, fmt.Errorf("sandbox %s uses --no-remote. Restart it without --no-remote", c.Name)
 				}
 			}
 		}
@@ -339,10 +377,12 @@ func (b *Broker) closeWakePipe() {
 	b.wakeMu.Lock()
 	defer b.wakeMu.Unlock()
 	if b.wakeR >= 0 {
+		// Ignore wake pipe read-end close error during shutdown.
 		_ = unix.Close(b.wakeR)
 		b.wakeR = -1
 	}
 	if b.wakeW >= 0 {
+		// Ignore wake pipe write-end close error during shutdown.
 		_ = unix.Close(b.wakeW)
 		b.wakeW = -1
 	}
@@ -352,6 +392,7 @@ func (b *Broker) signalWake() {
 	b.wakeMu.Lock()
 	defer b.wakeMu.Unlock()
 	if b.wakeW >= 0 {
+		// Ignore EAGAIN or EPIPE on the non-blocking wake pipe.
 		_, _ = unix.Write(b.wakeW, []byte{1})
 	}
 }
@@ -379,18 +420,22 @@ func (b *Broker) Run(ctx context.Context) error {
 	defer b.closeWakePipe()
 
 	polPath := b.reloader.Path()
-	pol, _, _ := b.reloader.Current()
+	pol, denyAll, err := b.reloader.Current()
 	if polPath != "" {
-		fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Policy: %s (%d rule(s), default=%s)\n", polPath, len(pol.Rules), pol.DefaultAction)
+		if denyAll || err != nil || pol == nil {
+			b.errf("[agbox-remote] Policy: %s (DENY-ALL: %v)\n", polPath, err)
+		} else {
+			b.outf("[agbox-remote] Policy: %s (%d rule(s), default=%s)\n", polPath, len(pol.Rules), pol.DefaultAction)
+		}
 	} else {
-		fmt.Fprintln(b.cfg.Stdout, "[agbox-remote] Policy: built-in default (default=ask)")
+		b.outln("[agbox-remote] Policy: built-in default (default=ask)")
 	}
 	if b.audit.Path() != "" {
-		fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Audit log: %s\n", b.audit.Path())
+		b.outf("[agbox-remote] Audit log: %s\n", b.audit.Path())
 	}
 
 	pairCtx, stopPairSig := signal.NotifyContext(ctx, syscall.SIGINT)
-	err := b.pairRemote(pairCtx)
+	err = b.pairRemote(pairCtx)
 	stopPairSig()
 	if err != nil {
 		return err
@@ -440,44 +485,47 @@ func (b *Broker) Run(ctx context.Context) error {
 }
 
 func (b *Broker) pairRemote(ctx context.Context) error {
-	fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Connecting to %s...\n", b.cfg.RemoteAddr)
+	b.outf("[agbox-remote] Connecting to %s...\n", b.cfg.RemoteAddr)
 	dialer := &net.Dialer{Timeout: remoteproto.HandshakeTimeout}
 	rawConn, err := dialer.DialContext(ctx, "tcp", b.cfg.RemoteAddr)
 	if err != nil {
 		return fmt.Errorf("connect to %s: %w", b.cfg.RemoteAddr, err)
 	}
 	tlsConn := tls.Client(rawConn, remoteproto.ClientTLSConfig(b.id, nil))
+	closeOnErr := true
+	defer func() {
+		if closeOnErr {
+			// Ignore close error on failed pairing connection.
+			_ = tlsConn.Close()
+		}
+	}()
+	// Ignore deadline error because the TLS handshake fails closed on a broken socket.
 	_ = tlsConn.SetDeadline(time.Now().Add(remoteproto.HandshakeTimeout))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		_ = tlsConn.Close()
 		return fmt.Errorf("TLS 1.3 handshake with %s: %w", b.cfg.RemoteAddr, err)
 	}
 	st := tlsConn.ConnectionState()
 	if len(st.PeerCertificates) != 1 {
-		_ = tlsConn.Close()
 		return errors.New("remote peer sent invalid certificate chain")
 	}
 	remoteDER := st.PeerCertificates[0].Raw
 	remoteFP, _, err := remoteproto.VerifyPeerEd25519Cert([][]byte{remoteDER}, nil)
 	if err != nil {
-		_ = tlsConn.Close()
 		return err
 	}
 	ekm, err := remoteproto.ExportPairingEKM(tlsConn)
 	if err != nil {
-		_ = tlsConn.Close()
 		return err
 	}
 
+	// Ignore deadline error because frame I/O fails closed on a broken socket.
 	_ = tlsConn.SetDeadline(time.Now().Add(remoteproto.CommitRevealTimeout))
 	typ, payloadR, rawHelloR, err := remoteproto.ReadFrame(tlsConn, remoteproto.PreAuthMaxFrameBytes)
 	if err != nil || typ != remoteproto.FrameHello {
-		_ = tlsConn.Close()
 		return fmt.Errorf("read remote HELLO: %v", err)
 	}
 	var helloR remoteproto.HelloPayload
 	if err := remoteproto.DecodeStrict(payloadR, &helloR); err != nil || helloR.ProtoVer != remoteproto.ProtocolVersion || helloR.Role != "remote" {
-		_ = tlsConn.Close()
 		return errors.New("invalid remote HELLO payload")
 	}
 
@@ -487,7 +535,6 @@ func (b *Broker) pairRemote(ctx context.Context) error {
 	}
 	rawHelloH, err := remoteproto.WriteFrame(tlsConn, remoteproto.FrameHello, helloH, remoteproto.PreAuthMaxFrameBytes)
 	if err != nil {
-		_ = tlsConn.Close()
 		return err
 	}
 
@@ -496,31 +543,26 @@ func (b *Broker) pairRemote(ctx context.Context) error {
 	// Vaudenay Move 1: send Commit_H.
 	nonceH, err := remoteproto.RandomBytes32()
 	if err != nil {
-		_ = tlsConn.Close()
 		return err
 	}
 	commitH := remoteproto.ComputeCommit(nonceH, transcript)
 	if _, err := remoteproto.WriteFrame(tlsConn, remoteproto.FrameCommit, remoteproto.CommitPayload{
 		CommitHex: hex.EncodeToString(commitH[:]),
 	}, remoteproto.PreAuthMaxFrameBytes); err != nil {
-		_ = tlsConn.Close()
 		return err
 	}
 
 	// Vaudenay Move 2: receive N_R.
 	typ, nonceRBytes, _, err := remoteproto.ReadFrame(tlsConn, remoteproto.PreAuthMaxFrameBytes)
 	if err != nil || typ != remoteproto.FrameNonce {
-		_ = tlsConn.Close()
 		return fmt.Errorf("read remote pairing nonce: %v", err)
 	}
 	var nonceRMsg remoteproto.NoncePayload
 	if err := remoteproto.DecodeStrict(nonceRBytes, &nonceRMsg); err != nil {
-		_ = tlsConn.Close()
 		return err
 	}
 	nonceR, err := remoteproto.DecodeHex32(nonceRMsg.NonceHex)
 	if err != nil {
-		_ = tlsConn.Close()
 		return err
 	}
 
@@ -528,7 +570,6 @@ func (b *Broker) pairRemote(ctx context.Context) error {
 	if _, err := remoteproto.WriteFrame(tlsConn, remoteproto.FrameReveal, remoteproto.NoncePayload{
 		NonceHex: hex.EncodeToString(nonceH[:]),
 	}, remoteproto.PreAuthMaxFrameBytes); err != nil {
-		_ = tlsConn.Close()
 		return err
 	}
 
@@ -538,6 +579,7 @@ func (b *Broker) pairRemote(ctx context.Context) error {
 	defer cancelPrompt()
 	stopWake := context.AfterFunc(promptCtx, b.signalWake)
 	defer stopWake()
+	// Ignore deadline error because the peer reader fails closed on a broken socket.
 	_ = tlsConn.SetDeadline(time.Now().Add(remoteproto.PairingPromptTimeout + 5*time.Second))
 
 	type peerPairRes struct {
@@ -555,14 +597,19 @@ func (b *Broker) pairRemote(ctx context.Context) error {
 
 	confirmed, err := b.confirmPairing(promptCtx, b.cfg.RemoteAddr, helloR, sas)
 	if err != nil || !confirmed {
+		// Send best-effort rejection frame before closing the connection.
 		_, _ = remoteproto.WriteFrame(tlsConn, remoteproto.FramePairReject, remoteproto.PairDecisionPayload{Reason: "rejected"}, remoteproto.PreAuthMaxFrameBytes)
+		// Close the socket to unblock the peer reader goroutine.
 		_ = tlsConn.Close()
+		closeOnErr = false
 		<-peerCh
 		return errors.New("pairing rejected or timed out")
 	}
 
 	if _, err := remoteproto.WriteFrame(tlsConn, remoteproto.FramePairAck, remoteproto.PairDecisionPayload{}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+		// Close the socket to unblock the peer reader goroutine.
 		_ = tlsConn.Close()
+		closeOnErr = false
 		<-peerCh
 		return err
 	}
@@ -570,17 +617,23 @@ func (b *Broker) pairRemote(ctx context.Context) error {
 	select {
 	case pRes = <-peerCh:
 	case <-promptCtx.Done():
+		// Send best-effort timeout rejection frame before closing the connection.
 		_, _ = remoteproto.WriteFrame(tlsConn, remoteproto.FramePairReject, remoteproto.PairDecisionPayload{Reason: "timeout"}, remoteproto.PreAuthMaxFrameBytes)
+		// Close the socket to unblock the peer reader goroutine.
 		_ = tlsConn.Close()
+		closeOnErr = false
 		<-peerCh
 		return errors.New("pairing timed out waiting for remote confirmation")
 	}
 	if pRes.err != nil || pRes.typ != remoteproto.FramePairAck {
-		_ = tlsConn.Close()
 		return errors.New("remote peer rejected pairing")
 	}
 
-	_ = tlsConn.SetDeadline(time.Time{})
+	// Clear the pairing deadline before entering the paired session loop.
+	if err := tlsConn.SetDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("clear pairing deadline: %w", err)
+	}
+	closeOnErr = false
 	b.remoteMu.Lock()
 	b.remoteConn = tlsConn
 	b.remoteHello = helloR
@@ -590,7 +643,7 @@ func (b *Broker) pairRemote(ctx context.Context) error {
 	b.paired = true
 	b.remoteMu.Unlock()
 
-	fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Paired with %s@%s (uid=%d, %s, default_cwd=%s).\n",
+	b.outf("[agbox-remote] Paired with %s@%s (uid=%d, %s, default_cwd=%s).\n",
 		remoteproto.SanitizeLine(helloR.User),
 		remoteproto.SanitizeLine(helloR.Host),
 		helloR.UID,
@@ -603,22 +656,22 @@ func (b *Broker) confirmPairing(ctx context.Context, peerAddr string, hello remo
 	if b.cfg.PromptConfirmPairing != nil {
 		return b.cfg.PromptConfirmPairing(ctx, peerAddr, hello, sas)
 	}
-	fmt.Fprintf(b.cfg.Stdout, "\n[agbox-remote] Remote peer: %s (%s@%s, uid=%d, %s)\n",
+	b.outf("\n[agbox-remote] Remote peer: %s (%s@%s, uid=%d, %s)\n",
 		remoteproto.SanitizeLine(peerAddr),
 		remoteproto.SanitizeLine(hello.User),
 		remoteproto.SanitizeLine(hello.Host),
 		hello.UID,
 		remoteproto.SanitizeLine(hello.OSArch))
 	if hello.UID == 0 {
-		fmt.Fprintln(b.cfg.Stderr, "[agbox-remote] [WARNING: REMOTE DAEMON IS RUNNING AS ROOT (uid=0)]")
+		b.errln("[agbox-remote] [WARNING: REMOTE DAEMON IS RUNNING AS ROOT (uid=0)]")
 	}
-	fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Remote default cwd: %s\n", remoteproto.SanitizeLine(hello.DefaultCWD))
-	fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Pairing code: %s\n", sas)
-	fmt.Fprint(b.cfg.Stdout, "[agbox-remote] Confirm match [y/N]: ")
+	b.outf("[agbox-remote] Remote default cwd: %s\n", remoteproto.SanitizeLine(hello.DefaultCWD))
+	b.outf("[agbox-remote] Pairing code: %s\n", sas)
+	b.out("[agbox-remote] Confirm match [y/N]: ")
 
 	line, err := b.readLinePoll(ctx)
 	if err != nil {
-		fmt.Fprintln(b.cfg.Stdout)
+		b.outln()
 		return false, err
 	}
 	ans := strings.ToLower(strings.TrimSpace(line))
@@ -632,9 +685,11 @@ func (b *Broker) sendByeAndClose() {
 	b.remoteMu.Unlock()
 	if conn != nil {
 		b.remoteWrite.Lock()
+		// Ignore deadline and BYE frame write errors during best-effort shutdown.
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_, _ = remoteproto.WriteFrame(conn, remoteproto.FrameBye, nil, remoteproto.PreAuthMaxFrameBytes)
 		b.remoteWrite.Unlock()
+		// Ignore close error during shutdown.
 		_ = conn.Close()
 	}
 	b.sbMu.Lock()
@@ -642,6 +697,7 @@ func (b *Broker) sendByeAndClose() {
 	b.bridgeConn = nil
 	b.sbMu.Unlock()
 	if bc != nil {
+		// Ignore bridge socket close error during shutdown.
 		_ = bc.Close()
 	}
 }
@@ -655,6 +711,7 @@ func (b *Broker) writeRemoteFrame(frameType string, payload any) error {
 	}
 	b.remoteWrite.Lock()
 	defer b.remoteWrite.Unlock()
+	// Ignore deadline error because WriteFrame returns any socket failure.
 	_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	_, err := remoteproto.WriteFrame(conn, frameType, payload, remoteproto.PostAuthMaxFrameBytes)
 	return err
@@ -730,6 +787,7 @@ func (b *Broker) readRemoteUntilDrop(ctx context.Context, conn *tls.Conn) bool {
 	}()
 
 	for {
+		// Ignore deadline error because ReadFrame fails closed on a broken socket.
 		_ = conn.SetReadDeadline(time.Now().Add(remoteproto.ReadDeadTimeout))
 		typ, payload, _, err := remoteproto.ReadFrame(conn, remoteproto.PostAuthMaxFrameBytes)
 		if err != nil {
@@ -738,11 +796,13 @@ func (b *Broker) readRemoteUntilDrop(ctx context.Context, conn *tls.Conn) bool {
 				b.remoteConn = nil
 			}
 			b.remoteMu.Unlock()
+			// Ignore close error on dropped remote connection.
 			_ = conn.Close()
 			return false
 		}
 		switch typ {
 		case remoteproto.FramePing:
+			// Ignore pong write error because the read loop detects socket disconnect.
 			_ = b.writeRemoteFrame(remoteproto.FramePong, nil)
 		case remoteproto.FramePong:
 		case remoteproto.FrameExecResp:
@@ -756,6 +816,7 @@ func (b *Broker) readRemoteUntilDrop(ctx context.Context, conn *tls.Conn) bool {
 				b.remoteConn = nil
 			}
 			b.remoteMu.Unlock()
+			// Ignore close error after receiving BYE.
 			_ = conn.Close()
 			return true
 		}
@@ -774,11 +835,19 @@ func (b *Broker) reconnectOnce(ctx context.Context) error {
 		return err
 	}
 	tlsConn := tls.Client(rawConn, remoteproto.ClientTLSConfig(b.id, &pinned))
+	closeOnErr := true
+	defer func() {
+		if closeOnErr {
+			// Ignore close error on failed reconnect attempt.
+			_ = tlsConn.Close()
+		}
+	}()
+	// Ignore deadline error because the TLS handshake fails closed on a broken socket.
 	_ = tlsConn.SetDeadline(time.Now().Add(remoteproto.HandshakeTimeout))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		_ = tlsConn.Close()
 		return err
 	}
+	// Ignore deadline error because frame I/O fails closed on a broken socket.
 	_ = tlsConn.SetDeadline(time.Now().Add(remoteproto.CommitRevealTimeout))
 
 	// Advance connSeq before sending RESUME so a lost RESUME_OK never stalls retries on a stale sequence.
@@ -791,20 +860,21 @@ func (b *Broker) reconnectOnce(ctx context.Context) error {
 		SessionIDHex: hex.EncodeToString(sid[:]),
 		ConnSeq:      nextSeq,
 	}, remoteproto.PreAuthMaxFrameBytes); err != nil {
-		_ = tlsConn.Close()
 		return err
 	}
 	typ, payload, _, err := remoteproto.ReadFrame(tlsConn, remoteproto.PreAuthMaxFrameBytes)
 	if err != nil || typ != remoteproto.FrameResumeOK {
-		_ = tlsConn.Close()
-		return errors.New("resume rejected by remote daemon")
+		return errors.New("remote daemon rejected resume")
 	}
 	var okMsg remoteproto.ResumeOKPayload
 	if err := remoteproto.DecodeStrict(payload, &okMsg); err != nil || okMsg.ConnSeq != nextSeq {
-		_ = tlsConn.Close()
 		return errors.New("invalid resume_ok sequence")
 	}
-	_ = tlsConn.SetDeadline(time.Time{})
+	// Clear the resume deadline before returning the live socket to the reader loop.
+	if err := tlsConn.SetDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("clear resume deadline: %w", err)
+	}
+	closeOnErr = false
 
 	b.remoteMu.Lock()
 	b.remoteConn = tlsConn
@@ -981,6 +1051,7 @@ func (b *Broker) sandboxAttachLoop(ctx context.Context) {
 		b.sbMu.Lock()
 		if b.switchSeq != mySeq {
 			b.sbMu.Unlock()
+			// Ignore close error on superseded bridge socket.
 			_ = conn.Close()
 			continue
 		}
@@ -1009,6 +1080,7 @@ func (b *Broker) sandboxAttachLoop(ctx context.Context) {
 			b.activeSBEph = false
 		}
 		b.sbMu.Unlock()
+		// Ignore close error on disconnected bridge socket.
 		_ = conn.Close()
 
 		if ctx.Err() == nil {
@@ -1027,6 +1099,7 @@ func (b *Broker) readBridgeLoop(ctx context.Context, conn *net.UnixConn, sandbox
 			case <-loopDone:
 				return
 			case <-ctx.Done():
+				// Ignore close error when unblocking the bridge read loop on shutdown.
 				_ = conn.Close()
 				return
 			case sw := <-b.switchReqCh:
@@ -1041,6 +1114,7 @@ func (b *Broker) readBridgeLoop(ctx context.Context, conn *net.UnixConn, sandbox
 					b.switchSeq = sw.seq
 				}
 				b.sbMu.Unlock()
+				// Ignore close error when switching to another sandbox bridge.
 				_ = conn.Close()
 				return
 			}
@@ -1089,8 +1163,9 @@ func (b *Broker) sendBridgeResp(sandbox, slotID string, resp remoteproto.ExecRes
 		SlotID:   slotID,
 		Response: &resp,
 	}, remoteproto.PostAuthMaxFrameBytes); err != nil {
-		fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] WARN: failed to send response for slot %s (%v). Sending uniform deny.\n", slotID, err)
+		b.errf("[agbox-remote] WARN: failed to send response for slot %s (%v). Sending uniform deny.\n", slotID, err)
 		fallback := remoteproto.DeniedResponse(slotID, "")
+		// Send best-effort fallback deny frame because the read loop handles bridge disconnect.
 		_, _ = remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
 			Op:       "resp",
 			SlotID:   slotID,
@@ -1114,7 +1189,7 @@ func (b *Broker) enqueueGuestRequest(sandbox, slotID string, req remoteproto.Gue
 func (b *Broker) cancelGuestSlot(sandbox, slotID string) {
 	b.queueMu.Lock()
 	if b.activeItem != nil && b.activeItem.sandbox == sandbox && b.activeItem.slotID == slotID {
-		b.activeItem.cancelled.Store(true)
+		b.activeItem.canceled.Store(true)
 		cancel := b.activeExecCnl
 		reqID := b.activeExecID
 		b.queueMu.Unlock()
@@ -1122,6 +1197,7 @@ func (b *Broker) cancelGuestSlot(sandbox, slotID string) {
 			cancel()
 		}
 		if reqID != "" {
+			// Send best-effort cancel frame because the remote read loop detects disconnect.
 			_ = b.writeRemoteFrame(remoteproto.FrameCancel, remoteproto.CancelPayload{ReqID: reqID})
 		}
 		b.signalWake()
@@ -1129,7 +1205,7 @@ func (b *Broker) cancelGuestSlot(sandbox, slotID string) {
 	}
 	for i, item := range b.queue {
 		if item.sandbox == sandbox && item.slotID == slotID {
-			item.cancelled.Store(true)
+			item.canceled.Store(true)
 			b.queue = append(b.queue[:i], b.queue[i+1:]...)
 			break
 		}
@@ -1143,7 +1219,7 @@ func (b *Broker) cancelSandboxRequests(sandbox string) {
 	var cancel context.CancelFunc
 	var reqID string
 	if b.activeItem != nil && b.activeItem.sandbox == sandbox {
-		b.activeItem.cancelled.Store(true)
+		b.activeItem.canceled.Store(true)
 		cancel = b.activeExecCnl
 		reqID = b.activeExecID
 	}
@@ -1151,7 +1227,7 @@ func (b *Broker) cancelSandboxRequests(sandbox string) {
 		kept := b.queue[:0]
 		for _, item := range b.queue {
 			if item.sandbox == sandbox {
-				item.cancelled.Store(true)
+				item.canceled.Store(true)
 				continue
 			}
 			kept = append(kept, item)
@@ -1163,6 +1239,7 @@ func (b *Broker) cancelSandboxRequests(sandbox string) {
 		cancel()
 	}
 	if reqID != "" {
+		// Send best-effort cancel frame because the remote read loop detects disconnect.
 		_ = b.writeRemoteFrame(remoteproto.FrameCancel, remoteproto.CancelPayload{ReqID: reqID})
 	}
 	b.signalWake()
@@ -1206,6 +1283,7 @@ func (b *Broker) cancelActiveRemoteExec() bool {
 	}
 	cancel()
 	if reqID != "" {
+		// Send best-effort cancel frame because the remote read loop detects disconnect.
 		_ = b.writeRemoteFrame(remoteproto.FrameCancel, remoteproto.CancelPayload{ReqID: reqID})
 	}
 	return true
@@ -1226,10 +1304,10 @@ func (b *Broker) flushLogs(leadingNewline bool) bool {
 		return false
 	}
 	if leadingNewline {
-		fmt.Fprintln(b.cfg.Stdout)
+		b.outln()
 	}
 	for _, line := range lines {
-		fmt.Fprintln(b.cfg.Stdout, line)
+		b.outln(line)
 	}
 	return true
 }
@@ -1240,7 +1318,7 @@ func (b *Broker) popNextRequest() (*queuedRequest, int) {
 	for len(b.queue) > 0 {
 		item := b.queue[0]
 		b.queue = b.queue[1:]
-		if item.cancelled.Load() {
+		if item.canceled.Load() {
 			continue
 		}
 		b.activeItem = item
@@ -1301,14 +1379,14 @@ func (b *Broker) ttyActorLoop(ctx context.Context, cancelRun context.CancelFunc)
 			if b.outputReview {
 				state = "ON"
 			}
-			fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Per-run output review is now %s.\n", state)
+			b.outf("[agbox-remote] Per-run output review is now %s.\n", state)
 		case "c":
 			b.handleSessionGrantsPrompt(ctx)
 		case "q":
 			cancelRun()
 			return nil
 		default:
-			fmt.Fprintln(b.cfg.Stdout, "[agbox-remote] Idle keys: [w] switch sandbox, [t] toggle output review, [c] session approvals, [q] quit")
+			b.outln("[agbox-remote] Idle keys: [w] switch sandbox, [t] toggle output review, [c] session approvals, [q] quit")
 		}
 	}
 	b.flushLogs(printedIdle)
@@ -1318,7 +1396,7 @@ func (b *Broker) ttyActorLoop(ctx context.Context, cancelRun context.CancelFunc)
 func (b *Broker) handleAutoSelectSandboxPrompt(ctx context.Context) bool {
 	cands, err := b.listSandboxes()
 	if err != nil {
-		fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] List sandboxes failed: %v\n", err)
+		b.errf("[agbox-remote] List sandboxes failed: %v\n", err)
 		return false
 	}
 	var ready []SandboxCandidate
@@ -1330,11 +1408,11 @@ func (b *Broker) handleAutoSelectSandboxPrompt(ctx context.Context) bool {
 	if len(ready) <= 1 {
 		return false
 	}
-	fmt.Fprintln(b.cfg.Stdout, "\nAvailable sandboxes:")
+	b.outln("\nAvailable sandboxes:")
 	for i, c := range ready {
-		fmt.Fprintf(b.cfg.Stdout, "  [%d] %s\n", i+1, c.Name)
+		b.outf("  [%d] %s\n", i+1, c.Name)
 	}
-	fmt.Fprintf(b.cfg.Stdout, "Select sandbox [1..%d] or [q]uit: ", len(ready))
+	b.outf("Select sandbox [1..%d] or [q]uit: ", len(ready))
 	line, err := b.readLinePoll(ctx)
 	if err != nil {
 		return ctx.Err() != nil
@@ -1345,12 +1423,12 @@ func (b *Broker) handleAutoSelectSandboxPrompt(ctx context.Context) bool {
 	}
 	idx, err := strconv.Atoi(ans)
 	if err != nil || idx < 1 || idx > len(ready) {
-		fmt.Fprintln(b.cfg.Stdout, "[agbox-remote] Press [w] at the idle prompt to select a sandbox.")
+		b.outln("[agbox-remote] Press [w] at the idle prompt to select a sandbox.")
 		return false
 	}
 	chosen := ready[idx-1].Name
 	b.requestSwitchSandbox(chosen)
-	fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Selecting %s...\n", chosen)
+	b.outf("[agbox-remote] Selecting %s...\n", chosen)
 	return false
 }
 
@@ -1365,14 +1443,14 @@ func (b *Broker) printIdlePrompt() {
 	if b.outputReview {
 		rev = "ON"
 	}
-	fmt.Fprintf(b.cfg.Stdout, "\n[agbox-remote] Idle (sandbox=%s, output-review=%s, session-grants=%d) | [w] switch  [t] review  [c] grants  [q] quit: ",
+	b.outf("\n[agbox-remote] Idle (sandbox=%s, output-review=%s, session-grants=%d) | [w] switch  [t] review  [c] grants  [q] quit: ",
 		sb, rev, len(b.sessionGrants))
 }
 
 func (b *Broker) handleSwitchSandboxPrompt(ctx context.Context) {
 	cands, err := b.listSandboxes()
 	if err != nil {
-		fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] List sandboxes failed: %v\n", err)
+		b.errf("[agbox-remote] List sandboxes failed: %v\n", err)
 		return
 	}
 	var ready []SandboxCandidate
@@ -1382,14 +1460,14 @@ func (b *Broker) handleSwitchSandboxPrompt(ctx context.Context) {
 		}
 	}
 	if len(ready) == 0 {
-		fmt.Fprintln(b.cfg.Stdout, "[agbox-remote] No running sandboxes with remote bridge found.")
+		b.outln("[agbox-remote] No running sandboxes with remote bridge found.")
 		return
 	}
-	fmt.Fprintln(b.cfg.Stdout, "Available sandboxes:")
+	b.outln("Available sandboxes:")
 	for i, c := range ready {
-		fmt.Fprintf(b.cfg.Stdout, "  [%d] %s\n", i+1, c.Name)
+		b.outf("  [%d] %s\n", i+1, c.Name)
 	}
-	fmt.Fprint(b.cfg.Stdout, "Select sandbox [1..N] or Enter to cancel: ")
+	b.out("Select sandbox [1..N] or Enter to cancel: ")
 	line, err := b.readLinePoll(ctx)
 	if err != nil {
 		return
@@ -1400,27 +1478,27 @@ func (b *Broker) handleSwitchSandboxPrompt(ctx context.Context) {
 	}
 	chosen := ready[idx-1].Name
 	b.requestSwitchSandbox(chosen)
-	fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Switching to %s...\n", chosen)
+	b.outf("[agbox-remote] Switching to %s...\n", chosen)
 }
 
 func (b *Broker) handleSessionGrantsPrompt(ctx context.Context) {
 	if len(b.sessionGrants) == 0 {
-		fmt.Fprintln(b.cfg.Stdout, "[agbox-remote] No active exact-match session approvals.")
+		b.outln("[agbox-remote] No active exact-match session approvals.")
 		return
 	}
-	fmt.Fprintln(b.cfg.Stdout, "Active exact-match session approvals:")
+	b.outln("Active exact-match session approvals:")
 	for i, g := range b.sessionGrants {
-		fmt.Fprintf(b.cfg.Stdout, "  [%d] %s (cwd=%s, review=%v)\n",
+		b.outf("  [%d] %s (cwd=%s, review=%v)\n",
 			i+1, remoteproto.FormatShellPreview(g.Executable, g.Args), remoteproto.SanitizeLine(g.CWD), g.OutputReview)
 	}
-	fmt.Fprint(b.cfg.Stdout, "Clear all session approvals? [y/N]: ")
+	b.out("Clear all session approvals? [y/N]: ")
 	line, err := b.readLinePoll(ctx)
 	if err != nil {
 		return
 	}
 	if strings.ToLower(strings.TrimSpace(line)) == "y" {
 		b.sessionGrants = nil
-		fmt.Fprintln(b.cfg.Stdout, "[agbox-remote] Cleared all session approvals.")
+		b.outln("[agbox-remote] Cleared all session approvals.")
 	}
 }
 
@@ -1429,9 +1507,9 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 	relRes := b.reloader.CheckReload()
 	if relRes.Changed {
 		if relRes.DenyAll {
-			fmt.Fprintf(b.cfg.Stderr, "\n[agbox-remote] ERROR: policy reload failed (%v). Failing closed: DENY-ALL.\n", relRes.Err)
+			b.errf("\n[agbox-remote] ERROR: policy reload failed (%v). Failing closed: DENY-ALL.\n", relRes.Err)
 		} else {
-			fmt.Fprintf(b.cfg.Stdout, "\n[agbox-remote] Policy reloaded (%d rule(s), hash=%s).\n", relRes.RuleCount, relRes.HashHex)
+			b.outf("\n[agbox-remote] Policy reloaded (%d rule(s), hash=%s).\n", relRes.RuleCount, relRes.HashHex)
 		}
 	}
 
@@ -1457,9 +1535,9 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 	}
 
 	if denyAll {
-		fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] DENIED [%s] (policy in DENY-ALL: %v)\n", item.sandbox, denyErr)
+		b.errf("[agbox-remote] DENIED [%s] (policy in DENY-ALL: %v)\n", item.sandbox, denyErr)
 		b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
-		_ = b.audit.Log(AuditEntry{
+		b.logAudit(AuditEntry{
 			Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
 			ReqID: item.slotID, Executable: item.req.Executable, Args: item.req.Args,
 			CWD: item.req.CWD, StdinSize: len(stdinBytes), StdinSHA256: stdinSHA,
@@ -1488,10 +1566,10 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 	dec := remotepolicy.Evaluate(pol, evalIn, b.sessionGrants)
 
 	if dec.Action == remotepolicy.ActionDeny {
-		fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] AUTO-DENY [%s]: %s (%s)\n",
+		b.outf("[agbox-remote] AUTO-DENY [%s]: %s (%s)\n",
 			item.sandbox, remoteproto.FormatShellPreview(item.req.Executable, item.req.Args), dec.Reason)
 		b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
-		_ = b.audit.Log(AuditEntry{
+		b.logAudit(AuditEntry{
 			Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
 			ReqID: item.slotID, Executable: item.req.Executable, Args: item.req.Args,
 			CWD: item.req.CWD, StdinSize: len(stdinBytes), StdinSHA256: stdinSHA,
@@ -1534,7 +1612,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 		edited = wasEdited
 		if !approved {
 			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, note))
-			_ = b.audit.Log(AuditEntry{
+			b.logAudit(AuditEntry{
 				Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
 				ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 				CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
@@ -1548,16 +1626,16 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 		relAfter := b.reloader.CheckReload()
 		if relAfter.Changed {
 			if relAfter.DenyAll {
-				fmt.Fprintf(b.cfg.Stderr, "\n[agbox-remote] ERROR: policy reload failed (%v). Failing closed: DENY-ALL.\n", relAfter.Err)
+				b.errf("\n[agbox-remote] ERROR: policy reload failed (%v). Failing closed: DENY-ALL.\n", relAfter.Err)
 			} else {
-				fmt.Fprintf(b.cfg.Stdout, "\n[agbox-remote] Policy reloaded (%d rule(s), hash=%s).\n", relAfter.RuleCount, relAfter.HashHex)
+				b.outf("\n[agbox-remote] Policy reloaded (%d rule(s), hash=%s).\n", relAfter.RuleCount, relAfter.HashHex)
 			}
 		}
 		polAfter, denyAllAfter, denyErrAfter := b.reloader.Current()
 		if denyAllAfter {
-			fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] DENIED [%s] (policy in DENY-ALL after Phase 1: %v)\n", item.sandbox, denyErrAfter)
+			b.errf("[agbox-remote] DENIED [%s] (policy in DENY-ALL after Phase 1: %v)\n", item.sandbox, denyErrAfter)
 			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
-			_ = b.audit.Log(AuditEntry{
+			b.logAudit(AuditEntry{
 				Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
 				ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 				CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
@@ -1576,10 +1654,10 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 			MaxOutputBytes: staged.MaxOutputBytes,
 		}, nil)
 		if reEval.Action == remotepolicy.ActionDeny {
-			fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] DENIED [%s] after policy reload: %s (%s)\n",
+			b.outf("[agbox-remote] DENIED [%s] after policy reload: %s (%s)\n",
 				item.sandbox, remoteproto.FormatShellPreview(staged.Executable, staged.Args), reEval.Reason)
 			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
-			_ = b.audit.Log(AuditEntry{
+			b.logAudit(AuditEntry{
 				Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
 				ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 				CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
@@ -1627,7 +1705,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 			})
 		}
 	} else {
-		fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] AUTO-ALLOW [%s]: %s (%s)\n",
+		b.outf("[agbox-remote] AUTO-ALLOW [%s]: %s (%s)\n",
 			item.sandbox, remoteproto.FormatShellPreview(staged.Executable, staged.Args), dec.Reason)
 	}
 
@@ -1635,7 +1713,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 	resp, ok := b.executeOnRemote(ctx, item, staged)
 	if !ok {
 		b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
-		_ = b.audit.Log(AuditEntry{
+		b.logAudit(AuditEntry{
 			Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
 			ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 			CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
@@ -1647,17 +1725,39 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 	}
 
 	// Apply policy automatic secret redaction and always-on CLI --redact-pattern rules.
+	// Ignore denyAll and err here. If hot-reload entered DENY-ALL after dispatch, redaction uses the pre-dispatch snapshot pol on the response.
 	polNow, _, _ := b.reloader.Current()
 	if polNow == nil {
 		polNow = pol
 	}
 	polRedactor, rErr := remoteproto.NewRedactor(polNow.AutoRedact.AutoRedactEnabled(), polNow.AutoRedact.ExtraPatterns)
 	if rErr != nil {
-		polRedactor, _ = remoteproto.NewRedactor(true, nil)
+		b.errf("[agbox-remote] WARN: policy redactor failed (%v). Falling back to built-in redactor.\n", rErr)
+		var fbErr error
+		polRedactor, fbErr = remoteproto.NewRedactor(true, nil)
+		if fbErr != nil {
+			b.errf("[agbox-remote] ERROR: built-in redactor failed (%v). Denying.\n", fbErr)
+			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
+			return
+		}
 	}
 
-	stdoutBytes, _ := base64.StdEncoding.DecodeString(resp.StdoutB64)
-	stderrBytes, _ := base64.StdEncoding.DecodeString(resp.StderrB64)
+	stdoutBytes, outErr := base64.StdEncoding.DecodeString(resp.StdoutB64)
+	stderrBytes, errErr := base64.StdEncoding.DecodeString(resp.StderrB64)
+	if outErr != nil || errErr != nil {
+		b.errf("[agbox-remote] ERROR: remote daemon returned invalid base64 output for %s. Denying.\n", staged.ReqID)
+		b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
+		b.logAudit(AuditEntry{
+			Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
+			ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
+			CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
+			PolicyAction: string(dec.Action), PolicyRuleID: dec.RuleID,
+			OperatorEvent: "remote_output_decode_error", Edited: edited,
+			Status: remoteproto.StatusDenied, ExitCode: remoteproto.DenyExitCode,
+			DurationMS: resp.DurationMS,
+		})
+		return
+	}
 	stdoutBytes, rcOut := polRedactor.RedactBytes(stdoutBytes)
 	stderrBytes, rcErr := polRedactor.RedactBytes(stderrBytes)
 	stdoutBytes, cliOut := b.applyCLIRedact(stdoutBytes)
@@ -1670,7 +1770,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 		finalOut, finalErr, dropped, approved, note := b.runPhase2Prompt(ctx, item, staged, resp, stdoutBytes, stderrBytes, polNow)
 		if !approved {
 			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, note))
-			_ = b.audit.Log(AuditEntry{
+			b.logAudit(AuditEntry{
 				Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
 				ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 				CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
@@ -1697,7 +1797,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 		resp.ReqID = item.slotID
 	}
 	b.sendBridgeResp(item.sandbox, item.slotID, resp)
-	_ = b.audit.Log(AuditEntry{
+	b.logAudit(AuditEntry{
 		Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
 		ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 		CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
@@ -1729,7 +1829,7 @@ func (b *Broker) applyCLIRedact(data []byte) ([]byte, int) {
 }
 
 func (b *Broker) executeOnRemote(ctx context.Context, item *queuedRequest, req remoteproto.ExecRequest) (remoteproto.ExecResponse, bool) {
-	if item.cancelled.Load() {
+	if item.canceled.Load() {
 		return remoteproto.ExecResponse{}, false
 	}
 	respCh := make(chan remoteproto.ExecResponse, 1)
@@ -1739,7 +1839,7 @@ func (b *Broker) executeOnRemote(ctx context.Context, item *queuedRequest, req r
 
 	execCtx, cancelExec := context.WithCancel(ctx)
 	b.queueMu.Lock()
-	if item.cancelled.Load() {
+	if item.canceled.Load() {
 		b.queueMu.Unlock()
 		cancelExec()
 		b.respMu.Lock()
@@ -1761,11 +1861,11 @@ func (b *Broker) executeOnRemote(ctx context.Context, item *queuedRequest, req r
 		b.respMu.Unlock()
 	}()
 
-	if item.cancelled.Load() {
+	if item.canceled.Load() {
 		return remoteproto.ExecResponse{}, false
 	}
 	if err := b.writeRemoteFrame(remoteproto.FrameExecReq, req); err != nil {
-		fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] Failed to send request %s: %v\n", req.ReqID, err)
+		b.errf("[agbox-remote] Failed to send request %s: %v\n", req.ReqID, err)
 		return remoteproto.ExecResponse{}, false
 	}
 
@@ -1777,24 +1877,25 @@ func (b *Broker) executeOnRemote(ctx context.Context, item *queuedRequest, req r
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
-	fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Running [%s] %s (Ctrl-C to cancel command)\n", req.ReqID, preview)
+	b.outf("[agbox-remote] Running [%s] %s (Ctrl-C to cancel command)\n", req.ReqID, preview)
 	for {
 		select {
 		case resp, open := <-respCh:
-			if !open || item.cancelled.Load() {
+			if !open || item.canceled.Load() {
 				return remoteproto.ExecResponse{}, false
 			}
 			return resp, true
 		case <-execCtx.Done():
 			return remoteproto.ExecResponse{}, false
 		case <-ticker.C:
-			if item.cancelled.Load() {
+			if item.canceled.Load() {
+				// Send best-effort cancel frame because the remote read loop detects disconnect.
 				_ = b.writeRemoteFrame(remoteproto.FrameCancel, remoteproto.CancelPayload{ReqID: req.ReqID})
 				return remoteproto.ExecResponse{}, false
 			}
 			elapsed := int(time.Since(start).Seconds())
 			if elapsed > 0 && elapsed%10 == 0 {
-				fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Running [%s] %s (%ds elapsed, Ctrl-C to cancel)\n", req.ReqID, preview, elapsed)
+				b.outf("[agbox-remote] Running [%s] %s (%ds elapsed, Ctrl-C to cancel)\n", req.ReqID, preview, elapsed)
 			}
 		}
 	}
@@ -1828,8 +1929,8 @@ func (b *Broker) runPhase1Prompt(
 	remaining := b.askTimeoutDuration(pol)
 
 	for {
-		if item.cancelled.Load() {
-			fmt.Fprintln(b.cfg.Stdout, "[agbox-remote] Request cancelled by guest.")
+		if item.canceled.Load() {
+			b.outln("[agbox-remote] Guest canceled request.")
 			return false, false, "", edited, false
 		}
 		b.printPhase1Card(item, queuedRest, helloR, dec, *staged, *stdinBytes, reviewOut, edited)
@@ -1854,21 +1955,21 @@ func (b *Broker) runPhase1Prompt(
 			actions = append(actions, "[v]iew-stdin")
 		}
 		actions = append(actions, "[m]deny-with-note", "[d]eny (default)")
-		fmt.Fprintf(b.cfg.Stdout, "Choice (%s): ", strings.Join(actions, "  "))
+		b.outf("Choice (%s): ", strings.Join(actions, "  "))
 
 		promptStart := time.Now()
 		pCtx, pCancel := context.WithTimeout(ctx, remaining)
-		line, err := b.readLinePollCancel(pCtx, &item.cancelled)
+		line, err := b.readLinePollCancel(pCtx, &item.canceled)
 		pCancel()
 		elapsed := time.Since(promptStart)
 		remaining -= elapsed
 
-		if item.cancelled.Load() {
-			fmt.Fprintln(b.cfg.Stdout, "\n[agbox-remote] Request cancelled by guest.")
+		if item.canceled.Load() {
+			b.outln("\n[agbox-remote] Guest canceled request.")
 			return false, false, "", edited, false
 		}
 		if err != nil {
-			fmt.Fprintln(b.cfg.Stdout, "\n[agbox-remote] Approval timed out or aborted. Denying.")
+			b.outln("\n[agbox-remote] Approval timed out or aborted. Denying.")
 			return false, false, "", edited, false
 		}
 
@@ -1887,11 +1988,11 @@ func (b *Broker) runPhase1Prompt(
 				return true, reviewOut, "", edited, true
 			}
 		case "m":
-			fmt.Fprint(b.cfg.Stdout, "Operator note for agent (1 line, Enter to omit): ")
+			b.out("Operator note for agent (1 line, Enter to omit): ")
 			nCtx, nCancel := context.WithTimeout(ctx, 30*time.Second)
-			noteLine, nErr := b.readLinePollCancel(nCtx, &item.cancelled)
+			noteLine, nErr := b.readLinePollCancel(nCtx, &item.canceled)
 			nCancel()
-			if item.cancelled.Load() || nErr != nil {
+			if item.canceled.Load() || nErr != nil {
 				return false, false, "", edited, false
 			}
 			return false, false, remoteproto.SanitizeLine(strings.TrimSpace(noteLine)), edited, false
@@ -1912,10 +2013,10 @@ func (b *Broker) runPhase1Prompt(
 				}
 			}
 		default:
-			fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Unknown choice %q.\n", remoteproto.SanitizeLine(choice))
+			b.outf("[agbox-remote] Unknown choice %q.\n", remoteproto.SanitizeLine(choice))
 		}
 		if remaining <= 0 {
-			fmt.Fprintln(b.cfg.Stdout, "[agbox-remote] Approval timed out. Denying.")
+			b.outln("[agbox-remote] Approval timed out. Denying.")
 			return false, false, "", edited, false
 		}
 	}
@@ -1943,41 +2044,41 @@ func (b *Broker) printPhase1Card(
 	if reviewOut {
 		revStr = "ON"
 	}
-	fmt.Fprintf(b.cfg.Stdout, "\n================ PHASE 1: REMOTE COMMAND REVIEW%s%s ================\n", tag, qStr)
-	fmt.Fprintf(b.cfg.Stdout, "Sandbox:       %s\n", remoteproto.SanitizeLine(item.sandbox))
-	fmt.Fprintf(b.cfg.Stdout, "Target:        %s@%s (uid=%d) [%s]\n",
+	b.outf("\n================ PHASE 1: REMOTE COMMAND REVIEW%s%s ================\n", tag, qStr)
+	b.outf("Sandbox:       %s\n", remoteproto.SanitizeLine(item.sandbox))
+	b.outf("Target:        %s@%s (uid=%d) [%s]\n",
 		remoteproto.SanitizeLine(helloR.User), remoteproto.SanitizeLine(helloR.Host), helloR.UID, remoteproto.SanitizeLine(b.cfg.RemoteAddr))
 	if helloR.UID == 0 {
-		fmt.Fprintln(b.cfg.Stdout, "WARNING:       REMOTE DAEMON IS RUNNING AS ROOT (uid=0)")
+		b.outln("WARNING:       REMOTE DAEMON IS RUNNING AS ROOT (uid=0)")
 	}
-	fmt.Fprintf(b.cfg.Stdout, "Policy:        %s (%s) | output-review=%s | timeout=%ds | max-output=%d\n",
+	b.outf("Policy:        %s (%s) | output-review=%s | timeout=%ds | max-output=%d\n",
 		dec.Action, remoteproto.SanitizeLine(dec.Reason), revStr, req.ExecTimeoutSec, req.MaxOutputBytes)
-	fmt.Fprintf(b.cfg.Stdout, "Command:       %s\n", remoteproto.FormatShellPreview(req.Executable, req.Args))
-	fmt.Fprintf(b.cfg.Stdout, "  argv[0]:     %q\n", remoteproto.SanitizeLine(req.Executable))
+	b.outf("Command:       %s\n", remoteproto.FormatShellPreview(req.Executable, req.Args))
+	b.outf("  argv[0]:     %q\n", remoteproto.SanitizeLine(req.Executable))
 	for i, a := range req.Args {
-		fmt.Fprintf(b.cfg.Stdout, "  argv[%d]:     %q\n", i+1, remoteproto.SanitizeLine(a))
+		b.outf("  argv[%d]:     %q\n", i+1, remoteproto.SanitizeLine(a))
 	}
 	cwdShown := req.CWD
 	if cwdShown == "" {
 		cwdShown = helloR.DefaultCWD + " (default)"
 	}
-	fmt.Fprintf(b.cfg.Stdout, "CWD:           %s\n", remoteproto.SanitizeLine(cwdShown))
+	b.outf("CWD:           %s\n", remoteproto.SanitizeLine(cwdShown))
 	if req.Reason != "" {
-		fmt.Fprintf(b.cfg.Stdout, "Reason:        %s\n", remoteproto.SanitizeLine(req.Reason))
+		b.outf("Reason:        %s\n", remoteproto.SanitizeLine(req.Reason))
 	}
 	if len(stdinBytes) > 0 {
 		kind := "utf-8"
 		if remoteproto.IsBinary(stdinBytes) {
 			kind = "binary"
 		}
-		fmt.Fprintf(b.cfg.Stdout, "Stdin:         %d bytes (%s, sha256=%s)\n", len(stdinBytes), kind, req.StdinSHA256[:16])
+		b.outf("Stdin:         %d bytes (%s, sha256=%s)\n", len(stdinBytes), kind, req.StdinSHA256[:16])
 		if kind == "utf-8" {
-			fmt.Fprintln(b.cfg.Stdout, remoteproto.SanitizeMultiline(string(stdinBytes), "  | ", 8, 1024))
+			b.outln(remoteproto.SanitizeMultiline(string(stdinBytes), "  | ", 8, 1024))
 		}
 	} else {
-		fmt.Fprintln(b.cfg.Stdout, "Stdin:         (empty)")
+		b.outln("Stdin:         (empty)")
 	}
-	fmt.Fprintln(b.cfg.Stdout, "=====================================================================")
+	b.outln("=====================================================================")
 }
 
 func (b *Broker) editPhase1Request(ctx context.Context, item *queuedRequest, staged *remoteproto.ExecRequest, reviewOut *bool, helloR remoteproto.HelloPayload) bool {
@@ -1989,28 +2090,32 @@ func (b *Broker) editPhase1Request(ctx context.Context, item *queuedRequest, sta
 		MaxOutputBytes: staged.MaxOutputBytes,
 		OutputReview:   *reviewOut,
 	}
-	raw, _ := json.MarshalIndent(draft, "", "  ")
+	raw, err := json.MarshalIndent(draft, "", "  ")
+	if err != nil {
+		b.errf("[agbox-remote] Edit aborted: encode draft: %v\n", err)
+		return false
+	}
 	raw = remoteproto.EscapeJSONControls(append(raw, '\n'))
 
 	for {
-		if item.cancelled.Load() {
+		if item.canceled.Load() {
 			return false
 		}
 		editedRaw, err := b.editBytes(ctx, "req", raw)
 		if err != nil {
-			fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] Edit aborted: %v\n", err)
+			b.errf("[agbox-remote] Edit aborted: %v\n", err)
 			return false
 		}
 		var next editRequestPayload
 		if err := remoteproto.DecodeStrict(editedRaw, &next); err != nil {
-			if !b.askRetryEdit(ctx, &item.cancelled, fmt.Sprintf("invalid JSON (%v)", err)) {
+			if !b.askRetryEdit(ctx, &item.canceled, fmt.Sprintf("invalid JSON (%v)", err)) {
 				return false
 			}
 			raw = editedRaw
 			continue
 		}
 		if err := remotepolicy.ValidateExecutable(next.Executable); err != nil {
-			if !b.askRetryEdit(ctx, &item.cancelled, err.Error()) {
+			if !b.askRetryEdit(ctx, &item.canceled, err.Error()) {
 				return false
 			}
 			raw = editedRaw
@@ -2024,14 +2129,14 @@ func (b *Broker) editPhase1Request(ctx context.Context, item *queuedRequest, sta
 			}
 		}
 		if nulErr != "" {
-			if !b.askRetryEdit(ctx, &item.cancelled, nulErr) {
+			if !b.askRetryEdit(ctx, &item.canceled, nulErr) {
 				return false
 			}
 			raw = editedRaw
 			continue
 		}
 		if err := remotepolicy.ValidateCWD(next.CWD); err != nil {
-			if !b.askRetryEdit(ctx, &item.cancelled, err.Error()) {
+			if !b.askRetryEdit(ctx, &item.canceled, err.Error()) {
 				return false
 			}
 			raw = editedRaw
@@ -2042,7 +2147,7 @@ func (b *Broker) editPhase1Request(ctx context.Context, item *queuedRequest, sta
 		b.reloader.CheckReload()
 		pol, denyAll, dErr := b.reloader.Current()
 		if denyAll {
-			fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] Policy is in DENY-ALL (%v). Edit rejected.\n", dErr)
+			b.errf("[agbox-remote] Policy is in DENY-ALL (%v). Edit rejected.\n", dErr)
 			return false
 		}
 		capOut := pol.Limits.MaxOutputBytes
@@ -2075,15 +2180,15 @@ func (b *Broker) editPhase1Request(ctx context.Context, item *queuedRequest, sta
 			MaxOutputBytes: next.MaxOutputBytes,
 		}, nil)
 		if checkDec.Action == remotepolicy.ActionDeny {
-			fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] WARN: edited command matches policy DENY (%s).\n", checkDec.Reason)
-			if !b.askRetryEdit(ctx, &item.cancelled, "edited command violates a deny rule") {
+			b.errf("[agbox-remote] WARN: edited command matches policy DENY (%s).\n", checkDec.Reason)
+			if !b.askRetryEdit(ctx, &item.canceled, "edited command violates a deny rule") {
 				return false
 			}
 			raw = editedRaw
 			continue
 		}
 
-		fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Diff: %s  ->  %s\n",
+		b.outf("[agbox-remote] Diff: %s  ->  %s\n",
 			remoteproto.FormatShellPreview(staged.Executable, staged.Args),
 			remoteproto.FormatShellPreview(next.Executable, next.Args))
 		staged.Executable = next.Executable
@@ -2100,11 +2205,11 @@ func (b *Broker) editPhase1Request(ctx context.Context, item *queuedRequest, sta
 func (b *Broker) editPhase1Stdin(ctx context.Context, staged *remoteproto.ExecRequest, stdinBytes *[]byte) bool {
 	editedRaw, err := b.editBytes(ctx, "stdin", *stdinBytes)
 	if err != nil {
-		fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] Stdin edit aborted: %v\n", err)
+		b.errf("[agbox-remote] Stdin edit aborted: %v\n", err)
 		return false
 	}
 	if len(editedRaw) > remoteproto.MaxStdinBytes {
-		fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] Edited stdin exceeds %d bytes. Keeping previous stdin.\n", remoteproto.MaxStdinBytes)
+		b.errf("[agbox-remote] Edited stdin exceeds %d bytes. Keeping previous stdin.\n", remoteproto.MaxStdinBytes)
 		return false
 	}
 	*stdinBytes = editedRaw
@@ -2136,7 +2241,7 @@ func (b *Broker) runPhase2Prompt(
 	remaining := b.askTimeoutDuration(pol)
 
 	for {
-		if item.cancelled.Load() {
+		if item.canceled.Load() {
 			return nil, nil, false, false, ""
 		}
 		outBin := remoteproto.IsBinary(curOut)
@@ -2144,19 +2249,19 @@ func (b *Broker) runPhase2Prompt(
 		hasOut := len(curOut) > 0
 		hasErr := len(curErr) > 0
 
-		fmt.Fprintf(b.cfg.Stdout, "\n================ PHASE 2: OUTPUT REVIEW [%s] ================\n", req.ReqID)
-		fmt.Fprintf(b.cfg.Stdout, "Command:  %s\n", remoteproto.FormatShellPreview(req.Executable, req.Args))
-		fmt.Fprintf(b.cfg.Stdout, "Result:   status=%s exit=%d duration=%dms auto-redacted=%d\n",
+		b.outf("\n================ PHASE 2: OUTPUT REVIEW [%s] ================\n", req.ReqID)
+		b.outf("Command:  %s\n", remoteproto.FormatShellPreview(req.Executable, req.Args))
+		b.outf("Result:   status=%s exit=%d duration=%dms auto-redacted=%d\n",
 			resp.Status, resp.ExitCode, resp.DurationMS, resp.RedactedCount)
-		fmt.Fprintf(b.cfg.Stdout, "Stdout:   %d bytes (truncated=%v, binary=%v)\n", len(curOut), resp.StdoutTruncated, outBin)
+		b.outf("Stdout:   %d bytes (truncated=%v, binary=%v)\n", len(curOut), resp.StdoutTruncated, outBin)
 		if hasOut && !outBin {
-			fmt.Fprintln(b.cfg.Stdout, remoteproto.SanitizeMultiline(string(curOut), "  out| ", 12, 2048))
+			b.outln(remoteproto.SanitizeMultiline(string(curOut), "  out| ", 12, 2048))
 		}
-		fmt.Fprintf(b.cfg.Stdout, "Stderr:   %d bytes (truncated=%v, binary=%v)\n", len(curErr), resp.StderrTruncated, errBin)
+		b.outf("Stderr:   %d bytes (truncated=%v, binary=%v)\n", len(curErr), resp.StderrTruncated, errBin)
 		if hasErr && !errBin {
-			fmt.Fprintln(b.cfg.Stdout, remoteproto.SanitizeMultiline(string(curErr), "  err| ", 8, 1024))
+			b.outln(remoteproto.SanitizeMultiline(string(curErr), "  err| ", 8, 1024))
 		}
-		fmt.Fprintln(b.cfg.Stdout, "==============================================================")
+		b.outln("==============================================================")
 
 		var actions []string
 		actions = append(actions, "[a]pprove")
@@ -2177,17 +2282,17 @@ func (b *Broker) runPhase2Prompt(
 			actions = append(actions, "[x]drop-output")
 		}
 		actions = append(actions, "[m]deny-with-note", "[d]eny (default)")
-		fmt.Fprintf(b.cfg.Stdout, "Choice (%s): ", strings.Join(actions, "  "))
+		b.outf("Choice (%s): ", strings.Join(actions, "  "))
 
 		promptStart := time.Now()
 		pCtx, pCancel := context.WithTimeout(ctx, remaining)
-		line, err := b.readLinePollCancel(pCtx, &item.cancelled)
+		line, err := b.readLinePollCancel(pCtx, &item.canceled)
 		pCancel()
 		elapsed := time.Since(promptStart)
 		remaining -= elapsed
 
-		if item.cancelled.Load() || err != nil {
-			fmt.Fprintln(b.cfg.Stdout, "\n[agbox-remote] Output review timed out or aborted. Denying.")
+		if item.canceled.Load() || err != nil {
+			b.outln("\n[agbox-remote] Output review timed out or aborted. Denying.")
 			return nil, nil, false, false, ""
 		}
 
@@ -2202,11 +2307,11 @@ func (b *Broker) runPhase2Prompt(
 				return nil, nil, true, true, ""
 			}
 		case "m":
-			fmt.Fprint(b.cfg.Stdout, "Operator note for agent (1 line, Enter to omit): ")
+			b.out("Operator note for agent (1 line, Enter to omit): ")
 			nCtx, nCancel := context.WithTimeout(ctx, 30*time.Second)
-			noteLine, nErr := b.readLinePollCancel(nCtx, &item.cancelled)
+			noteLine, nErr := b.readLinePollCancel(nCtx, &item.canceled)
 			nCancel()
-			if item.cancelled.Load() || nErr != nil {
+			if item.canceled.Load() || nErr != nil {
 				return nil, nil, false, false, ""
 			}
 			return nil, nil, false, false, remoteproto.SanitizeLine(strings.TrimSpace(noteLine))
@@ -2248,10 +2353,10 @@ func (b *Broker) runPhase2Prompt(
 				}
 			}
 		default:
-			fmt.Fprintf(b.cfg.Stdout, "[agbox-remote] Unknown choice %q.\n", remoteproto.SanitizeLine(choice))
+			b.outf("[agbox-remote] Unknown choice %q.\n", remoteproto.SanitizeLine(choice))
 		}
 		if remaining <= 0 {
-			fmt.Fprintln(b.cfg.Stdout, "[agbox-remote] Output review timed out. Denying.")
+			b.outln("[agbox-remote] Output review timed out. Denying.")
 			return nil, nil, false, false, ""
 		}
 	}
@@ -2260,24 +2365,24 @@ func (b *Broker) runPhase2Prompt(
 func (b *Broker) editPhase2Stream(ctx context.Context, prefix string, cur []byte, otherLen int) ([]byte, bool) {
 	ed, err := b.editBytes(ctx, prefix, cur)
 	if err != nil {
-		fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] Edit aborted: %v\n", err)
+		b.errf("[agbox-remote] Edit aborted: %v\n", err)
 		return nil, false
 	}
 	if len(ed)+otherLen > remoteproto.MaxOutputBytes {
-		fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] Edit aborted: combined output exceeds %d bytes\n", remoteproto.MaxOutputBytes)
+		b.errf("[agbox-remote] Edit aborted: combined output exceeds %d bytes\n", remoteproto.MaxOutputBytes)
 		return nil, false
 	}
 	return ed, true
 }
 
-func (b *Broker) askRetryEdit(ctx context.Context, cancelled *atomic.Bool, errMsg string) bool {
-	if cancelled != nil && cancelled.Load() {
+func (b *Broker) askRetryEdit(ctx context.Context, canceled *atomic.Bool, errMsg string) bool {
+	if canceled != nil && canceled.Load() {
 		return false
 	}
-	fmt.Fprintf(b.cfg.Stderr, "[agbox-remote] Edit validation error: %s\n", errMsg)
-	fmt.Fprint(b.cfg.Stdout, "Choice ([e] re-edit draft  [d] cancel edit): ")
-	line, err := b.readLinePollCancel(ctx, cancelled)
-	if err != nil || (cancelled != nil && cancelled.Load()) {
+	b.errf("[agbox-remote] Edit check error: %s\n", errMsg)
+	b.out("Choice ([e] re-edit draft  [d] cancel edit): ")
+	line, err := b.readLinePollCancel(ctx, canceled)
+	if err != nil || (canceled != nil && canceled.Load()) {
 		return false
 	}
 	return strings.ToLower(strings.TrimSpace(line)) == "e"
@@ -2311,36 +2416,59 @@ func (b *Broker) flushStdinTTY() {
 	}
 }
 
+func (b *Broker) nonFileLineChan() <-chan lineReadResult {
+	b.lineReaderOnce.Do(func() {
+		ch := make(chan lineReadResult, 1)
+		b.lineReaderCh = ch
+		go func() {
+			defer close(ch)
+			for {
+				s, err := readLineFromReader(b.cfg.Stdin)
+				ch <- lineReadResult{line: s, err: err}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	})
+	return b.lineReaderCh
+}
+
+func (b *Broker) hasPendingWakeEvents() bool {
+	b.queueMu.Lock()
+	hasQ := len(b.queue) > 0
+	b.queueMu.Unlock()
+	if hasQ {
+		return true
+	}
+	b.logMu.Lock()
+	hasL := len(b.logBuf) > 0
+	b.logMu.Unlock()
+	return hasL
+}
+
 func (b *Broker) readIdleOrWake(ctx context.Context) (string, bool, error) {
 	if f, ok := b.cfg.Stdin.(*os.File); ok && f != nil && b.wakeR >= 0 {
 		return b.pollReadLine(ctx, int(f.Fd()), true, nil)
 	}
-	// Non-file io.Reader fallback for unit tests.
-	type res struct {
-		line string
-		err  error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		s, err := readLineFromReader(b.cfg.Stdin)
-		ch <- res{line: s, err: err}
-	}()
+	// Non-file io.Reader fallback uses one persistent reader goroutine to avoid leaks.
+	ch := b.nonFileLineChan()
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		if b.hasPendingWakeEvents() {
+			return "", true, nil
+		}
 		select {
 		case <-ctx.Done():
 			return "", false, ctx.Err()
-		case r := <-ch:
+		case r, ok := <-ch:
+			if !ok {
+				return "", false, io.EOF
+			}
 			return r.line, false, r.err
 		case <-ticker.C:
-			b.queueMu.Lock()
-			hasQ := len(b.queue) > 0
-			b.queueMu.Unlock()
-			b.logMu.Lock()
-			hasL := len(b.logBuf) > 0
-			b.logMu.Unlock()
-			if hasQ || hasL {
+			if b.hasPendingWakeEvents() {
 				return "", true, nil
 			}
 		}
@@ -2351,44 +2479,42 @@ func (b *Broker) readLinePoll(ctx context.Context) (string, error) {
 	return b.readLinePollCancel(ctx, nil)
 }
 
-func (b *Broker) readLinePollCancel(ctx context.Context, cancelled *atomic.Bool) (string, error) {
+func (b *Broker) readLinePollCancel(ctx context.Context, canceled *atomic.Bool) (string, error) {
 	if f, ok := b.cfg.Stdin.(*os.File); ok && f != nil && b.wakeR >= 0 {
-		line, _, err := b.pollReadLine(ctx, int(f.Fd()), false, cancelled)
+		line, _, err := b.pollReadLine(ctx, int(f.Fd()), false, canceled)
 		return line, err
 	}
-	type res struct {
-		line string
-		err  error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		s, err := readLineFromReader(b.cfg.Stdin)
-		ch <- res{line: s, err: err}
-	}()
+	ch := b.nonFileLineChan()
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		if canceled != nil && canceled.Load() {
+			return "", context.Canceled
+		}
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
-		case r := <-ch:
+		case r, ok := <-ch:
+			if !ok {
+				return "", io.EOF
+			}
 			return r.line, r.err
 		case <-ticker.C:
-			if cancelled != nil && cancelled.Load() {
+			if canceled != nil && canceled.Load() {
 				return "", context.Canceled
 			}
 		}
 	}
 }
 
-func (b *Broker) pollReadLine(ctx context.Context, ttyFD int, wakeOnPipe bool, cancelled *atomic.Bool) (string, bool, error) {
+func (b *Broker) pollReadLine(ctx context.Context, ttyFD int, wakeOnPipe bool, canceled *atomic.Bool) (string, bool, error) {
 	var buf []byte
 	one := make([]byte, 1)
 	for {
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()
 		}
-		if cancelled != nil && cancelled.Load() {
+		if canceled != nil && canceled.Load() {
 			return "", false, context.Canceled
 		}
 		pfds := []unix.PollFd{
@@ -2410,7 +2536,7 @@ func (b *Broker) pollReadLine(ctx context.Context, ttyFD int, wakeOnPipe bool, c
 			if wakeOnPipe && len(buf) == 0 {
 				return "", true, nil
 			}
-			if cancelled != nil && cancelled.Load() {
+			if canceled != nil && canceled.Load() {
 				return "", false, context.Canceled
 			}
 		}

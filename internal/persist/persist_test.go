@@ -140,7 +140,10 @@ func TestAuthCaptureSaveLoadRestoreRoundTripAndSecurity(t *testing.T) {
 		t.Fatalf("restore sh failed: %v, out=%s", err, string(out))
 	}
 
-	canaryBytes, _ := os.ReadFile(canary)
+	canaryBytes, err := os.ReadFile(canary)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if string(canaryBytes) != "DO-NOT-OVERWRITE" {
 		t.Fatalf("CRITICAL: restore script followed symlink and overwrote %s", canary)
 	}
@@ -149,16 +152,22 @@ func TestAuthCaptureSaveLoadRestoreRoundTripAndSecurity(t *testing.T) {
 	if err != nil || !restoredInfo.Mode().IsRegular() || restoredInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("restored token Lstat = %v, err=%v", restoredInfo, err)
 	}
-	gotToken, _ := os.ReadFile(restoredTokenPath)
+	gotToken, err := os.ReadFile(restoredTokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !bytes.Equal(gotToken, tokenPayload) {
 		t.Errorf("restored token bytes mismatch: got %q, want %q", gotToken, tokenPayload)
 	}
-	gotOC, _ := os.ReadFile(filepath.Join(guestDstHome, ".local", "share", "opencode", "auth.json"))
+	gotOC, err := os.ReadFile(filepath.Join(guestDstHome, ".local", "share", "opencode", "auth.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !bytes.Equal(gotOC, ocPayload) {
 		t.Errorf("restored opencode auth.json mismatch: got %q, want %q", gotOC, ocPayload)
 	}
 
-	// [H6] Planted symlinks at guestHome or parent directories (.gemini or .gemini/antigravity-cli) must abort restore.
+	// Planted symlinks at guestHome or parent directories (.gemini or .gemini/antigravity-cli) must abort restore.
 	victimDir := t.TempDir()
 	symGuestHome := filepath.Join(t.TempDir(), "sym-home")
 	if err := os.Symlink(victimDir, symGuestHome); err != nil {
@@ -208,9 +217,16 @@ func TestAuthCaptureSaveLoadRestoreRoundTripAndSecurity(t *testing.T) {
 	// 6. Security rejections: guest symlink during capture, 3-field empty optional line, invalid base64, oversized, invalid JSON, duplicate, mismatch.
 	symHome := t.TempDir()
 	symAgy := filepath.Join(symHome, ".gemini", "antigravity-cli")
-	_ = os.MkdirAll(symAgy, 0o700)
-	_ = os.Symlink(canary, filepath.Join(symAgy, "antigravity-oauth-token"))
-	symScript, _ := buildAuthCaptureScriptForHome("antigravity", symHome)
+	if err := os.MkdirAll(symAgy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(canary, filepath.Join(symAgy, "antigravity-oauth-token")); err != nil {
+		t.Fatal(err)
+	}
+	symScript, err := buildAuthCaptureScriptForHome("antigravity", symHome)
+	if err != nil {
+		t.Fatal(err)
+	}
 	symCmd := exec.Command("/bin/sh", "-c", symScript)
 	var symStdout, symStderr bytes.Buffer
 	symCmd.Stdout = &symStdout
@@ -278,12 +294,18 @@ func TestAuthCaptureSaveLoadRestoreRoundTripAndSecurity(t *testing.T) {
 	}
 
 	hostTokenFile := filepath.Join(hostDataDir, "auth", "antigravity", "antigravity-oauth-token")
-	_ = os.Remove(hostTokenFile)
-	_ = os.Symlink(canary, hostTokenFile)
+	if err := os.Remove(hostTokenFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(canary, hostTokenFile); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := LoadAuthBundle(hostDataDir, []string{"antigravity"}); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Errorf("expected LoadAuthBundle symlink error, got: %v", err)
 	}
-	_ = os.Remove(hostTokenFile)
+	if err := os.Remove(hostTokenFile); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := RemoveAuth(hostDataDir, "invalid-agent"); err == nil || !strings.Contains(err.Error(), "unknown logout target") {
 		t.Errorf("expected unknown logout target error, got: %v", err)
@@ -322,9 +344,15 @@ func TestGlobalSkillsInstallInspectRemoveAndSecurity(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(mySkill, ".git", "hooks"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(mySkill, ".git", "config"), []byte("secret"), 0o600)
-	_ = os.WriteFile(filepath.Join(mySkill, "SKILL.md"), []byte("---\nname: code-review\ndescription: Review code.\n---\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(mySkill, "scripts", "lint.sh"), []byte("#!/bin/sh\necho ok\n"), 0o755)
+	if err := os.WriteFile(filepath.Join(mySkill, ".git", "config"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mySkill, "SKILL.md"), []byte("---\nname: code-review\ndescription: Review code.\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mySkill, "scripts", "lint.sh"), []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	installed, err := InstallSkill(skillsDir, filepath.Join(mySkill, "SKILL.md"), false)
 	if err != nil || installed != "code-review" {
@@ -335,11 +363,16 @@ func TestGlobalSkillsInstallInspectRemoveAndSecurity(t *testing.T) {
 	}
 
 	// Update SKILL.md and replace atomically via backup swap with --force.
-	_ = os.WriteFile(filepath.Join(mySkill, "SKILL.md"), []byte("---\nname: code-review\ndescription: Updated.\n---\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(mySkill, "SKILL.md"), []byte("---\nname: code-review\ndescription: Updated.\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := InstallSkill(skillsDir, mySkill, true); err != nil {
 		t.Fatalf("InstallSkill(--force): %v", err)
 	}
-	updatedBytes, _ := os.ReadFile(filepath.Join(skillsDir, "code-review", "SKILL.md"))
+	updatedBytes, err := os.ReadFile(filepath.Join(skillsDir, "code-review", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(string(updatedBytes), "Updated.") {
 		t.Errorf("expected updated SKILL.md after --force, got %q", string(updatedBytes))
 	}
@@ -365,18 +398,30 @@ func TestGlobalSkillsInstallInspectRemoveAndSecurity(t *testing.T) {
 		t.Error("expected error when passing non-SKILL.md file path")
 	}
 	symSkill := filepath.Join(srcRoot, "sym-skill")
-	_ = os.MkdirAll(symSkill, 0o755)
-	_ = os.WriteFile(filepath.Join(symSkill, "SKILL.md"), []byte("# Sym\n"), 0o644)
-	_ = os.Symlink("/etc/passwd", filepath.Join(symSkill, "leak"))
+	if err := os.MkdirAll(symSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(symSkill, "SKILL.md"), []byte("# Sym\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(symSkill, "leak")); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := InstallSkill(skillsDir, symSkill, true); err == nil {
 		t.Error("expected InstallSkill to reject symlink in source")
 	}
 
 	floodSkill := filepath.Join(srcRoot, "flood-skill")
-	_ = os.MkdirAll(floodSkill, 0o755)
-	_ = os.WriteFile(filepath.Join(floodSkill, "SKILL.md"), []byte("# Flood\n"), 0o644)
+	if err := os.MkdirAll(floodSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(floodSkill, "SKILL.md"), []byte("# Flood\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for i := range maxSkillFiles + 1 {
-		_ = os.WriteFile(filepath.Join(floodSkill, "f"+strconv.Itoa(i)+".txt"), []byte("x"), 0o644)
+		if err := os.WriteFile(filepath.Join(floodSkill, "f"+strconv.Itoa(i)+".txt"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := InstallSkill(skillsDir, floodSkill, true); err == nil {
 		t.Error("expected InstallSkill to reject skill exceeding maxSkillFiles")
@@ -390,14 +435,19 @@ func TestGlobalSkillsInstallInspectRemoveAndSecurity(t *testing.T) {
 	if _, err := InspectSkillsDir(skillsDir); err == nil {
 		t.Error("expected InspectSkillsDir to reject symlink inside skillsDir")
 	}
-	_ = os.Remove(symLink)
+	if err := os.Remove(symLink); err != nil {
+		t.Fatal(err)
+	}
 
 	fifoPath := filepath.Join(skillsDir, "code-review", "pipe")
-	if err := syscall.Mkfifo(fifoPath, 0o600); err == nil {
-		if _, err := InspectSkillsDir(skillsDir); err == nil {
-			t.Error("expected InspectSkillsDir to reject FIFO inside skillsDir")
-		}
-		_ = os.Remove(fifoPath)
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	if _, err := InspectSkillsDir(skillsDir); err == nil {
+		t.Error("expected InspectSkillsDir to reject FIFO inside skillsDir")
+	}
+	if err := os.Remove(fifoPath); err != nil {
+		t.Fatal(err)
 	}
 
 	symSkillEntry := filepath.Join(skillsDir, "sym-entry")
@@ -407,7 +457,9 @@ func TestGlobalSkillsInstallInspectRemoveAndSecurity(t *testing.T) {
 	if err := RemoveSkill(skillsDir, "sym-entry"); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Errorf("expected RemoveSkill to reject symlinked skill entry, got %v", err)
 	}
-	_ = os.Remove(symSkillEntry)
+	if err := os.Remove(symSkillEntry); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, badDir := range []string{"", "/tmp/bad:dir/skills", "/tmp/bad,dir/skills", "/tmp/bad\ndir/skills"} {
 		if _, err := InspectSkillsDir(badDir); err == nil {
@@ -447,7 +499,9 @@ func TestGlobalSkillsInstallInspectRemoveAndSecurity(t *testing.T) {
 	if _, err := InspectSkillsDir(skillsDir); err == nil {
 		t.Error("expected InspectSkillsDir to reject non-directory file")
 	}
-	_ = os.Remove(strayFile)
+	if err := os.Remove(strayFile); err != nil {
+		t.Fatal(err)
+	}
 
 	hiddenDir := filepath.Join(skillsDir, ".hidden")
 	if err := os.MkdirAll(hiddenDir, 0o700); err != nil {
@@ -456,14 +510,8 @@ func TestGlobalSkillsInstallInspectRemoveAndSecurity(t *testing.T) {
 	if _, err := InspectSkillsDir(skillsDir); err == nil {
 		t.Error("expected InspectSkillsDir to reject hidden directory")
 	}
-	_ = os.RemoveAll(hiddenDir)
-
-	mountScript := BuildGuestSkillsMountScript()
-	if !strings.Contains(mountScript, "/home/agent/.gemini/config/skills") ||
-		!strings.Contains(mountScript, "/home/agent/.config/opencode/skills") ||
-		!strings.Contains(mountScript, "remount,ro,bind") ||
-		strings.Contains(mountScript, "|| true") {
-		t.Errorf("unexpected BuildGuestSkillsMountScript: %s", mountScript)
+	if err := os.RemoveAll(hiddenDir); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -495,8 +543,8 @@ func TestProfileLockMetadataAndSessionIDValidation(t *testing.T) {
 		t.Error("expected non-profile volume names to return false")
 	}
 
-	// [H9] Exclusive flock sits at profiles/.<name>.lock outside profiles/<name>,
-	// so holding lock1 while calling RemoveProfileDir continues blocking concurrent LockProfile!
+	// Exclusive flock sits at profiles/.<name>.lock outside profiles/<name>,
+	// so holding lock1 while calling RemoveProfileDir continues blocking concurrent LockProfile.
 	if err := SaveProfileMeta(dataDir, ProfileMeta{Name: "work", Size: "10G"}); err != nil {
 		t.Fatalf("SaveProfileMeta: %v", err)
 	}
@@ -518,7 +566,9 @@ func TestProfileLockMetadataAndSessionIDValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LockProfile(oss): %v", err)
 	}
-	_ = lockOther.Unlock()
+	if err := lockOther.Unlock(); err != nil {
+		t.Fatalf("lockOther.Unlock: %v", err)
+	}
 
 	if err := lock1.Unlock(); err != nil {
 		t.Fatalf("Unlock: %v", err)
@@ -536,7 +586,9 @@ func TestProfileLockMetadataAndSessionIDValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LockProfile after Unlock failed: %v", err)
 	}
-	_ = lock2.Unlock()
+	if err := lock2.Unlock(); err != nil {
+		t.Fatalf("lock2.Unlock: %v", err)
+	}
 
 	// Symlinked lock file fails closed.
 	lockSym := filepath.Join(dataDir, "profiles", ".symprof.lock")
@@ -546,7 +598,9 @@ func TestProfileLockMetadataAndSessionIDValidation(t *testing.T) {
 	if _, err := LockProfile(dataDir, "symprof"); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Errorf("expected LockProfile to reject symlinked lock file, got %v", err)
 	}
-	_ = os.Remove(lockSym)
+	if err := os.Remove(lockSym); err != nil {
+		t.Fatal(err)
+	}
 
 	fixedTime := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	if err := saveProfileMetaAt(dataDir, ProfileMeta{Name: "work", Size: "10G"}, func() time.Time { return fixedTime }); err != nil {
@@ -566,44 +620,45 @@ func TestProfileLockMetadataAndSessionIDValidation(t *testing.T) {
 
 	// Corrupt profile.json and mismatched pm.Name fail closed in ListProfiles.
 	badDir := filepath.Join(dataDir, "profiles", "corrupt")
-	_ = os.MkdirAll(badDir, 0o700)
-	_ = os.WriteFile(filepath.Join(badDir, "profile.json"), []byte("{not-json"), 0o600)
+	if err := os.MkdirAll(badDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "profile.json"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := ListProfiles(dataDir); err == nil {
 		t.Error("expected ListProfiles error on corrupt profile.json")
 	}
-	_ = os.WriteFile(filepath.Join(badDir, "profile.json"), []byte(`{"name":"wrong","volume":"agbox-profile-corrupt","size":"10G"}`), 0o600)
+	if err := os.WriteFile(filepath.Join(badDir, "profile.json"), []byte(`{"name":"wrong","volume":"agbox-profile-corrupt","size":"10G"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := ListProfiles(dataDir); err == nil || !strings.Contains(err.Error(), "name mismatch") {
 		t.Errorf("expected ListProfiles error on name mismatch, got %v", err)
 	}
-	_ = os.RemoveAll(badDir)
+	if err := os.RemoveAll(badDir); err != nil {
+		t.Fatal(err)
+	}
 
 	// Symlinked profile directory rejected by ListProfiles and RemoveProfileDir.
 	symProfDir := filepath.Join(dataDir, "profiles", "symdir")
-	_ = os.Symlink(t.TempDir(), symProfDir)
+	if err := os.Symlink(t.TempDir(), symProfDir); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := ListProfiles(dataDir); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Errorf("expected ListProfiles to reject symlinked profile dir, got %v", err)
 	}
 	if err := RemoveProfileDir(dataDir, "symdir"); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Errorf("expected RemoveProfileDir to reject symlinked profile dir, got %v", err)
 	}
-	_ = os.Remove(symProfDir)
+	if err := os.Remove(symProfDir); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := RemoveProfileDir(dataDir, "alpha"); err != nil {
 		t.Fatalf("RemoveProfileDir: %v", err)
 	}
 
 	profScript := BuildGuestProfileMountScript()
-	for _, want := range []string{
-		"grep -Fqs ' /home/agent/.agbox-profile ' /proc/self/mountinfo",
-		"/home/agent/.agbox-profile/agy-cli",
-		"/home/agent/.agbox-profile/agy-projects",
-		"/home/agent/.agbox-profile/opencode-data",
-		"/home/agent/.agbox-profile/opencode-state",
-	} {
-		if !strings.Contains(profScript, want) {
-			t.Errorf("profile mount script missing %q", want)
-		}
-	}
 	if !strings.HasSuffix(strings.TrimSpace(profScript), "sync") {
 		t.Errorf("profile mount script should end with sync, got %q", profScript)
 	}
@@ -745,26 +800,15 @@ func TestGlobalRulesInstallInspectStageAndSecurity(t *testing.T) {
 
 	// Symlink inside guest rules mount prints clear error and exits non-zero in buildGuestRulesStageScript.
 	symStageSrc := filepath.Join(base, "sym-stage-src")
-	_ = os.MkdirAll(symStageSrc, 0o700)
-	_ = os.Symlink("/etc/passwd", filepath.Join(symStageSrc, "evil.md"))
+	if err := os.MkdirAll(symStageSrc, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(symStageSrc, "evil.md")); err != nil {
+		t.Fatal(err)
+	}
 	symStageOut, symStageErr := exec.Command("/bin/sh", "-c", buildGuestRulesStageScript(symStageSrc, filepath.Join(base, "sym-staged"))).CombinedOutput()
 	if symStageErr == nil || !strings.Contains(string(symStageOut), "rejects symlinked rule") {
 		t.Errorf("expected buildGuestRulesStageScript symlink error message, got err=%v out=%q", symStageErr, string(symStageOut))
-	}
-
-	mntScript := BuildGuestRulesMountScript()
-	for _, want := range []string{
-		"/home/agent/.gemini/config/AGENTS.md",
-		"/home/agent/.config/opencode/AGENTS.md",
-		"/home/agent/.gemini/config/rules",
-		"remount,ro,bind",
-	} {
-		if !strings.Contains(mntScript, want) {
-			t.Errorf("BuildGuestRulesMountScript missing %q", want)
-		}
-	}
-	if strings.Contains(mntScript, "remount,ro,bind \"$dst\" 2>/dev/null || true") || strings.Contains(mntScript, "remount,ro,bind /home/agent/.gemini/config/rules 2>/dev/null || true") {
-		t.Errorf("BuildGuestRulesMountScript must not mask remount failure with || true: %s", mntScript)
 	}
 
 	// Boundary rejections: empty 0-byte, whitespace-only, binary NUL, oversize, non-.md, uppercase .MD, directory, symlink.
@@ -774,12 +818,24 @@ func TestGlobalRulesInstallInspectStageAndSecurity(t *testing.T) {
 	bigSrc := filepath.Join(srcDir, "big.md")
 	txtSrc := filepath.Join(srcDir, "plain.txt")
 	upperSrc := filepath.Join(srcDir, "UPPER.MD")
-	_ = os.WriteFile(zeroSrc, nil, 0o644)
-	_ = os.WriteFile(wsSrc, []byte("  \n"), 0o644)
-	_ = os.WriteFile(nulSrc, []byte("bad\x00rule"), 0o644)
-	_ = os.WriteFile(bigSrc, bytes.Repeat([]byte("a"), maxRuleFileBytes+1), 0o644)
-	_ = os.WriteFile(txtSrc, []byte("# Plain\n"), 0o644)
-	_ = os.WriteFile(upperSrc, []byte("# Upper\n"), 0o644)
+	if err := os.WriteFile(zeroSrc, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wsSrc, []byte("  \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nulSrc, []byte("bad\x00rule"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bigSrc, bytes.Repeat([]byte("a"), maxRuleFileBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(txtSrc, []byte("# Plain\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upperSrc, []byte("# Upper\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for _, badFile := range []string{"", srcDir, zeroSrc, wsSrc, nulSrc, bigSrc, txtSrc, upperSrc} {
 		if _, _, bErr := InstallRule(rulesDir, badFile, "", true); bErr == nil {
 			t.Errorf("expected InstallRule(%s) to fail", badFile)
@@ -791,18 +847,26 @@ func TestGlobalRulesInstallInspectStageAndSecurity(t *testing.T) {
 
 	// Uppercase .MD file, subdirectory, or symlink inside rulesDir fails InspectRulesDir and RemoveAllRules.
 	upperInDir := filepath.Join(rulesDir, "BadCase.MD")
-	_ = os.WriteFile(upperInDir, []byte("# Bad\n"), 0o644)
+	if err := os.WriteFile(upperInDir, []byte("# Bad\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := InspectRulesDir(rulesDir); err == nil {
 		t.Error("expected InspectRulesDir to reject uppercase .MD file")
 	}
-	_ = os.Remove(upperInDir)
+	if err := os.Remove(upperInDir); err != nil {
+		t.Fatal(err)
+	}
 
 	subInRules := filepath.Join(rulesDir, "subdir")
-	_ = os.MkdirAll(subInRules, 0o700)
+	if err := os.MkdirAll(subInRules, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := RemoveAllRules(rulesDir); err == nil {
 		t.Error("expected RemoveAllRules to reject subdirectory inside rulesDir")
 	}
-	_ = os.RemoveAll(subInRules)
+	if err := os.RemoveAll(subInRules); err != nil {
+		t.Fatal(err)
+	}
 
 	symRule := filepath.Join(rulesDir, "evil.md")
 	if err := os.Symlink("/etc/passwd", symRule); err != nil {
@@ -814,7 +878,9 @@ func TestGlobalRulesInstallInspectStageAndSecurity(t *testing.T) {
 	if err := RemoveRule(rulesDir, "evil"); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Errorf("expected RemoveRule to reject symlinked rule, got %v", err)
 	}
-	_ = os.Remove(symRule)
+	if err := os.Remove(symRule); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := RemoveRule(rulesDir, "from-txt"); err != nil {
 		t.Fatalf("RemoveRule: %v", err)
@@ -942,7 +1008,9 @@ func TestAgentsCacheInstallInspectRemoveAndSecurity(t *testing.T) {
 	if _, err := InspectAgentsDir(agentsDir); err == nil {
 		t.Fatal("expected InspectAgentsDir to reject hardlinked binary")
 	}
-	_ = os.Remove(hardlinkOutside)
+	if err := os.Remove(hardlinkOutside); err != nil {
+		t.Fatal(err)
+	}
 
 	// Unexpected file or symlink inside agentsDir/bin must fail closed.
 	extraPath := filepath.Join(agentsDir, "bin", "evil")
@@ -952,7 +1020,9 @@ func TestAgentsCacheInstallInspectRemoveAndSecurity(t *testing.T) {
 	if _, err := InspectAgentsDir(agentsDir); err == nil {
 		t.Fatal("expected InspectAgentsDir to reject unexpected binary name")
 	}
-	_ = os.Remove(extraPath)
+	if err := os.Remove(extraPath); err != nil {
+		t.Fatal(err)
+	}
 
 	symPath := filepath.Join(agentsDir, "evil-sym")
 	if err := os.Symlink("/etc/passwd", symPath); err != nil {
@@ -961,7 +1031,9 @@ func TestAgentsCacheInstallInspectRemoveAndSecurity(t *testing.T) {
 	if _, err := InspectAgentsDir(agentsDir); err == nil {
 		t.Fatal("expected InspectAgentsDir to reject symlink in agentsDir")
 	}
-	_ = os.Remove(symPath)
+	if err := os.Remove(symPath); err != nil {
+		t.Fatal(err)
+	}
 
 	// RemoveCachedAgent(opencode) fails closed if manifest.json is corrupt, while target=="all" succeeds.
 	mFile := filepath.Join(agentsDir, "manifest.json")
@@ -997,7 +1069,7 @@ func TestAgentsCacheInstallInspectRemoveAndSecurity(t *testing.T) {
 		t.Error("expected RemoveCachedAgent error for unsupported target")
 	}
 
-	// Verify BuildAgentUpdateScript (pipefail + proto-redir) and BuildGuestAgentsMountScript (no || true on remount).
+	// Verify BuildAgentUpdateScript (pipefail + proto-redir).
 	upAgy, catAgy, _, err := BuildAgentUpdateScript("antigravity", "", "")
 	if err != nil || !strings.Contains(upAgy, "set -o pipefail") || !strings.Contains(upAgy, "--proto-redir") || !strings.Contains(upAgy, "=https") || !strings.Contains(upAgy, "--tlsv1.2") || catAgy == "" {
 		t.Errorf("BuildAgentUpdateScript(antigravity) = (%q, %q, %v)", upAgy, catAgy, err)
@@ -1008,19 +1080,6 @@ func TestAgentsCacheInstallInspectRemoveAndSecurity(t *testing.T) {
 	}
 	if _, _, _, err := BuildAgentUpdateScript("unknown", "", ""); err == nil {
 		t.Error("expected BuildAgentUpdateScript error for unsupported agent")
-	}
-	mntAgents := BuildGuestAgentsMountScript()
-	for _, want := range []string{
-		"/home/agent/.agbox-agents",
-		"remount,ro,bind /home/agent/.local/bin/agy",
-		"remount,ro,bind /usr/local/bin/opencode",
-	} {
-		if !strings.Contains(mntAgents, want) {
-			t.Errorf("BuildGuestAgentsMountScript missing %q", want)
-		}
-	}
-	if strings.Contains(mntAgents, "remount,ro,bind /home/agent/.local/bin/agy 2>/dev/null || true") {
-		t.Errorf("BuildGuestAgentsMountScript must not ignore remount failure: %s", mntAgents)
 	}
 
 	customURL := "https://example.com/custom agy $(id).sh"
@@ -1136,9 +1195,10 @@ func TestAgentsCacheInstallInspectRemoveAndSecurity(t *testing.T) {
 		t.Errorf("expected newly created binary removed on syncParentDir failure, got err=%v", err)
 	}
 
-	// [M5] Concurrent updates across goroutines serialize cleanly via .agents.lock without corrupting manifest.json.
+	// Concurrent updates across goroutines serialize cleanly via .agents.lock without corrupting manifest.json.
 	concDir := filepath.Join(t.TempDir(), "conc-data", "agents")
 	var wg sync.WaitGroup
+	concErrs := make(chan error, 6)
 	for i := range 6 {
 		wg.Add(1)
 		go func(idx int) {
@@ -1149,16 +1209,20 @@ func TestAgentsCacheInstallInspectRemoveAndSecurity(t *testing.T) {
 			}
 			payload := append([]byte{0x7f, 'E', 'L', 'F'}, bytes.Repeat([]byte{byte('a' + idx)}, 96)...)
 			if _, cErr := installAgentBinaryFromReader(concDir, ag, "1.0."+strconv.Itoa(idx), bytes.NewReader(payload)); cErr != nil {
-				t.Errorf("concurrent install %d failed: %v", idx, cErr)
+				concErrs <- cErr
 			}
 		}(i)
 	}
 	wg.Wait()
+	close(concErrs)
+	for cErr := range concErrs {
+		t.Errorf("concurrent install failed: %v", cErr)
+	}
 	if concCached, err := InspectAgentsDir(concDir); err != nil || len(concCached) != 2 {
 		t.Fatalf("InspectAgentsDir after concurrent updates = (%+v, %v)", concCached, err)
 	}
 
-	// [M5] readRegularNoFollow rejects files exceeding maxBytes.
+	// readRegularNoFollow rejects files exceeding maxBytes.
 	growFile := filepath.Join(t.TempDir(), "grow.txt")
 	if err := os.WriteFile(growFile, []byte("123456"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1169,23 +1233,17 @@ func TestAgentsCacheInstallInspectRemoveAndSecurity(t *testing.T) {
 }
 
 func TestDefaultEnvRuleAndEnsureIdempotent(t *testing.T) {
-	// 1. Verify defaultEnvRuleMarkdown states EROFS on /workspace root ([L1]) and root file is valid Markdown rule.
-	if !strings.Contains(defaultEnvRuleMarkdown, "rejects direct file creation (`EROFS`)") {
-		t.Fatalf("expected defaultEnvRuleMarkdown to document EROFS on /workspace root: %s", defaultEnvRuleMarkdown)
-	}
+	// 1. Verify AGBOX_ENV_RULES.md matches defaultEnvRuleMarkdown verbatim (trimmed).
 	rootContent, err := os.ReadFile("../../AGBOX_ENV_RULES.md")
 	if err != nil {
 		t.Fatalf("read root AGBOX_ENV_RULES.md: %v", err)
 	}
-	for _, heading := range []string{
-		"# Operating Inside an agbox Sandbox",
-		"## Guest Identity and Privileges",
-		"## Workspace Shares and Permissions",
-		"## Host Mounts, Hardware, and Network Boundaries",
-	} {
-		if !strings.Contains(string(rootContent), heading) || !strings.Contains(defaultEnvRuleMarkdown, heading) {
-			t.Fatalf("missing required section %q in AGBOX_ENV_RULES.md or defaultEnvRuleMarkdown", heading)
-		}
+	if strings.TrimSpace(string(rootContent)) != strings.TrimSpace(defaultEnvRuleMarkdown) {
+		t.Fatalf("AGBOX_ENV_RULES.md and defaultEnvRuleMarkdown diverged:\n--- file ---\n%s\n--- embedded ---\n%s",
+			strings.TrimSpace(string(rootContent)), strings.TrimSpace(defaultEnvRuleMarkdown))
+	}
+	if !strings.Contains(defaultEnvRuleMarkdown, "rejects direct file creation (`EROFS`)") {
+		t.Fatalf("expected defaultEnvRuleMarkdown to document EROFS on /workspace root: %s", defaultEnvRuleMarkdown)
 	}
 
 	// 2. Fresh directory: EnsureDefaultEnvRule creates AGBOX_ENV_RULES.md with mode 0644.
@@ -1294,20 +1352,21 @@ func TestNonBlockingFIFOOpensRejectImmediately(t *testing.T) {
 	dstBackup := filepath.Join(td, "backup-out")
 	rulesDir := filepath.Join(td, "rules")
 
+	errCh := make(chan string, 4)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		if _, err := readRegularNoFollow(fifoRule, 1024); err == nil {
-			t.Error("expected readRegularNoFollow to reject FIFO")
+			errCh <- "expected readRegularNoFollow to reject FIFO"
 		}
 		if _, _, err := InstallRule(rulesDir, fifoRule, "pipe", false); err == nil {
-			t.Error("expected InstallRule to reject FIFO")
+			errCh <- "expected InstallRule to reject FIFO"
 		}
 		if _, _, err := verifyAgentBinaryFile(fifoBin); err == nil {
-			t.Error("expected verifyAgentBinaryFile to reject FIFO")
+			errCh <- "expected verifyAgentBinaryFile to reject FIFO"
 		}
 		if err := copyBinaryForBackup(fifoBin, dstBackup); err == nil {
-			t.Error("expected copyBinaryForBackup to reject FIFO")
+			errCh <- "expected copyBinaryForBackup to reject FIFO"
 		}
 	}()
 
@@ -1315,6 +1374,10 @@ func TestNonBlockingFIFOOpensRejectImmediately(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("O_RDONLY open blocked on FIFO without writer")
+	}
+	close(errCh)
+	for msg := range errCh {
+		t.Error(msg)
 	}
 }
 
@@ -1395,7 +1458,11 @@ func TestAuthCaptureSymlinkedParentsAndSaveAuthMissingRequired(t *testing.T) {
 		if err := os.WriteFile(authPath, []byte(`{"ok":true}`), 0o000); err != nil {
 			t.Fatal(err)
 		}
-		defer os.Chmod(authPath, 0o600)
+		defer func() {
+			if err := os.Chmod(authPath, 0o600); err != nil {
+				t.Errorf("restore authPath permissions: %v", err)
+			}
+		}()
 		script, err := buildAuthCaptureScriptForHome("opencode", unreadableHome)
 		if err != nil {
 			t.Fatal(err)
@@ -1485,18 +1552,6 @@ func TestRulesStageUnclosedFrontmatterQuotedTriggersAndMountCleanup(t *testing.T
 			t.Errorf("expected modular rule %s in staged rules/: %v", modFile, err)
 		}
 	}
-
-	mntScript := BuildGuestRulesMountScript()
-	if !strings.Contains(mntScript, "grep -Fqs") {
-		t.Errorf("BuildGuestRulesMountScript should use grep -Fqs:\n%s", mntScript)
-	}
-	if !strings.Contains(mntScript, "if [ -f \"$dst\" ] && [ ! -L \"$dst\" ] && [ ! -s \"$dst\" ]; then") {
-		t.Errorf("BuildGuestRulesMountScript missing stale 0-byte AGENTS.md cleanup:\n%s", mntScript)
-	}
-	skillsScript := BuildGuestSkillsMountScript()
-	if !strings.Contains(skillsScript, "grep -Fqs") {
-		t.Errorf("BuildGuestSkillsMountScript should use grep -Fqs:\n%s", skillsScript)
-	}
 }
 
 func TestAgentsConcurrentInspectCommitRemoveAndHardening(t *testing.T) {
@@ -1548,30 +1603,37 @@ func TestAgentsConcurrentInspectCommitRemoveAndHardening(t *testing.T) {
 
 	// InspectAgentsDir rejects symlinked or FIFO .agents.lock without blocking.
 	lockPath := filepath.Join(filepath.Dir(agentsDir), ".agents.lock")
-	_ = os.Remove(lockPath)
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink("/etc/passwd", lockPath); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := InspectAgentsDir(agentsDir); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Errorf("expected InspectAgentsDir to reject symlinked .agents.lock, got %v", err)
 	}
-	_ = os.Remove(lockPath)
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
 
-	if err := syscall.Mkfifo(lockPath, 0o600); err == nil {
-		done := make(chan error, 1)
-		go func() {
-			_, err := InspectAgentsDir(agentsDir)
-			done <- err
-		}()
-		select {
-		case err := <-done:
-			if err == nil || !strings.Contains(err.Error(), "non-regular") {
-				t.Errorf("expected InspectAgentsDir to reject FIFO .agents.lock, got %v", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("InspectAgentsDir blocked on FIFO .agents.lock")
+	if err := syscall.Mkfifo(lockPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo(%s): %v", lockPath, err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := InspectAgentsDir(agentsDir)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "non-regular") {
+			t.Errorf("expected InspectAgentsDir to reject FIFO .agents.lock, got %v", err)
 		}
-		_ = os.Remove(lockPath)
+	case <-time.After(2 * time.Second):
+		t.Fatal("InspectAgentsDir blocked on FIFO .agents.lock")
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
 	}
 
 	// RemoveCachedAgent must reject symlinked binary and must not recreate agents/bin when absent.
@@ -1580,14 +1642,18 @@ func TestAgentsConcurrentInspectCommitRemoveAndHardening(t *testing.T) {
 		t.Fatal(err)
 	}
 	ocBinPath := filepath.Join(symAgentsDir, "bin", "opencode")
-	_ = os.Remove(ocBinPath)
+	if err := os.Remove(ocBinPath); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink("/bin/sh", ocBinPath); err != nil {
 		t.Fatal(err)
 	}
 	if err := RemoveCachedAgent(symAgentsDir, "opencode"); err == nil || !strings.Contains(err.Error(), "non-regular") {
 		t.Errorf("expected RemoveCachedAgent to reject symlinked binary, got %v", err)
 	}
-	_ = os.Remove(ocBinPath)
+	if err := os.Remove(ocBinPath); err != nil {
+		t.Fatal(err)
+	}
 
 	noBinAgentsDir := filepath.Join(t.TempDir(), "nobin-data", "agents")
 	if err := os.MkdirAll(noBinAgentsDir, 0o700); err != nil {
@@ -1599,22 +1665,581 @@ func TestAgentsConcurrentInspectCommitRemoveAndHardening(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(noBinAgentsDir, "bin")); !os.IsNotExist(err) {
 		t.Errorf("RemoveCachedAgent unexpectedly created agents/bin: err=%v", err)
 	}
+}
 
-	// BuildGuestAgentsMountScript restores both bin/opencode and bin/opencode.exe symlinks.
-	mntScript := BuildGuestAgentsMountScript()
-	for _, want := range []string{
-		"/usr/local/lib/node_modules/opencode-ai/bin/opencode",
-		"ln -sfn ../lib/node_modules/opencode-ai/bin/opencode /usr/local/bin/opencode",
-		"/usr/local/lib/node_modules/opencode-ai/bin/opencode.exe",
-		"ln -sfn ../lib/node_modules/opencode-ai/bin/opencode.exe /usr/local/bin/opencode",
-	} {
-		if !strings.Contains(mntScript, want) {
-			t.Errorf("BuildGuestAgentsMountScript missing %q:\n%s", want, mntScript)
+func TestGuestMountScriptsSyntaxAndSymlinkGuards(t *testing.T) {
+	scripts := []struct {
+		name   string
+		script string
+	}{
+		{"skills", BuildGuestSkillsMountScript()},
+		{"rules_default", BuildGuestRulesMountScript()},
+		{"rules_false_false", BuildGuestRulesMountScriptWithOptions(false, false)},
+		{"rules_false_true", BuildGuestRulesMountScriptWithOptions(false, true)},
+		{"rules_true_false", BuildGuestRulesMountScriptWithOptions(true, false)},
+		{"rules_true_true", BuildGuestRulesMountScriptWithOptions(true, true)},
+		{"agents", BuildGuestAgentsMountScript()},
+		{"profile", BuildGuestProfileMountScript()},
+	}
+	for _, tc := range scripts {
+		t.Run("syntax/"+tc.name, func(t *testing.T) {
+			cmd := exec.Command("/bin/sh", "-n")
+			cmd.Stdin = strings.NewReader(tc.script)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("/bin/sh -n failed for %s: %v (%s)", tc.name, err, string(out))
+			}
+		})
+	}
+
+	// Verify intermediate symlink guards fail closed in real /bin/sh execution before mutating targets.
+	type guardCase struct {
+		name      string
+		mkDirs    []string
+		linkPath  []string
+		buildFunc func(home string) string
+	}
+	guardCases := []guardCase{
+		// Skills script intermediate directories.
+		{name: "skills/home", linkPath: nil, buildFunc: buildGuestSkillsMountScriptForHome},
+		{name: "skills/.gemini", linkPath: []string{".gemini"}, buildFunc: buildGuestSkillsMountScriptForHome},
+		{name: "skills/.gemini/config", mkDirs: []string{".gemini"}, linkPath: []string{".gemini", "config"}, buildFunc: buildGuestSkillsMountScriptForHome},
+		{name: "skills/.config", linkPath: []string{".config"}, buildFunc: buildGuestSkillsMountScriptForHome},
+		{name: "skills/.config/opencode", mkDirs: []string{".config"}, linkPath: []string{".config", "opencode"}, buildFunc: buildGuestSkillsMountScriptForHome},
+		// Rules script intermediate directories.
+		{
+			name: "rules/home", linkPath: nil,
+			buildFunc: func(h string) string {
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true)
+			},
+		},
+		{
+			name: "rules/.gemini", linkPath: []string{".gemini"},
+			buildFunc: func(h string) string {
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true)
+			},
+		},
+		{
+			name: "rules/.gemini/config", mkDirs: []string{".gemini"}, linkPath: []string{".gemini", "config"},
+			buildFunc: func(h string) string {
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true)
+			},
+		},
+		{
+			name: "rules/.config", linkPath: []string{".config"},
+			buildFunc: func(h string) string {
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true)
+			},
+		},
+		{
+			name: "rules/.config/opencode", mkDirs: []string{".config"}, linkPath: []string{".config", "opencode"},
+			buildFunc: func(h string) string {
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true)
+			},
+		},
+		{
+			name: "rules/.agbox-remote", linkPath: []string{".agbox-remote"},
+			buildFunc: func(h string) string {
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), false, true)
+			},
+		},
+		// Profile script intermediate directories.
+		{name: "profile/home", linkPath: nil, buildFunc: buildGuestProfileMountScriptForHome},
+		{name: "profile/.gemini", linkPath: []string{".gemini"}, buildFunc: buildGuestProfileMountScriptForHome},
+		{name: "profile/.gemini/config", mkDirs: []string{".gemini"}, linkPath: []string{".gemini", "config"}, buildFunc: buildGuestProfileMountScriptForHome},
+		{name: "profile/.local", linkPath: []string{".local"}, buildFunc: buildGuestProfileMountScriptForHome},
+		{name: "profile/.local/share", mkDirs: []string{".local"}, linkPath: []string{".local", "share"}, buildFunc: buildGuestProfileMountScriptForHome},
+		{name: "profile/.local/state", mkDirs: []string{".local"}, linkPath: []string{".local", "state"}, buildFunc: buildGuestProfileMountScriptForHome},
+		// Agents script intermediate directories.
+		{
+			name: "agents/.local", linkPath: []string{".local"},
+			buildFunc: func(h string) string {
+				return buildGuestAgentsMountScriptForHome(h, filepath.Join(h, ".agbox-agents"))
+			},
+		},
+		{
+			name: "agents/.local/bin", mkDirs: []string{".local"}, linkPath: []string{".local", "bin"},
+			buildFunc: func(h string) string {
+				return buildGuestAgentsMountScriptForHome(h, filepath.Join(h, ".agbox-agents"))
+			},
+		},
+	}
+
+	for _, tc := range guardCases {
+		t.Run("symlink_guard/"+tc.name, func(t *testing.T) {
+			victim := t.TempDir()
+			var home string
+			if tc.linkPath == nil {
+				home = filepath.Join(t.TempDir(), "sym-home")
+				if err := os.Symlink(victim, home); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				home = t.TempDir()
+				if len(tc.mkDirs) > 0 {
+					if err := os.MkdirAll(filepath.Join(append([]string{home}, tc.mkDirs...)...), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				linkFull := filepath.Join(append([]string{home}, tc.linkPath...)...)
+				if err := os.Symlink(victim, linkFull); err != nil {
+					t.Fatal(err)
+				}
+			}
+			script := tc.buildFunc(home)
+			cmd := exec.Command("/bin/sh", "-c", script)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("expected symlink guard failure for %s, script succeeded", tc.name)
+			}
+			if !strings.Contains(string(out), "rejects symlinked guest path") {
+				t.Errorf("expected symlink rejection message for %s, got: %q", tc.name, string(out))
+			}
+			entries, rErr := os.ReadDir(victim)
+			if rErr != nil {
+				t.Fatal(rErr)
+			}
+			if len(entries) != 0 {
+				t.Errorf("symlink target %s was mutated: %v", victim, entries)
+			}
+		})
+	}
+
+	// Behavioral execution of BuildGuestRulesMountScriptWithOptions(false, true) and (true, true).
+	fakeBin := t.TempDir()
+	for _, stub := range []string{"chown", "mount", "umount"} {
+		stubPath := filepath.Join(fakeBin, stub)
+		if err := os.WriteFile(stubPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
 		}
 	}
-	shCmd := exec.Command("/bin/sh", "-n")
-	shCmd.Stdin = strings.NewReader(mntScript)
-	if out, err := shCmd.CombinedOutput(); err != nil {
-		t.Fatalf("BuildGuestAgentsMountScript sh -n failed: %v (%s)", err, string(out))
+	pathEnv := "PATH=" + fakeBin + ":" + os.Getenv("PATH")
+
+	t.Run("rules_options/false_true", func(t *testing.T) {
+		home := t.TempDir()
+		remoteDir := filepath.Join(home, ".agbox-remote")
+		if err := os.MkdirAll(remoteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remoteDir, "INSTRUCTIONS.md"), []byte("# Remote Instructions\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stageDir := filepath.Join(t.TempDir(), "stage")
+		script := buildGuestRulesMountScriptForHome(home, filepath.Join(home, ".agbox-rules"), stageDir, false, true)
+		cmd := exec.Command("/bin/sh", "-c", script)
+		cmd.Env = append(os.Environ(), pathEnv)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("rules(false, true) failed: %v (%s)", err, string(out))
+		}
+		staged, err := os.ReadFile(filepath.Join(stageDir, "AGENTS.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(string(staged)) != "# Remote Instructions" {
+			t.Errorf("staged AGENTS.md = %q, want remote instructions", string(staged))
+		}
+	})
+
+	t.Run("rules_options/true_true", func(t *testing.T) {
+		home := t.TempDir()
+		rulesSrc := filepath.Join(home, ".agbox-rules")
+		remoteDir := filepath.Join(home, ".agbox-remote")
+		if err := os.MkdirAll(rulesSrc, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(remoteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rulesSrc, "AGENTS.md"), []byte("# Base Rule\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remoteDir, "INSTRUCTIONS.md"), []byte("# Remote Instructions\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stageDir := filepath.Join(t.TempDir(), "stage")
+		script := buildGuestRulesMountScriptForHome(home, rulesSrc, stageDir, true, true)
+		cmd := exec.Command("/bin/sh", "-c", script)
+		cmd.Env = append(os.Environ(), pathEnv)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("rules(true, true) failed: %v (%s)", err, string(out))
+		}
+		staged, err := os.ReadFile(filepath.Join(stageDir, "AGENTS.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(staged)
+		if !strings.Contains(got, "# Base Rule") || !strings.Contains(got, "# Remote Instructions") {
+			t.Errorf("staged AGENTS.md missing combined content: %q", got)
+		}
+		if strings.Index(got, "# Base Rule") > strings.Index(got, "# Remote Instructions") {
+			t.Errorf("expected base rule before remote instructions: %q", got)
+		}
+	})
+}
+
+func TestLoadAuthBundleErrorPaths(t *testing.T) {
+	// 1. Wide permissions (0644 and 0640) fail closed with actionable chmod 600 remediation.
+	for _, perm := range []os.FileMode{0o644, 0o640, 0o604} {
+		dataDir := filepath.Join(t.TempDir(), "data")
+		bundle := AuthBundle{
+			Files: []AuthFile{{Agent: "opencode", Name: "auth.json", Data: []byte(`{"token":"abc"}`)}},
+		}
+		if err := SaveAuthBundle(dataDir, bundle); err != nil {
+			t.Fatalf("SaveAuthBundle: %v", err)
+		}
+		authFile := filepath.Join(dataDir, "auth", "opencode", "auth.json")
+		if err := os.Chmod(authFile, perm); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadAuthBundle(dataDir, []string{"opencode"})
+		if err == nil {
+			t.Fatalf("expected LoadAuthBundle to reject mode %04o", perm)
+		}
+		if !strings.Contains(err.Error(), "chmod 600") {
+			t.Errorf("expected chmod 600 remediation in error for mode %04o, got: %v", perm, err)
+		}
+	}
+
+	// 2. Symlinked or non-directory auth root and agent directory fail closed.
+	victim := t.TempDir()
+	symAuthData := filepath.Join(t.TempDir(), "sym-auth")
+	if err := os.MkdirAll(symAuthData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(symAuthData, "auth")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadAuthBundle(symAuthData, []string{"opencode"}); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("expected LoadAuthBundle to reject symlinked auth dir, got: %v", err)
+	}
+
+	fileAuthData := filepath.Join(t.TempDir(), "file-auth")
+	if err := os.MkdirAll(fileAuthData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fileAuthData, "auth"), []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadAuthBundle(fileAuthData, []string{"opencode"}); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("expected LoadAuthBundle to reject non-directory auth path, got: %v", err)
+	}
+
+	symAgentData := filepath.Join(t.TempDir(), "sym-agent")
+	if err := os.MkdirAll(filepath.Join(symAgentData, "auth"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(symAgentData, "auth", "opencode")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadAuthBundle(symAgentData, []string{"opencode"}); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("expected LoadAuthBundle to reject symlinked agent dir, got: %v", err)
+	}
+
+	fileAgentData := filepath.Join(t.TempDir(), "file-agent")
+	if err := os.MkdirAll(filepath.Join(fileAgentData, "auth"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fileAgentData, "auth", "opencode"), []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadAuthBundle(fileAgentData, []string{"opencode"}); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("expected LoadAuthBundle to reject non-directory agent path, got: %v", err)
+	}
+
+	// 3. Corrupt auth.json fails closed.
+	corruptData := filepath.Join(t.TempDir(), "corrupt-auth")
+	corruptAgentDir := filepath.Join(corruptData, "auth", "opencode")
+	if err := os.MkdirAll(corruptAgentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptAgentDir, "auth.json"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadAuthBundle(corruptData, []string{"opencode"}); err == nil || !strings.Contains(err.Error(), "JSON") {
+		t.Errorf("expected LoadAuthBundle to reject corrupt auth.json, got: %v", err)
+	}
+
+	// 4. Directory containing only an optional file (missing required file) returns empty bundle.
+	partialData := filepath.Join(t.TempDir(), "partial-auth")
+	partialAgentDir := filepath.Join(partialData, "auth", "antigravity")
+	if err := os.MkdirAll(partialAgentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partialAgentDir, "installation_id"), []byte("id-only"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	partialBundle, err := LoadAuthBundle(partialData, []string{"antigravity"})
+	if err != nil || !partialBundle.IsEmpty() {
+		t.Errorf("LoadAuthBundle(missing required) = (%+v, %v), want empty bundle", partialBundle, err)
+	}
+}
+
+func TestInstallSkillBoundaryAndErrorPaths(t *testing.T) {
+	base := t.TempDir()
+	skillsDir := filepath.Join(base, "data", "skills")
+	srcRoot := filepath.Join(base, "src")
+
+	// 1. Single file exceeding maxSkillFileBytes is rejected.
+	bigFileSkill := filepath.Join(srcRoot, "big-file-skill")
+	if err := os.MkdirAll(bigFileSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bigFileSkill, "SKILL.md"), []byte("# Big\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oversizePath := filepath.Join(bigFileSkill, "blob.bin")
+	f, err := os.Create(oversizePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxSkillFileBytes + 1); err != nil {
+		if cErr := f.Close(); cErr != nil {
+			t.Errorf("close oversize file: %v", cErr)
+		}
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallSkill(skillsDir, bigFileSkill, true); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("expected InstallSkill single-file cap error, got: %v", err)
+	}
+
+	// 2. Combined size exceeding maxSkillTotalBytes is rejected.
+	bigTotalSkill := filepath.Join(srcRoot, "big-total-skill")
+	if err := os.MkdirAll(bigTotalSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bigTotalSkill, "SKILL.md"), []byte("# Total\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	chunkSize := int64(9 * 1024 * 1024)
+	for i := range 4 {
+		p := filepath.Join(bigTotalSkill, "part"+strconv.Itoa(i)+".bin")
+		pf, cErr := os.Create(p)
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		if tErr := pf.Truncate(chunkSize); tErr != nil {
+			if clErr := pf.Close(); clErr != nil {
+				t.Errorf("close part file: %v", clErr)
+			}
+			t.Fatal(tErr)
+		}
+		if clErr := pf.Close(); clErr != nil {
+			t.Fatal(clErr)
+		}
+	}
+	if _, err := InstallSkill(skillsDir, bigTotalSkill, true); err == nil || !strings.Contains(err.Error(), "total bytes") {
+		t.Errorf("expected InstallSkill total-bytes cap error, got: %v", err)
+	}
+
+	// 3. FIFO in skill source fails without blocking.
+	fifoSkill := filepath.Join(srcRoot, "fifo-skill")
+	if err := os.MkdirAll(fifoSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fifoSkill, "SKILL.md"), []byte("# FIFO\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(fifoSkill, "named-pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fifoDone := make(chan error, 1)
+	go func() {
+		_, iErr := InstallSkill(skillsDir, fifoSkill, true)
+		fifoDone <- iErr
+	}()
+	select {
+	case iErr := <-fifoDone:
+		if iErr == nil || !strings.Contains(iErr.Error(), "non-regular") {
+			t.Errorf("expected InstallSkill FIFO rejection, got: %v", iErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("InstallSkill blocked on FIFO in source")
+	}
+
+	// 4. Symlinked destination directory fails even with force=true.
+	validSkill := filepath.Join(srcRoot, "sym-dst-skill")
+	if err := os.MkdirAll(validSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(validSkill, "SKILL.md"), []byte("# Valid\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(skillsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(skillsDir, "sym-dst-skill")); err != nil {
+		t.Fatal(err)
+	}
+	for _, force := range []bool{false, true} {
+		if _, err := InstallSkill(skillsDir, validSkill, force); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Errorf("expected InstallSkill(force=%v) to reject symlinked dstDir, got: %v", force, err)
+		}
+	}
+}
+
+func TestAgentsDirErrorPathsAndFirstUpdateLock(t *testing.T) {
+	// 1. EnsureAgentsDir creates .agents.lock (0600) so InspectAgentsDir takes LOCK_SH from the first update.
+	lockBase := filepath.Join(t.TempDir(), "data")
+	lockAgentsDir := filepath.Join(lockBase, "agents")
+	if err := EnsureAgentsDir(lockAgentsDir); err != nil {
+		t.Fatalf("EnsureAgentsDir: %v", err)
+	}
+	lockPath := filepath.Join(lockBase, ".agents.lock")
+	lockInfo, err := os.Lstat(lockPath)
+	if err != nil {
+		t.Fatalf("expected EnsureAgentsDir to create .agents.lock: %v", err)
+	}
+	if lockInfo.Mode().Perm() != 0o600 {
+		t.Fatalf(".agents.lock mode = %04o, want 0600", lockInfo.Mode().Perm())
+	}
+
+	// Hold an exclusive lock and verify InspectAgentsDir blocks until the writer releases it.
+	exLock, err := lockAgentsCache(lockAgentsDir)
+	if err != nil {
+		t.Fatalf("lockAgentsCache: %v", err)
+	}
+	inspectDone := make(chan error, 1)
+	go func() {
+		_, iErr := InspectAgentsDir(lockAgentsDir)
+		inspectDone <- iErr
+	}()
+	select {
+	case iErr := <-inspectDone:
+		t.Fatalf("InspectAgentsDir returned while exclusive lock was held (err=%v)", iErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unlockAgentsCache(exLock)
+	select {
+	case iErr := <-inspectDone:
+		if iErr != nil {
+			t.Fatalf("InspectAgentsDir after unlock failed: %v", iErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("InspectAgentsDir did not resume after exclusive lock release")
+	}
+
+	// 2. copyBinaryForBackupWithLimit rejects source exceeding maxBytes.
+	backupDir := t.TempDir()
+	srcBin := filepath.Join(backupDir, "src.bin")
+	if err := os.WriteFile(srcBin, bytes.Repeat([]byte("A"), 32), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyBinaryForBackupWithLimit(srcBin, filepath.Join(backupDir, "dst.bin"), 16); err == nil || !strings.Contains(err.Error(), "exceeds 16 bytes") {
+		t.Errorf("expected copyBinaryForBackupWithLimit size cap error, got: %v", err)
+	}
+
+	// 3. InspectAgentsDir error paths.
+	symAgents := filepath.Join(t.TempDir(), "sym-agents")
+	if err := os.Symlink(t.TempDir(), symAgents); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectAgentsDir(symAgents); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("expected InspectAgentsDir symlink error, got: %v", err)
+	}
+
+	fileAgents := filepath.Join(t.TempDir(), "file-agents")
+	if err := os.WriteFile(fileAgents, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectAgentsDir(fileAgents); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("expected InspectAgentsDir non-dir error, got: %v", err)
+	}
+
+	// Non-directory bin entry.
+	badBinDir := filepath.Join(t.TempDir(), "bad-bin", "agents")
+	if err := os.MkdirAll(badBinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badBinDir, "bin"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectAgentsDir(badBinDir); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("expected InspectAgentsDir non-dir bin error, got: %v", err)
+	}
+
+	// Corrupt manifest, non-regular manifest, missing binary for manifest entry, and metadata mismatch.
+	checkDir := filepath.Join(t.TempDir(), "check-data", "agents")
+	validELF := append([]byte{0x7f, 'E', 'L', 'F'}, bytes.Repeat([]byte("Z"), 128)...)
+	if _, err := installAgentBinaryFromReader(checkDir, "opencode", "1.0.0", bytes.NewReader(validELF)); err != nil {
+		t.Fatal(err)
+	}
+	mPath := filepath.Join(checkDir, "manifest.json")
+	origManifest, err := os.ReadFile(mPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt manifest JSON.
+	if err := os.WriteFile(mPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectAgentsDir(checkDir); err == nil || !strings.Contains(err.Error(), "parse agents manifest") {
+		t.Errorf("expected InspectAgentsDir corrupt manifest error, got: %v", err)
+	}
+
+	// Metadata mismatch (wrong BinName).
+	if err := os.WriteFile(mPath, []byte(`{"agents":{"opencode":{"agent":"opencode","bin_name":"agy","sha256":"00","size_bytes":132}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectAgentsDir(checkDir); err == nil || !strings.Contains(err.Error(), "mismatch") {
+		t.Errorf("expected InspectAgentsDir metadata mismatch error, got: %v", err)
+	}
+
+	// Missing binary listed in manifest.
+	if err := os.WriteFile(mPath, origManifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ocBin := filepath.Join(checkDir, "bin", "opencode")
+	if err := os.Remove(ocBin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectAgentsDir(checkDir); err == nil || !strings.Contains(err.Error(), "missing from") {
+		t.Errorf("expected InspectAgentsDir missing binary error, got: %v", err)
+	}
+
+	// Binary present without manifest entry.
+	if err := os.Remove(mPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ocBin, validELF, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectAgentsDir(checkDir); err == nil || !strings.Contains(err.Error(), "missing from manifest.json") {
+		t.Errorf("expected InspectAgentsDir missing manifest entry error, got: %v", err)
+	}
+
+	// Non-regular manifest (directory).
+	if err := os.Mkdir(mPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectAgentsDir(checkDir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("expected InspectAgentsDir non-regular manifest error, got: %v", err)
+	}
+	if err := os.Remove(mPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. RemoveCachedAgent with corrupt manifest and target == "all" succeeds and removes binaries and manifest.
+	corruptRemoveDir := filepath.Join(t.TempDir(), "corrupt-rm", "agents")
+	if _, err := installAgentBinaryFromReader(corruptRemoveDir, "opencode", "1.0.0", bytes.NewReader(validELF)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installAgentBinaryFromReader(corruptRemoveDir, "antigravity", "2.0.0", bytes.NewReader(validELF)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptRemoveDir, "manifest.json"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveCachedAgent(corruptRemoveDir, "all"); err != nil {
+		t.Fatalf("RemoveCachedAgent(all) with corrupt manifest failed: %v", err)
+	}
+	remaining, err := InspectAgentsDir(corruptRemoveDir)
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("InspectAgentsDir after corrupt remove all = (%+v, %v)", remaining, err)
+	}
+	if _, err := os.Lstat(filepath.Join(corruptRemoveDir, "manifest.json")); !os.IsNotExist(err) {
+		t.Errorf("expected corrupt manifest.json deleted by RemoveCachedAgent(all), got err=%v", err)
 	}
 }

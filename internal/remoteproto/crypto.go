@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"math/big"
 	"strings"
 	"time"
@@ -172,9 +173,10 @@ func RandomHex16() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-func writeLenPrefixed(h interface{ Write([]byte) (int, error) }, data []byte) {
+func writeLenPrefixed(h hash.Hash, data []byte) {
 	var lenBuf [4]byte
 	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(data)))
+	// sha256.Hash.Write never returns an error.
 	_, _ = h.Write(lenBuf[:])
 	_, _ = h.Write(data)
 }
@@ -182,6 +184,7 @@ func writeLenPrefixed(h interface{ Write([]byte) (int, error) }, data []byte) {
 // ComputeTranscript hashes the length-prefixed pairing transcript components.
 func ComputeTranscript(ekm, hostCertDER, remoteCertDER, rawHelloR, rawHelloH []byte) [32]byte {
 	h := sha256.New()
+	// sha256.Hash.Write never returns an error.
 	_, _ = h.Write([]byte(transcriptDomain))
 	writeLenPrefixed(h, ekm)
 	writeLenPrefixed(h, hostCertDER)
@@ -196,6 +199,7 @@ func ComputeTranscript(ekm, hostCertDER, remoteCertDER, rawHelloR, rawHelloH []b
 // ComputeCommit computes Move 1's SHA-256 commitment over nonceH and transcript.
 func ComputeCommit(nonceH [32]byte, transcript [32]byte) [32]byte {
 	h := sha256.New()
+	// sha256.Hash.Write never returns an error.
 	_, _ = h.Write([]byte(commitDomain))
 	_, _ = h.Write(nonceH[:])
 	_, _ = h.Write(transcript[:])
@@ -208,6 +212,7 @@ func ComputeCommit(nonceH [32]byte, transcript [32]byte) [32]byte {
 // and the 256-bit session ID after Vaudenay 3-move commit-reveal completes.
 func DeriveSASAndSession(transcript [32]byte, nonceH, nonceR [32]byte) (string, [32]byte) {
 	sasHash := sha256.New()
+	// sha256.Hash.Write never returns an error.
 	_, _ = sasHash.Write([]byte(sasDomain))
 	_, _ = sasHash.Write(transcript[:])
 	_, _ = sasHash.Write(nonceH[:])
@@ -215,6 +220,7 @@ func DeriveSASAndSession(transcript [32]byte, nonceH, nonceR [32]byte) (string, 
 	sasDigest := sasHash.Sum(nil)
 
 	sidHash := sha256.New()
+	// sha256.Hash.Write never returns an error.
 	_, _ = sidHash.Write([]byte(sessionDomain))
 	_, _ = sidHash.Write(transcript[:])
 	_, _ = sidHash.Write(nonceH[:])

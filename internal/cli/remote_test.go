@@ -3,11 +3,13 @@ package cli
 import (
 	"context"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"agbox/internal/config"
 	"agbox/internal/remotebridge"
@@ -206,8 +208,12 @@ func TestRemoteBridgeRunResumeAndServiceLifecycle(t *testing.T) {
 	bridgeStarts := 0
 	app.StartRemoteBridge = func(mntDir, _, pidFile string, _ bool) (int, error) {
 		bridgeStarts++
-		_ = os.MkdirAll(mntDir, 0o700)
-		_ = os.WriteFile(pidFile, []byte("9997\n"), 0o600)
+		if err := os.MkdirAll(mntDir, 0o700); err != nil {
+			return 0, err
+		}
+		if err := os.WriteFile(pidFile, []byte("9997\n"), 0o600); err != nil {
+			return 0, err
+		}
 		return 9997, nil
 	}
 	runner.calls = nil
@@ -399,7 +405,10 @@ func TestRemoteStatusSanitizesANSIAndReportsCrashedBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(shortBase)
+	defer func() {
+		// Ignore cleanup error for temporary test socket directory.
+		_ = os.RemoveAll(shortBase)
+	}()
 	if err := os.Chmod(shortBase, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +439,10 @@ func TestRemoteStatusSanitizesANSIAndReportsCrashedBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() {
+		// Ignore close error on test Unix listener cleanup.
+		_ = ln.Close()
+	}()
 	if err := os.Chmod(sockPath, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -444,11 +456,15 @@ func TestRemoteStatusSanitizesANSIAndReportsCrashedBridge(t *testing.T) {
 				return
 			}
 			go func(c *net.UnixConn) {
-				defer c.Close()
+				defer func() {
+					// Ignore close error on test Unix connection cleanup.
+					_ = c.Close()
+				}()
 				typ, _, _, rErr := remoteproto.ReadFrame(c, 4096)
 				if rErr != nil || typ != "bridge" {
 					return
 				}
+				// Ignore write error on short-lived test socket.
 				_, _ = remoteproto.WriteFrame(c, "status", remoteproto.BridgeStatus{
 					Attached: true,
 					Peer:     "127.0.0.1:9000\x1b[31m",
@@ -480,6 +496,7 @@ func TestRemoteStatusSanitizesANSIAndReportsCrashedBridge(t *testing.T) {
 	if rc := app.dispatch(ctx, []string{"status"}); rc != 0 {
 		t.Fatalf("status failed: rc=%d stderr=%s", rc, stderr.String())
 	}
+	// Ignore the close error when stopping the test listener loop.
 	_ = ln.Close()
 	<-done
 
@@ -492,5 +509,367 @@ func TestRemoteStatusSanitizesANSIAndReportsCrashedBridge(t *testing.T) {
 	}
 	if !strings.Contains(out, "agbox-crashed: error (") {
 		t.Errorf("expected crashed bridge error line in status output:\n%s", out)
+	}
+}
+
+func TestParseRemoteServeArgsResolveListenAndCIDR(t *testing.T) {
+	// Happy path parsing all flags.
+	opts, err := parseRemoteServeArgs([]string{
+		"--listen", "127.0.0.1",
+		"--port", "9443",
+		"--allow-from", "10.0.0.0/8,127.0.0.1",
+		"--allow-from", "::1",
+		"--allow-cwd", "/srv/app",
+		"--path", "/usr/bin:/bin",
+		"--pass-env", "MY_SAFE_VAR",
+		"--max-output", "512K",
+		"--max-stdin", "128K",
+		"--exec-timeout", "45s",
+		"--idle-timeout", "2h",
+		"--reconnect-grace", "30s",
+		"--allow-new-privs",
+		"--allow-root",
+	})
+	if err != nil {
+		t.Fatalf("parseRemoteServeArgs full happy path failed: %v", err)
+	}
+	if opts.ListenAddr != "127.0.0.1:9443" || len(opts.AllowFrom) != 3 ||
+		len(opts.AllowCWD) != 1 || opts.AllowCWD[0] != "/srv/app" ||
+		opts.PathOverride != "/usr/bin:/bin" || len(opts.PassEnv) != 1 ||
+		opts.MaxOutputBytes != 512*1024 || opts.MaxStdinBytes != 128*1024 ||
+		opts.ExecTimeout != 45*time.Second || opts.IdleTimeout != 2*time.Hour ||
+		opts.ReconnectGrace != 30*time.Second || !opts.AllowNewPrivs || !opts.AllowRoot {
+		t.Fatalf("unexpected remoteServeOpts: %+v", opts)
+	}
+
+	// Duplicate single-valued flags and invalid values.
+	badCases := []struct {
+		name    string
+		args    []string
+		wantSub string
+	}{
+		{"dup listen", []string{"--listen", "127.0.0.1", "--listen", "127.0.0.2"}, "duplicate --listen"},
+		{"dup port", []string{"--port", "8080", "--port", "9090"}, "duplicate --port"},
+		{"dup path", []string{"--path", "/usr/bin", "--path", "/bin"}, "duplicate --path"},
+		{"dup max-output", []string{"--max-output", "64K", "--max-output", "128K"}, "duplicate --max-output"},
+		{"dup max-stdin", []string{"--max-stdin", "64K", "--max-stdin", "128K"}, "duplicate --max-stdin"},
+		{"dup exec-timeout", []string{"--exec-timeout", "10s", "--exec-timeout", "20s"}, "duplicate --exec-timeout"},
+		{"dup idle-timeout", []string{"--idle-timeout", "1h", "--idle-timeout", "2h"}, "duplicate --idle-timeout"},
+		{"dup reconnect-grace", []string{"--reconnect-grace", "1m", "--reconnect-grace", "2m"}, "duplicate --reconnect-grace"},
+		{"port zero", []string{"--port", "0"}, "between 1 and 65535"},
+		{"port too high", []string{"--port", "70000"}, "between 1 and 65535"},
+		{"port non-digits", []string{"--port", "abc"}, "between 1 and 65535"},
+		{"max-output exceeds limit", []string{"--max-output", "10M"}, "exceeds hard limit"},
+		{"max-output invalid", []string{"--max-output", "bad"}, "invalid"},
+		{"max-stdin exceeds limit", []string{"--max-stdin", "1M"}, "exceeds hard limit"},
+		{"max-stdin invalid", []string{"--max-stdin", "bad"}, "invalid"},
+		{"exec-timeout bad", []string{"--exec-timeout", "notadur"}, "invalid"},
+		{"idle-timeout bad", []string{"--idle-timeout", "notadur"}, "invalid"},
+		{"reconnect-grace bad", []string{"--reconnect-grace", "notadur"}, "invalid"},
+		{"missing allow-cwd", []string{"--allow-cwd"}, "--allow-cwd requires"},
+		{"missing pass-env", []string{"--pass-env"}, "--pass-env requires"},
+		{"unknown flag", []string{"--bogus"}, "unknown remote serve option"},
+	}
+	for _, tc := range badCases {
+		_, err := parseRemoteServeArgs(tc.args)
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantSub)) {
+			t.Errorf("%s: parseRemoteServeArgs(%v) err=%v, want substring %q", tc.name, tc.args, err, tc.wantSub)
+		}
+	}
+
+	// resolveListenAddr table tests.
+	listenOK := []struct {
+		raw     string
+		port    int
+		hasPort bool
+		want    string
+	}{
+		{"", 0, false, ":0"},
+		{"", 9000, true, ":9000"},
+		{"127.0.0.1", 0, false, "127.0.0.1:0"},
+		{"127.0.0.1", 8443, true, "127.0.0.1:8443"},
+		{"::1", 0, false, "[::1]:0"},
+		{"::1", 8443, true, "[::1]:8443"},
+		{"[::1]", 8443, true, "[::1]:8443"},
+		{":9000", 0, false, ":9000"},
+		{"127.0.0.1:", 0, false, "127.0.0.1:0"},
+		{"[::1]:9000", 0, false, "[::1]:9000"},
+	}
+	for _, tc := range listenOK {
+		got, err := resolveListenAddr(tc.raw, tc.port, tc.hasPort)
+		if err != nil || got != tc.want {
+			t.Errorf("resolveListenAddr(%q, %d, %v) = (%q, %v), want (%q, nil)", tc.raw, tc.port, tc.hasPort, got, err, tc.want)
+		}
+	}
+	listenBad := []struct {
+		raw     string
+		port    int
+		hasPort bool
+	}{
+		{"[[::1]]", 0, false},
+		{"[::1", 0, false},
+		{"::1]", 0, false},
+		{"[127.0.0.1]", 0, false},
+		{"127.0.0.1:abc", 0, false},
+		{"127.0.0.1:99999", 0, false},
+		{"not-an-ip:9000", 0, false},
+		{"127.0.0.1:9000", 8080, true},
+	}
+	for _, tc := range listenBad {
+		if got, err := resolveListenAddr(tc.raw, tc.port, tc.hasPort); err == nil {
+			t.Errorf("resolveListenAddr(%q, %d, %v) = %q, want error", tc.raw, tc.port, tc.hasPort, got)
+		}
+	}
+
+	// parseIPOrCIDR rejects non-canonical CIDRs and zoned IPv6 addresses.
+	if pfx, err := parseIPOrCIDR("192.168.1.0/24"); err != nil || pfx != netip.MustParsePrefix("192.168.1.0/24") {
+		t.Fatalf("parseIPOrCIDR canonical CIDR failed: %v, %v", pfx, err)
+	}
+	if _, err := parseIPOrCIDR("192.168.1.5/24"); err == nil || !strings.Contains(err.Error(), "host bits must be zero") {
+		t.Errorf("expected non-canonical CIDR rejection, got %v", err)
+	}
+	if _, err := parseIPOrCIDR("fe80::1%eth0"); err == nil || !strings.Contains(err.Error(), "zone") {
+		t.Errorf("expected zoned IPv6 rejection, got %v", err)
+	}
+}
+
+func TestRemoteServeConnectPolicyAndStatusPaths(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. remoteServe root guard, non-TTY error, and real loopback Listen + Banner + canceled ctx shutdown.
+	app, _, stdout, stderr := newTestApp(t)
+	app.GetEUID = func() int { return 0 }
+	if rc := app.dispatch(ctx, []string{"remote", "serve"}); rc == 0 || !strings.Contains(stderr.String(), "do not run as root") {
+		t.Fatalf("expected remote serve root guard error, rc=%d stderr=%q", rc, stderr.String())
+	}
+	app.GetEUID = func() int { return 1000 }
+	app.IsTTY = func() bool { return false }
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"remote", "serve"}); rc == 0 || !strings.Contains(stderr.String(), "agbox requires an interactive TTY") {
+		t.Fatalf("expected remote serve non-TTY error, rc=%d stderr=%q", rc, stderr.String())
+	}
+	app.IsTTY = func() bool { return true }
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	cancelServe()
+	stdout.Reset()
+	stderr.Reset()
+	if rc := app.dispatch(serveCtx, []string{"remote", "serve", "--listen", "127.0.0.1"}); rc != 0 {
+		t.Fatalf("expected remote serve clean shutdown on canceled ctx, rc=%d stderr=%q", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "127.0.0.1:") {
+		t.Errorf("expected remote serve banner with loopback address, got %q", stdout.String())
+	}
+
+	// 2. parseRemoteConnectArgs all flags, duplicates, strict HOST:PORT, plus remoteConnect guards.
+	connOpts, err := parseRemoteConnectArgs([]string{
+		"--sandbox", "box1",
+		"--policy", "/tmp/pol.json",
+		"--output-review",
+		"--redact-pattern", "SECRET_[0-9]+",
+		"--max-output", "512K",
+		"--ask-timeout", "30s",
+		"--audit-log", "/tmp/audit.jsonl",
+		"--allow-root",
+		"example.com:9443",
+	})
+	if err != nil {
+		t.Fatalf("parseRemoteConnectArgs full happy path failed: %v", err)
+	}
+	if connOpts.SandboxName != "agbox-box1" || connOpts.PolicyPath != "/tmp/pol.json" ||
+		!connOpts.OutputReview || len(connOpts.ExtraRedactPatterns) != 1 ||
+		connOpts.MaxOutputBytes != 512*1024 || connOpts.AskTimeout != 30*time.Second ||
+		connOpts.AuditLogPath != "/tmp/audit.jsonl" || !connOpts.AllowRoot ||
+		connOpts.RemoteAddr != "example.com:9443" {
+		t.Fatalf("unexpected remoteConnectOpts: %+v", connOpts)
+	}
+	badConnect := []struct {
+		args    []string
+		wantSub string
+	}{
+		{[]string{"--sandbox", "a", "--sandbox", "b", "127.0.0.1:9000"}, "duplicate --sandbox"},
+		{[]string{"--policy", "/a", "--policy", "/b", "127.0.0.1:9000"}, "duplicate --policy"},
+		{[]string{"--max-output", "64K", "--max-output", "128K", "127.0.0.1:9000"}, "duplicate --max-output"},
+		{[]string{"--ask-timeout", "10s", "--ask-timeout", "20s", "127.0.0.1:9000"}, "duplicate --ask-timeout"},
+		{[]string{"--audit-log", "/a", "--audit-log", "/b", "127.0.0.1:9000"}, "duplicate --audit-log"},
+		{[]string{":9000"}, "host must not be empty"},
+		{[]string{"example.com:"}, "between 1 and 65535"},
+		{[]string{"example.com:abc"}, "between 1 and 65535"},
+		{[]string{"example.com:0"}, "between 1 and 65535"},
+		{[]string{"example.com:99999"}, "between 1 and 65535"},
+		{[]string{"--max-output", "10M", "127.0.0.1:9000"}, "exceeds hard limit"},
+		{[]string{"--ask-timeout", "bad", "127.0.0.1:9000"}, "invalid"},
+		{[]string{"--bogus", "127.0.0.1:9000"}, "unknown remote connect option"},
+	}
+	for _, tc := range badConnect {
+		if _, err := parseRemoteConnectArgs(tc.args); err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantSub)) {
+			t.Errorf("parseRemoteConnectArgs(%v) err=%v, want substring %q", tc.args, err, tc.wantSub)
+		}
+	}
+	app.GetEUID = func() int { return 0 }
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"remote", "connect", "127.0.0.1:9000"}); rc == 0 || !strings.Contains(stderr.String(), "do not run as root") {
+		t.Fatalf("expected remote connect root guard error, rc=%d stderr=%q", rc, stderr.String())
+	}
+	app.GetEUID = func() int { return 1000 }
+	app.IsTTY = func() bool { return false }
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"remote", "connect", "127.0.0.1:9000"}); rc == 0 || !strings.Contains(stderr.String(), "agbox requires an interactive TTY") {
+		t.Fatalf("expected remote connect non-TTY error, rc=%d stderr=%q", rc, stderr.String())
+	}
+
+	// 3. remotePolicy root guard, duplicates, warnings, --cwd, --stdin, unknown subcommand.
+	app.GetEUID = func() int { return 0 }
+	for _, sub := range [][]string{
+		{"remote", "policy", "init"},
+		{"remote", "policy", "check"},
+		{"remote", "policy", "test", "--", "uname"},
+	} {
+		stderr.Reset()
+		if rc := app.dispatch(ctx, sub); rc == 0 || !strings.Contains(stderr.String(), "do not run as root") {
+			t.Errorf("%v as root: rc=%d stderr=%q, want root rejection", sub, rc, stderr.String())
+		}
+	}
+	app.GetEUID = func() int { return 1000 }
+
+	for _, badPol := range [][]string{
+		{"remote", "policy", "init", "-o", "/tmp/a.json", "--output", "/tmp/b.json"},
+		{"remote", "policy", "check", "--policy", "/tmp/a.json", "--policy", "/tmp/b.json"},
+		{"remote", "policy", "test", "--policy", "/tmp/a.json", "--policy", "/tmp/b.json", "--", "uname"},
+		{"remote", "policy", "test", "--cwd", "/a", "--cwd", "/b", "--", "uname"},
+		{"remote", "policy", "unknown"},
+	} {
+		stderr.Reset()
+		if rc := app.dispatch(ctx, badPol); rc == 0 {
+			t.Errorf("expected %v to fail", badPol)
+		}
+	}
+
+	// Policy with warning + cwd + stdin test.
+	warnPolPath := filepath.Join(app.Env.DataDir, "warn-pol.json")
+	warnJSON := `{
+  "version": 1,
+  "default_action": "ask",
+  "rules": [
+    {
+      "id": "allow-broad",
+      "action": "allow",
+      "executables": ["bash"],
+      "args": {"allow_any_args": true},
+      "cwd_allow": ["/srv/app"],
+      "allow_stdin": true,
+      "allow_interpreter": true
+    }
+  ]
+}`
+	if err := os.WriteFile(warnPolPath, []byte(warnJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"remote", "policy", "check", warnPolPath}); rc != 0 {
+		t.Fatalf("remote policy check positional failed: rc=%d stderr=%q", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Policy OK:") || !strings.Contains(stderr.String(), "[agbox] WARN:") {
+		t.Errorf("expected Policy OK and warning, stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"remote", "policy", "test", "--policy", warnPolPath, "--cwd", "/srv/app/sub", "--stdin", "--", "bash", "-c", "echo hi"}); rc != 0 {
+		t.Fatalf("remote policy test --cwd --stdin failed: rc=%d stderr=%q", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "allow\n") {
+		t.Errorf("expected allow verdict with matching --cwd and --stdin, got %q", stdout.String())
+	}
+
+	// 4. printRemoteStatus: default_policy present, ready (no broker attached), and connected with empty policy -> policy=default.
+	shortBase, err := os.MkdirTemp("", "agbox-rst-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		// Ignore cleanup error for temporary test socket directory.
+		_ = os.RemoveAll(shortBase)
+	}()
+	if err := os.Chmod(shortBase, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	app.Env.DataDir = shortBase
+	if err := os.WriteFile(filepath.Join(shortBase, "remote-policy.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	startStatusServer := func(dirID, sbName string, st remoteproto.BridgeStatus) func() {
+		runDir := filepath.Join(shortBase, "run", dirID)
+		if err := os.MkdirAll(runDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.SaveRunMeta(filepath.Join(runDir, "run.meta"), config.RunMeta{
+			Sandbox:      sbName,
+			OwnerPID:     os.Getpid(),
+			RemoteBridge: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sock := filepath.Join(runDir, "remote.sock")
+		uAddr, err := net.ResolveUnixAddr("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.ListenUnix("unix", uAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(sock, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				conn, aErr := ln.AcceptUnix()
+				if aErr != nil {
+					return
+				}
+				go func(c *net.UnixConn) {
+					defer func() {
+						// Ignore close error on test Unix connection cleanup.
+						_ = c.Close()
+					}()
+					if typ, _, _, rErr := remoteproto.ReadFrame(c, 4096); rErr != nil || typ != "bridge" {
+						return
+					}
+					// Ignore write error on short-lived test socket.
+					_, _ = remoteproto.WriteFrame(c, "status", st, 4096)
+				}(conn)
+			}
+		}()
+		return func() {
+			// Ignore close error during test socket teardown.
+			_ = ln.Close()
+			<-done
+		}
+	}
+
+	stopReady := startStatusServer("rdy", "agbox-rdy", remoteproto.BridgeStatus{Attached: false})
+	defer stopReady()
+	stopDefPol := startStatusServer("defpol", "agbox-defpol", remoteproto.BridgeStatus{
+		Attached: true,
+		Peer:     "127.0.0.1:9443",
+		RemoteID: "bob@host",
+		Policy:   "",
+	})
+	defer stopDefPol()
+
+	stdout.Reset()
+	app.printRemoteStatus()
+	out := stdout.String()
+	for _, want := range []string{
+		"default_policy: " + filepath.Join(shortBase, "remote-policy.json"),
+		"agbox-rdy: ready (no broker attached)",
+		"agbox-defpol: connected (127.0.0.1:9443, bob@host, policy=default)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("printRemoteStatus output missing %q:\n%s", want, out)
+		}
 	}
 }

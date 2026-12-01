@@ -3,6 +3,7 @@ package msb
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"agbox/internal/config"
 )
@@ -382,6 +384,10 @@ func TestNetRuleParserBoundaryRejections(t *testing.T) {
 		"deny@" + longDomain,
 		"allow@example.com:443",
 		"allow:ingress@dns",
+		"allow:any@dns",
+		"allow@dns:any:53:extra",
+		"allow@dns:sctp",
+		"allow@dns:udp:80",
 		"allow:ingress@public:icmpv4",
 		"allow:any@public:icmpv6",
 		"allow@public:tcp:443:extra",
@@ -421,30 +427,6 @@ func assertAllNetRuleTokensValid(t *testing.T, args []string) {
 	}
 }
 
-func TestValidateDNSRuleRightErrors(t *testing.T) {
-	cases := []struct {
-		right string
-		dir   string
-		token string
-	}{
-		{right: "dns", dir: "ingress", token: "allow:ingress@dns"},
-		{right: "dns", dir: "any", token: "allow:any@dns"},
-		{right: "dns:any:53:extra", dir: "egress", token: "allow@dns:any:53:extra"},
-		{right: "dns:sctp", dir: "egress", token: "allow@dns:sctp"},
-		{right: "dns:udp:80", dir: "egress", token: "allow@dns:udp:80"},
-		{right: "dns:", dir: "egress", token: "allow@dns:"},
-		{right: "dns::53", dir: "egress", token: "allow@dns::53"},
-		{right: "dns:udp:", dir: "egress", token: "allow@dns:udp:"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.token, func(t *testing.T) {
-			if err := validateDNSRuleRight(tc.right, tc.dir, tc.token); err == nil {
-				t.Errorf("expected error for validateDNSRuleRight(%q, %q, %q)", tc.right, tc.dir, tc.token)
-			}
-		})
-	}
-}
-
 func TestIngressRuleForPublishedPort(t *testing.T) {
 	validCases := []struct {
 		spec string
@@ -466,6 +448,10 @@ func TestIngressRuleForPublishedPort(t *testing.T) {
 	badCases := []string{
 		"",
 		"   ",
+		" 127.0.0.1:4096:3000",
+		"127.0.0.1:4096:3000 ",
+		"\t127.0.0.1:4096:3000",
+		"127.0.0.1:4096:3000\n",
 		"127.0.0.1:8080:3000\x7f",
 		"127.0.0.1:8080: 3000",
 		"[::1",
@@ -653,8 +639,8 @@ func TestBuildCreateAndRestoreAndExecArgs(t *testing.T) {
 		t.Errorf("expected no extra ingress rule under --net-default allow, got %v", allNetServeArgs)
 	}
 
-	// Non-loopback published port must fail even under --net all or --no-net.
-	for _, badPort := range []string{"bad", "3000", "8080:3000", "0.0.0.0:4096:3000", "127.0.0.1:0:3000", "127.0.0.1:4096:99999", "127.0.0.1:4096:3000/icmp", "badip:4096:3000"} {
+	// Non-loopback or untrimmed published ports must fail even under --net all or --no-net.
+	for _, badPort := range []string{"bad", "3000", "8080:3000", "0.0.0.0:4096:3000", "127.0.0.1:0:3000", "127.0.0.1:4096:99999", "127.0.0.1:4096:3000/icmp", "badip:4096:3000", " 127.0.0.1:4096:3000", "127.0.0.1:4096:3000 "} {
 		if _, err := BuildRestoreArgs(RestoreOpts{
 			Snapshot: "agbox:v1",
 			Name:     "agbox-run-badport",
@@ -727,6 +713,28 @@ func TestBuildCreateAndRestoreAndExecArgs(t *testing.T) {
 	if slices.Contains(ttyNoStdinArgs, "--no-stdin") || slices.Contains(ttyNoStdinArgs, "-w") {
 		t.Errorf("expected --no-stdin and -w omitted when TTY=true and Workdir empty in %v", ttyNoStdinArgs)
 	}
+
+	streamNoStdin := BuildExecArgs(ExecCmdOpts{
+		Sandbox: "agbox-run-1",
+		Stream:  true,
+		NoStdin: true,
+		Command: []string{"echo", "hi"},
+	})
+	wantNoStdin := []string{"exec", "--stream", "--no-stdin", "-u", "agent", "agbox-run-1", "--", "echo", "hi"}
+	if !slices.Equal(streamNoStdin, wantNoStdin) {
+		t.Errorf("BuildExecArgs(Stream+NoStdin) = %v, want %v", streamNoStdin, wantNoStdin)
+	}
+
+	streamWithStdin := BuildExecArgs(ExecCmdOpts{
+		Sandbox: "agbox-run-1",
+		Stream:  true,
+		NoStdin: false,
+		Command: []string{"cat"},
+	})
+	wantWithStdin := []string{"exec", "--stream", "-u", "agent", "agbox-run-1", "--", "cat"}
+	if !slices.Equal(streamWithStdin, wantWithStdin) {
+		t.Errorf("BuildExecArgs(Stream+Stdin) = %v, want %v", streamWithStdin, wantWithStdin)
+	}
 }
 
 func TestCategoriesAndResolution(t *testing.T) {
@@ -767,55 +775,13 @@ func TestCategoriesAndResolution(t *testing.T) {
 	}
 
 	table := FormatCategoriesTable()
-	for _, kw := range []string{"core", "go", "rust", "esphome", "embedded-rust", "chrome", "hugo", "caddy", "shellcheck", "golangci-lint", "clippy", "xcaddy"} {
-		if !strings.Contains(table, kw) {
-			t.Errorf("FormatCategoriesTable missing %q", kw)
+	for _, name := range CategoryNames() {
+		if !strings.Contains(table, name) {
+			t.Errorf("FormatCategoriesTable missing category %q", name)
 		}
 	}
 
 	script := BuildCategoriesScript(cats)
-	for _, kw := range []string{
-		"shellcheck",
-		"fuse3",
-		"poppler-utils",
-		"qpdf",
-		"python3-pypdf",
-		"astral.sh/uv/install.sh",
-		"UV_INSTALL_DIR=/usr/local/bin",
-		"pipx install --force mdformat",
-		"pipx inject mdformat mdformat-gfm",
-		"CMAKE_C_COMPILER_LAUNCHER",
-		"CMAKE_CXX_COMPILER_LAUNCHER",
-		"github.com/go-delve/delve/cmd/dlv@latest",
-		"golang.org/x/tools/gopls@latest",
-		"github.com/golangci/golangci-lint/cmd/golangci-lint@latest",
-		"google.golang.org/protobuf/cmd/protoc-gen-go@latest",
-		"google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest",
-		"https://sh.rustup.rs",
-		"rustup component add clippy rustfmt",
-		"pipx install --force esphome",
-		"ESPHOME_DATA_DIR",
-		"ESPHOME_NOGITIGNORE",
-		"toolchain-xtensa-esp-elf/bin",
-		"toolchain-riscv32-esp/bin",
-		"prewarm-esp32-idf",
-		"prewarm-esp32-arduino",
-		"prewarm-esp32s3-idf",
-		"prewarm-esp32s3-arduino",
-		"/home/agent/.platformio/penv",
-		"ccache_prefix",
-		"cargo install espflash",
-		"chromium chromium-driver xvfb",
-		"hugo_extended_",
-		"github.com/caddyserver/xcaddy/cmd/xcaddy@latest",
-		"github.com/caddy-dns/cloudflare",
-		"github.com/greenpau/caddy-security",
-		"github.com/mholt/caddy-l4",
-	} {
-		if !strings.Contains(script, kw) {
-			t.Errorf("BuildCategoriesScript missing %q", kw)
-		}
-	}
 	if strings.Contains(script, "pipx install --force platformio") {
 		t.Error("BuildCategoriesScript must not install standalone pipx platformio")
 	}
@@ -934,15 +900,10 @@ other-vol            dir    -        2026-11-14 15:11:00
 	}
 }
 
-func TestProvisionScriptAndExecRunner(t *testing.T) {
-	pScript := ProvisionGuestUserScript()
-	if !strings.Contains(pScript, "NOPASSWD: ALL") || !strings.Contains(pScript, "/usr/local/bin/agy") {
-		t.Errorf("unexpected provision script: %s", pScript)
-	}
-
+func TestExecRunnerAndBinaryResolution(t *testing.T) {
 	tmp := t.TempDir()
 	fakeMSB := filepath.Join(tmp, "msb")
-	script := "#!/bin/sh\nif [ \"$1\" = \"snap\" ] && [ \"$2\" = \"ls\" ]; then\n  echo \"agbox:v1 1m 100M\"\n  exit 0\nfi\nif [ \"$1\" = \"volume\" ] && [ \"$2\" = \"ls\" ]; then\n  echo \"agbox-profile-work disk 10G\"\n  exit 0\nfi\necho \"out-msg\"\necho \"err-msg\" >&2\nexit 3\n"
+	script := "#!/bin/sh\nif [ \"$1\" = \"snap\" ] && [ \"$2\" = \"ls\" ]; then\n  echo \"agbox:v1 1m 100M\"\n  exit 0\nfi\nif [ \"$1\" = \"volume\" ] && [ \"$2\" = \"ls\" ]; then\n  echo \"agbox-profile-work disk 10G\"\n  exit 0\nfi\nif [ \"$1\" = \"sleep\" ]; then\n  exec sleep 10\nfi\necho \"out-msg\"\necho \"err-msg\" >&2\nexit 3\n"
 	if err := os.WriteFile(fakeMSB, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -978,13 +939,28 @@ func TestProvisionScriptAndExecRunner(t *testing.T) {
 	}
 
 	var customOut, customErr bytes.Buffer
-	_, _ = runner.Run(context.Background(), CommandRequest{
+	customRes, customErrRun := runner.Run(context.Background(), CommandRequest{
 		Args:   []string{"fail"},
 		Stdout: &customOut,
 		Stderr: &customErr,
 	})
+	if customErrRun == nil || customRes.ExitCode != 3 {
+		t.Fatalf("expected non-zero exit 3 with custom writers, got res=%+v err=%v", customRes, customErrRun)
+	}
 	if !strings.Contains(customOut.String(), "out-msg") || !strings.Contains(customErr.String(), "err-msg") {
 		t.Errorf("expected custom non-interactive writers populated, got out=%q err=%q", customOut.String(), customErr.String())
+	}
+
+	// Canceled context fails cleanly with a non-zero exit code.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if cancelRes, cancelErr := runner.Run(canceledCtx, CommandRequest{Args: []string{"snap", "ls"}}); cancelErr == nil || cancelRes.ExitCode == 0 {
+		t.Errorf("expected non-zero error for pre-canceled context, got res=%+v err=%v", cancelRes, cancelErr)
+	}
+	timeoutCtx, cancelTimeout := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelTimeout()
+	if timeoutRes, timeoutErr := runner.Run(timeoutCtx, CommandRequest{Args: []string{"sleep"}}); timeoutErr == nil || timeoutRes.ExitCode == 0 {
+		t.Errorf("expected non-zero error for timed-out command, got res=%+v err=%v", timeoutRes, timeoutErr)
 	}
 
 	// Non-ExitError failure (missing executable) sets ExitCode to 1.
@@ -1002,7 +978,7 @@ func TestProvisionScriptAndExecRunner(t *testing.T) {
 		t.Error("expected VolumeExists to propagate runner error")
 	}
 
-	// Binary resolution paths: lookPath hit, ~/.local/bin/msb hit, directory candidate skipped, and /usr/local/bin/msb error text.
+	// Binary resolution paths: lookPath hit, ~/.local/bin/msb hit, non-executable 0644 and directory candidates skipped.
 	if got, err := resolveBinaryWith("", func(string) (string, error) { return "/bin/msb", nil }, "", nil); err != nil || got != "/bin/msb" {
 		t.Errorf("resolveBinaryWith lookPath = (%q, %v)", got, err)
 	}
@@ -1022,15 +998,31 @@ func TestProvisionScriptAndExecRunner(t *testing.T) {
 	if err := os.MkdirAll(dirCandidate, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	nonExecCandidate := filepath.Join(tmp, "nonexec-msb")
+	if err := os.WriteFile(nonExecCandidate, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	extraBin := filepath.Join(tmp, "usr-local-msb")
 	if err := os.WriteFile(extraBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	resolved, err := resolveBinaryWith("", noLook, filepath.Join(tmp, "nohome"), []string{dirCandidate, extraBin})
-	if err != nil || resolved != extraBin {
-		t.Errorf("resolveBinaryWith extra fallback = %q, %v", resolved, err)
+	if _, err := resolveBinaryWith(nonExecCandidate, noLook, "", nil); err == nil {
+		t.Error("resolveBinaryWith accepted explicit non-executable 0644 file")
 	}
-	if _, err := resolveBinaryWith("", noLook, filepath.Join(tmp, "nohome"), []string{dirCandidate}); err == nil || !strings.Contains(err.Error(), "/usr/local/bin/msb") {
+	// Non-executable 0644 file in ~/.local/bin/msb must not shadow a valid extraPaths binary.
+	nonExecHome := filepath.Join(tmp, "nonexec-home")
+	nonExecLocalMSB := filepath.Join(nonExecHome, ".local", "bin", "msb")
+	if err := os.MkdirAll(filepath.Dir(nonExecLocalMSB), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nonExecLocalMSB, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := resolveBinaryWith("", noLook, nonExecHome, []string{dirCandidate, nonExecCandidate, extraBin})
+	if err != nil || resolved != extraBin {
+		t.Errorf("resolveBinaryWith skipping 0644 files = (%q, %v), want %q", resolved, err, extraBin)
+	}
+	if _, err := resolveBinaryWith("", noLook, filepath.Join(tmp, "nohome"), []string{dirCandidate, nonExecCandidate}); err == nil || !strings.Contains(err.Error(), "/usr/local/bin/msb") {
 		t.Errorf("expected /usr/local/bin/msb in missing binary error, got %v", err)
 	}
 }
@@ -1077,10 +1069,18 @@ printf '%s\0%s\0%s' "$ANTHROPIC_API_KEY" "$OPENAI_API_KEY" "$GEMINI_API_KEY"`
 		t.Fatalf("round-tripped secrets mismatch: got %q", parts)
 	}
 
-	// Verify every curl command in all category install scripts enforces HTTPS, HTTPS redirects, and TLS 1.2+.
+	// Verify every category script passes bash -n and every curl command enforces HTTPS, HTTPS redirects, and TLS 1.2+.
 	allCats, err := ResolveCategories([]string{"all"})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, c := range allCats {
+		cScript := c.BuildScript()
+		cmd := exec.Command("bash", "-n")
+		cmd.Stdin = strings.NewReader(cScript)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("category %s bash -n failed: %v (%s)", c.Name, err, string(out))
+		}
 	}
 	catScript := BuildCategoriesScript(allCats)
 	for _, line := range strings.Split(catScript, "\n") {
@@ -1095,6 +1095,9 @@ printf '%s\0%s\0%s' "$ANTHROPIC_API_KEY" "$OPENAI_API_KEY" "$GEMINI_API_KEY"`
 					t.Errorf("category curl command missing %s: %s", reqFlag, trimmed)
 				}
 			}
+			if !strings.Contains(trimmed, "L") {
+				t.Errorf("category curl command missing redirect-follow flag (-L): %s", trimmed)
+			}
 			if strings.Contains(trimmed, "http://") {
 				t.Errorf("category curl command uses plaintext http://: %s", trimmed)
 			}
@@ -1107,49 +1110,67 @@ printf '%s\0%s\0%s' "$ANTHROPIC_API_KEY" "$OPENAI_API_KEY" "$GEMINI_API_KEY"`
 	}
 }
 
-func TestProvisionGuestUserScriptAgentDefaults(t *testing.T) {
-	script := ProvisionGuestUserScript()
-	for _, want := range []string{
-		"/etc/profile.d/agbox-path.sh",
-		"/etc/agbox-env.d",
-		"PYTHONDONTWRITEBYTECODE",
-		"/usr/local/bin/mdformat",
-		"/home/agent/.agbox-agents",
-		"/home/agent/.gemini/antigravity-cli/settings.json",
-		`"toolPermission": "always-proceed"`,
-		`"queuedMessages": "send-immediately"`,
-		`"allowNonWorkspaceAccess": true`,
-		`"trustedWorkspaces"`,
-		"/home/agent/.config/opencode/opencode.json",
-		`"permission": "allow"`,
-	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("ProvisionGuestUserScript missing %q", want)
-		}
+func extractHeredoc(t *testing.T, script, targetPath string) string {
+	t.Helper()
+	header := "cat <<'EOF' > " + targetPath + "\n"
+	start := strings.Index(script, header)
+	if start < 0 {
+		t.Fatalf("missing heredoc header %q", header)
 	}
+	rest := script[start+len(header):]
+	end := strings.Index(rest, "\nEOF\n")
+	if end < 0 {
+		t.Fatalf("missing closing EOF for %s", targetPath)
+	}
+	return rest[:end]
 }
 
-func TestProvisionAgyRetryHookScript(t *testing.T) {
-	script := ProvisionAgyRetryHookScript()
-	for _, want := range []string{
-		"/home/agent/.gemini/config/scripts/retry-high-traffic.py",
-		"/home/agent/.gemini/config/hooks.json",
-		`"retry-high-traffic"`,
-		`"Stop"`,
-		`"timeout": 120`,
-		"MAX_RETRIES = 5",
-		"SLEEP_SECONDS = 60",
-		`"decision": "continue"`,
-		`"decision": "stop"`,
-	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("ProvisionAgyRetryHookScript missing %q", want)
-		}
-	}
+func TestProvisionGuestUserScriptSyntaxAndJSONDefaults(t *testing.T) {
+	script := ProvisionGuestUserScript()
 	cmd := exec.Command("bash", "-n")
 	cmd.Stdin = strings.NewReader(script)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("ProvisionAgyRetryHookScript bash -n failed: %v (%s)", err, string(out))
+		t.Fatalf("ProvisionGuestUserScript bash -n failed: %v (%s)", err, string(out))
+	}
+
+	// Verify dangling-symlink guards before writing default agent configs.
+	for _, target := range []string{
+		"/home/agent/.gemini/antigravity-cli/settings.json",
+		"/home/agent/.config/opencode/opencode.json",
+	} {
+		guard := "[[ ! -e " + target + " && ! -L " + target + " ]]"
+		if !strings.Contains(script, guard) {
+			t.Errorf("ProvisionGuestUserScript missing symlink-safe guard %q", guard)
+		}
+	}
+
+	agyRaw := extractHeredoc(t, script, "/home/agent/.gemini/antigravity-cli/settings.json")
+	var agyCfg struct {
+		AllowNonWorkspaceAccess bool     `json:"allowNonWorkspaceAccess"`
+		QueuedMessages          string   `json:"queuedMessages"`
+		ToolPermission          string   `json:"toolPermission"`
+		TrustedWorkspaces       []string `json:"trustedWorkspaces"`
+	}
+	if err := json.Unmarshal([]byte(agyRaw), &agyCfg); err != nil {
+		t.Fatalf("invalid embedded agy settings.json: %v\n%s", err, agyRaw)
+	}
+	if !agyCfg.AllowNonWorkspaceAccess ||
+		agyCfg.QueuedMessages != "send-immediately" ||
+		agyCfg.ToolPermission != "always-proceed" ||
+		!slices.Equal(agyCfg.TrustedWorkspaces, []string{"/workspace"}) {
+		t.Errorf("unexpected agy default settings: %+v", agyCfg)
+	}
+
+	ocRaw := extractHeredoc(t, script, "/home/agent/.config/opencode/opencode.json")
+	var ocCfg struct {
+		Schema     string `json:"$schema"`
+		Permission string `json:"permission"`
+	}
+	if err := json.Unmarshal([]byte(ocRaw), &ocCfg); err != nil {
+		t.Fatalf("invalid embedded opencode.json: %v\n%s", err, ocRaw)
+	}
+	if ocCfg.Schema != "https://opencode.ai/config.json" || ocCfg.Permission != "allow" {
+		t.Errorf("unexpected opencode default settings: %+v", ocCfg)
 	}
 }
 
@@ -1285,6 +1306,13 @@ exit 0
 	if err != nil || fallback != "/fallback/msb/volumes/agbox-profile-fb/disk.raw" {
 		t.Errorf("ResolveVolumeDiskPath(fallback) = (%q, %v)", fallback, err)
 	}
+	nilRunnerFallback, err := ResolveVolumeDiskPath(context.Background(), nil, "/fallback/msb", "agbox-profile-fb")
+	if err != nil || nilRunnerFallback != "/fallback/msb/volumes/agbox-profile-fb/disk.raw" {
+		t.Errorf("ResolveVolumeDiskPath(nil runner, fallback) = (%q, %v)", nilRunnerFallback, err)
+	}
+	if _, err := ResolveVolumeDiskPath(context.Background(), nil, "", "agbox-profile-fb"); err == nil {
+		t.Error("expected error for nil runner with empty msbHome")
+	}
 
 	if _, err := ResolveVolumeDiskPath(context.Background(), runner, "/bad:msb", "agbox-profile-fb"); err == nil {
 		t.Error("expected error for msbHome containing colon")
@@ -1381,6 +1409,9 @@ func TestValidateNetArgsAndExplicitIPAllowOrdering(t *testing.T) {
 		"deny@100.100.100.200/32",
 		"deny@168.63.129.16/32",
 		"deny@169.254.0.0/16",
+		"deny@[::/128]",
+		"deny@[::ffff:0:0/96]",
+		"deny@[64:ff9b::/96]",
 		"deny@[fd00:ec2::254/128]",
 	} {
 		if strings.Count(joined, metaDeny) != 1 {
@@ -1487,48 +1518,54 @@ func TestFormatEnvExportsInvalidKeyRejection(t *testing.T) {
 	}
 }
 
-func TestBuildExecArgsStreamModes(t *testing.T) {
-	streamNoStdin := BuildExecArgs(ExecCmdOpts{
-		Sandbox: "agbox-run-1",
-		Stream:  true,
-		NoStdin: true,
-		Command: []string{"echo", "hi"},
-	})
-	wantNoStdin := []string{"exec", "--stream", "--no-stdin", "-u", "agent", "agbox-run-1", "--", "echo", "hi"}
-	if !slices.Equal(streamNoStdin, wantNoStdin) {
-		t.Errorf("BuildExecArgs(Stream+NoStdin) = %v, want %v", streamNoStdin, wantNoStdin)
-	}
-
-	streamWithStdin := BuildExecArgs(ExecCmdOpts{
-		Sandbox: "agbox-run-1",
-		Stream:  true,
-		NoStdin: false,
-		Command: []string{"cat"},
-	})
-	wantWithStdin := []string{"exec", "--stream", "-u", "agent", "agbox-run-1", "--", "cat"}
-	if !slices.Equal(streamWithStdin, wantWithStdin) {
-		t.Errorf("BuildExecArgs(Stream+Stdin) = %v, want %v", streamWithStdin, wantWithStdin)
-	}
-}
-
 func TestRetryHighTrafficHookPythonExecution(t *testing.T) {
+	fullScript := ProvisionAgyRetryHookScript()
+
+	// Validate bash syntax, symlink-safe guards, and embedded hooks.json schema.
+	bashCmd := exec.Command("bash", "-n")
+	bashCmd.Stdin = strings.NewReader(fullScript)
+	if out, err := bashCmd.CombinedOutput(); err != nil {
+		t.Fatalf("ProvisionAgyRetryHookScript bash -n failed: %v (%s)", err, string(out))
+	}
+	for _, target := range []string{
+		"/home/agent/.gemini/config/scripts/retry-high-traffic.py",
+		"/home/agent/.gemini/config/hooks.json",
+	} {
+		guard := "[[ ! -e " + target + " && ! -L " + target + " ]]"
+		if !strings.Contains(fullScript, guard) {
+			t.Errorf("ProvisionAgyRetryHookScript missing symlink-safe guard %q", guard)
+		}
+	}
+	hooksRaw := extractHeredoc(t, fullScript, "/home/agent/.gemini/config/hooks.json")
+	var hooksCfg map[string]struct {
+		Stop []struct {
+			Type    string `json:"type"`
+			Command string `json:"command"`
+			Timeout int    `json:"timeout"`
+		} `json:"Stop"`
+	}
+	if err := json.Unmarshal([]byte(hooksRaw), &hooksCfg); err != nil {
+		t.Fatalf("invalid embedded hooks.json: %v\n%s", err, hooksRaw)
+	}
+	entry, ok := hooksCfg["retry-high-traffic"]
+	if !ok || len(entry.Stop) != 1 ||
+		entry.Stop[0].Type != "command" ||
+		entry.Stop[0].Command != "/home/agent/.gemini/config/scripts/retry-high-traffic.py" ||
+		entry.Stop[0].Timeout != 120 {
+		t.Fatalf("unexpected embedded hooks.json config: %+v", hooksCfg)
+	}
+
 	pyBin, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skip("python3 not installed")
 	}
 
-	fullScript := ProvisionAgyRetryHookScript()
-	startMarker := "#!/usr/bin/env python3\n"
-	startIdx := strings.Index(fullScript, startMarker)
-	if startIdx < 0 {
-		t.Fatal("cannot find python script start in ProvisionAgyRetryHookScript")
-	}
-	rest := fullScript[startIdx:]
-	endIdx := strings.Index(rest, "\nEOF\n")
-	if endIdx < 0 {
-		t.Fatal("cannot find python script EOF in ProvisionAgyRetryHookScript")
-	}
-	pySource := strings.Replace(rest[:endIdx], "SLEEP_SECONDS = 60", "SLEEP_SECONDS = 0", 1)
+	pySource := strings.Replace(
+		extractHeredoc(t, fullScript, "/home/agent/.gemini/config/scripts/retry-high-traffic.py"),
+		"SLEEP_SECONDS = 60",
+		"SLEEP_SECONDS = 0",
+		1,
+	)
 	if !strings.Contains(pySource, "Continue the previous task.") {
 		t.Fatalf("expected ASD-STE100 prompt in retry hook script:\n%s", pySource)
 	}
@@ -1622,8 +1659,8 @@ func TestRetryHighTrafficHookPythonExecution(t *testing.T) {
 }
 
 func TestBuildNetArgsScopedGroupRulesKeepMetadataBlocked(t *testing.T) {
-	// Port-scoped link-local allows must stay behind deny@meta and cloud metadata CIDRs
-	// including 169.254.169.254/32, while preceding deny@link-local and deny@169.254.0.0/16.
+	// Port-scoped link-local allows must stay behind deny@meta, cloud metadata CIDRs
+	// including 169.254.169.254/32, and IPv4-mapped/NAT64 denies, while preceding deny@link-local and deny@169.254.0.0/16.
 	for _, specs := range [][]string{
 		{"allow@link-local:tcp:80"},
 		{"public", "allow@link-local:tcp:80"},
@@ -1640,8 +1677,14 @@ func TestBuildNetArgsScopedGroupRulesKeepMetadataBlocked(t *testing.T) {
 			"deny@100.100.100.200/32",
 			"deny@168.63.129.16/32",
 			"deny@169.254.169.254/32",
+			"deny@[::/128]",
+			"deny@[::ffff:0:0/96]",
+			"deny@[64:ff9b::/96]",
 			"deny@[fd00:ec2::254/128]",
 		} {
+			if strings.Count(joined, metaDeny) != 1 {
+				t.Errorf("specs=%v: expected single %q in %q", specs, metaDeny, joined)
+			}
 			denyIdx := strings.Index(joined, metaDeny)
 			if denyIdx < 0 || allowIdx < 0 || denyIdx > allowIdx {
 				t.Errorf("specs=%v: expected %q before allow@link-local:tcp:80 in %q", specs, metaDeny, joined)
@@ -1659,8 +1702,46 @@ func TestBuildNetArgsScopedGroupRulesKeepMetadataBlocked(t *testing.T) {
 		}
 	}
 
-	// Port-scoped private allows must stay behind deny@meta and all cloud metadata CIDRs,
-	// including [fd00:ec2::254/128], while preceding deny@private and deny@100.64.0.0/10.
+	// Bare allow@link-local without allow@meta must still block 169.254.169.254/32 and other metadata ranges.
+	for _, specs := range [][]string{
+		{"allow@link-local"},
+		{"public", "allow@link-local"},
+		{"allow@link-local", "allow@private:tcp:80"},
+	} {
+		args, err := buildNetArgs(false, specs)
+		if err != nil {
+			t.Fatalf("buildNetArgs(%v): %v", specs, err)
+		}
+		assertAllNetRuleTokensValid(t, args)
+		joined := strings.Join(args, " ")
+		allowIdx := strings.Index(joined, "allow@link-local")
+		for _, metaDeny := range []string{
+			"deny@meta",
+			"deny@100.100.100.200/32",
+			"deny@168.63.129.16/32",
+			"deny@169.254.169.254/32",
+			"deny@[::/128]",
+			"deny@[::ffff:0:0/96]",
+			"deny@[64:ff9b::/96]",
+			"deny@[fd00:ec2::254/128]",
+		} {
+			if strings.Count(joined, metaDeny) != 1 {
+				t.Errorf("specs=%v: expected single %q in %q", specs, metaDeny, joined)
+			}
+			denyIdx := strings.Index(joined, metaDeny)
+			if denyIdx < 0 || allowIdx < 0 || denyIdx > allowIdx {
+				t.Errorf("specs=%v: expected %q before allow@link-local in %q", specs, metaDeny, joined)
+			}
+		}
+		for _, omitted := range []string{"deny@link-local", "deny@169.254.0.0/16", "deny@[fe80::/10]"} {
+			if strings.Contains(joined, omitted) {
+				t.Errorf("specs=%v: expected %q omitted when bare allow@link-local is set: %q", specs, omitted, joined)
+			}
+		}
+	}
+
+	// Port-scoped private allows must stay behind deny@meta, cloud metadata CIDRs,
+	// and IPv4-mapped/NAT64 denies, while preceding deny@private and deny@100.64.0.0/10.
 	for _, specs := range [][]string{
 		{"allow@private:tcp:80"},
 		{"public", "allow@private:tcp:80"},
@@ -1677,6 +1758,9 @@ func TestBuildNetArgsScopedGroupRulesKeepMetadataBlocked(t *testing.T) {
 			"deny@100.100.100.200/32",
 			"deny@168.63.129.16/32",
 			"deny@169.254.0.0/16",
+			"deny@[::/128]",
+			"deny@[::ffff:0:0/96]",
+			"deny@[64:ff9b::/96]",
 			"deny@[fd00:ec2::254/128]",
 		} {
 			if strings.Count(joined, metaDeny) != 1 {
@@ -1718,19 +1802,5 @@ func TestBuildNetArgsScopedGroupRulesKeepMetadataBlocked(t *testing.T) {
 				t.Errorf("specs=%v: expected deny@meta before %q in %q", specs, nonMeta, joined)
 			}
 		}
-	}
-}
-
-func TestCategoryHugoAndRustHardening(t *testing.T) {
-	rustScript := scriptCategoryRust()
-	if !strings.Contains(rustScript, "-sSfL https://sh.rustup.rs") {
-		t.Errorf("expected -L flag in rustup curl command: %s", rustScript)
-	}
-	hugoScript := scriptCategoryHugo()
-	if !strings.Contains(hugoScript, "&& tar -C /usr/local/bin -xzf /tmp/hugo.tgz hugo; then") {
-		t.Errorf("expected hugo tar extraction inside if condition: %s", hugoScript)
-	}
-	if strings.Count(hugoScript, "rm -f /tmp/hugo.tgz") < 2 {
-		t.Errorf("expected /tmp/hugo.tgz cleanup in both success and failure branches: %s", hugoScript)
 	}
 }

@@ -6,8 +6,8 @@
 //   - ValidateShare restricts shares to $HOME unless AllowOutsideHome is true.
 //   - DefaultBlocklist blocks credentials, agent state, VCS configs, shell startup
 //     files, system paths, parent directories of blocked paths, and symlink targets.
-//   - ContainsVCSComponent reports whether a path contains a VCS directory or
-//     control file component (case-insensitive). ValidateShare blocks matching paths.
+//   - ContainsVCSComponent reports whether a path has a VCS directory or control file
+//     (case-insensitive). ValidateShare blocks matching paths.
 //   - ValidateShare rejects non-regular files and writable files with st_nlink != 1.
 package pathsec
 

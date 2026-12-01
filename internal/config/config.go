@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -156,16 +157,19 @@ func FromLookup(homeReal string, getenv func(string) string) (Env, error) {
 	if !isValidSizeSpec(memory) {
 		return Env{}, fmt.Errorf("invalid AGBOX_MEMORY %q: expected size such as 2G or 2048M", memory)
 	}
+	memory = strings.ToUpper(memory)
 
 	rootDisk := defaultIfEmpty(getenv("AGBOX_ROOT_DISK"), DefaultRootDisk)
 	if !isValidSizeSpec(rootDisk) {
 		return Env{}, fmt.Errorf("invalid AGBOX_ROOT_DISK %q: expected size such as 50G or 8192M", rootDisk)
 	}
+	rootDisk = strings.ToUpper(rootDisk)
 
 	profileDisk := defaultIfEmpty(getenv("AGBOX_PROFILE_DISK"), DefaultProfileDisk)
 	if !isValidSizeSpec(profileDisk) {
 		return Env{}, fmt.Errorf("invalid AGBOX_PROFILE_DISK %q: expected size such as 10G or 2048M", profileDisk)
 	}
+	profileDisk = strings.ToUpper(profileDisk)
 
 	openCodeVer := defaultIfEmpty(getenv("AGBOX_OPENCODE_VERSION"), DefaultOpenCodeVersion)
 	if !isValidVersionToken(openCodeVer) {
@@ -174,8 +178,13 @@ func FromLookup(homeReal string, getenv func(string) string) (Env, error) {
 
 	agyURL := defaultIfEmpty(getenv("AGBOX_AGY_INSTALLER_URL"), DefaultAgyInstallerURL)
 	u, uErr := url.ParseRequestURI(agyURL)
-	if uErr != nil || u.Scheme != "https" || u.Host == "" || hasUnsafeTokenChars(agyURL) || strings.ContainsAny(agyURL, ";|&`$'\"\\()<>\n\r\t ") {
-		return Env{}, fmt.Errorf("invalid AGBOX_AGY_INSTALLER_URL %q: must be an https:// URL without whitespace or shell metacharacters", agyURL)
+	if uErr != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || hasUnsafeTokenChars(agyURL) || strings.ContainsAny(agyURL, ";|&`$'\"\\()<>\n\r\t ") {
+		return Env{}, fmt.Errorf("invalid AGBOX_AGY_INSTALLER_URL %q: must be an https:// URL with a hostname and no credentials or shell metacharacters", agyURL)
+	}
+
+	remoteDefault, err := parseRemoteDefault(getenv("AGBOX_REMOTE"))
+	if err != nil {
+		return Env{}, err
 	}
 
 	return Env{
@@ -192,7 +201,7 @@ func FromLookup(homeReal string, getenv func(string) string) (Env, error) {
 		MaskVCS:          maskMode,
 		AllowOutsideHome: strings.TrimSpace(getenv("AGBOX_ALLOW_OUTSIDE_HOME")) == "1",
 		AllowRoot:        strings.TrimSpace(getenv("AGBOX_ALLOW_ROOT")) == "1",
-		RemoteDefault:    strings.TrimSpace(getenv("AGBOX_REMOTE")) != "0",
+		RemoteDefault:    remoteDefault,
 	}, nil
 }
 
@@ -548,6 +557,12 @@ func ParseRunMeta(r io.Reader) (RunMeta, error) {
 	if err := dec.Decode(&meta); err != nil {
 		return RunMeta{}, fmt.Errorf("parse run metadata: %w", err)
 	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		if err == nil {
+			return RunMeta{}, errors.New("parse run metadata: unexpected trailing JSON data")
+		}
+		return RunMeta{}, fmt.Errorf("parse run metadata: unexpected trailing data: %w", err)
+	}
 	if err := validateRunMeta(meta, "parse run metadata"); err != nil {
 		return RunMeta{}, err
 	}
@@ -584,7 +599,10 @@ func readRegularStateFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	defer func() {
+		// Release the read-only descriptor after reading completes.
+		_ = f.Close()
+	}()
 
 	info, err := f.Stat()
 	if err != nil {
@@ -632,7 +650,10 @@ func EnsurePrivateDir(dir string) error {
 		}
 		return fmt.Errorf("open dir %q: %w", dir, err)
 	}
-	defer syscall.Close(fd)
+	defer func() {
+		// Release the directory descriptor after fstat and fchmod complete.
+		_ = syscall.Close(fd)
+	}()
 
 	var st syscall.Stat_t
 	if err := syscall.Fstat(fd, &st); err != nil {
@@ -674,19 +695,23 @@ func saveBytesAtomic(path string, content []byte) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
+			// Delete the staging file on error so partial files do not remain.
 			_ = os.Remove(tmpName)
 		}
 	}()
 
 	if err := tmp.Chmod(0o600); err != nil {
+		// Close the staging file before returning the chmod error.
 		_ = tmp.Close()
 		return fmt.Errorf("chmod temp file for %q: %w", path, err)
 	}
 	if _, err := tmp.Write(content); err != nil {
+		// Close the staging file before returning the write error.
 		_ = tmp.Close()
 		return fmt.Errorf("write temp file for %q: %w", path, err)
 	}
 	if err := tmp.Sync(); err != nil {
+		// Close the staging file before returning the sync error.
 		_ = tmp.Close()
 		return fmt.Errorf("sync temp file for %q: %w", path, err)
 	}
@@ -702,7 +727,10 @@ func saveBytesAtomic(path string, content []byte) error {
 	if err != nil {
 		return fmt.Errorf("open parent directory %q for sync: %w", dir, err)
 	}
-	defer syscall.Close(dirFD)
+	defer func() {
+		// Release the parent directory descriptor after fsync completes.
+		_ = syscall.Close(dirFD)
+	}()
 	if err := syscall.Fsync(dirFD); err != nil && !errors.Is(err, syscall.EINVAL) {
 		return fmt.Errorf("sync parent directory %q: %w", dir, err)
 	}
@@ -722,13 +750,43 @@ func NextSnapshotMember(recordedCount int, existingRefs []string, group string) 
 		ref = strings.TrimSpace(ref)
 		if strings.HasPrefix(ref, prefix) {
 			numStr := strings.TrimPrefix(ref, prefix)
+			if !isASCIIDigits(numStr) {
+				continue
+			}
 			if n, err := strconv.Atoi(numStr); err == nil && n > maxN {
 				maxN = n
 			}
 		}
 	}
-	next := maxN + 1
+	// Clamp at math.MaxInt so the snapshot counter never wraps to math.MinInt.
+	next := maxN
+	if maxN < math.MaxInt {
+		next = maxN + 1
+	}
 	return next, fmt.Sprintf("%s:v%d", group, next)
+}
+
+func parseRemoteDefault(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid AGBOX_REMOTE %q (expected 1, 0, true, false, yes, no, on, or off)", raw)
+	}
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isValidSizeSpec(spec string) bool {
@@ -736,16 +794,21 @@ func isValidSizeSpec(spec string) bool {
 	if len(s) < 2 {
 		return false
 	}
-	unit := s[len(s)-1]
-	if unit != 'M' && unit != 'G' {
+	var mult int64
+	switch s[len(s)-1] {
+	case 'M':
+		mult = 1024 * 1024
+	case 'G':
+		mult = 1024 * 1024 * 1024
+	default:
 		return false
 	}
 	numPart := s[:len(s)-1]
-	if strings.HasPrefix(numPart, "+") {
+	if numPart[0] == '0' || !isASCIIDigits(numPart) {
 		return false
 	}
-	n, err := strconv.Atoi(numPart)
-	return err == nil && n > 0
+	n, err := strconv.ParseInt(numPart, 10, 64)
+	return err == nil && n > 0 && n <= math.MaxInt64/mult
 }
 
 func hasControlOrBidiChar(s string) bool {

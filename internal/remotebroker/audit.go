@@ -50,7 +50,7 @@ type AuditLogger struct {
 	lastDenyCount int
 }
 
-// NewAuditLogger initializes an AuditLogger for path (if empty, logging is disabled).
+// NewAuditLogger initializes an AuditLogger for path. An empty path disables logging.
 func NewAuditLogger(path string, redactor *remoteproto.Redactor) (*AuditLogger, error) {
 	if path != "" {
 		dir := filepath.Dir(path)
@@ -75,7 +75,10 @@ func NewAuditLogger(path string, redactor *remoteproto.Redactor) (*AuditLogger, 
 		}
 	}
 	if redactor == nil {
-		r, _ := remoteproto.NewRedactor(true, nil)
+		r, err := remoteproto.NewRedactor(true, nil)
+		if err != nil {
+			return nil, fmt.Errorf("create audit redactor: %w", err)
+		}
 		redactor = r
 	}
 	return &AuditLogger{
@@ -143,38 +146,50 @@ func (l *AuditLogger) Log(entry AuditEntry) error {
 
 func denialKey(e AuditEntry) string {
 	h := sha256.New()
+	// hash.Hash.Write never returns an error.
 	_, _ = h.Write([]byte(e.Sandbox + "\x00" + e.Executable + "\x00" + e.CWD + "\x00" + e.PolicyRuleID))
 	for _, a := range e.Args {
+		// hash.Hash.Write never returns an error.
 		_, _ = h.Write([]byte("\x00" + a))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (l *AuditLogger) appendLocked(line []byte) error {
-	if info, err := os.Lstat(l.path); err == nil {
+func (l *AuditLogger) appendLocked(line []byte) (err error) {
+	if info, statErr := os.Lstat(l.path); statErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return fmt.Errorf("refusing non-regular audit log %q", l.path)
 		}
 		if info.Size()+int64(len(line)) > maxAuditLogBytes {
 			rotated := l.path + ".1"
-			_ = os.Remove(rotated)
-			_ = os.Rename(l.path, rotated)
+			if rmErr := os.Remove(rotated); rmErr != nil && !os.IsNotExist(rmErr) {
+				return fmt.Errorf("remove rotated audit log %q: %w", rotated, rmErr)
+			}
+			if rnErr := os.Rename(l.path, rotated); rnErr != nil {
+				return fmt.Errorf("rotate audit log %q: %w", l.path, rnErr)
+			}
 		}
+	} else if !os.IsNotExist(statErr) {
+		return fmt.Errorf("stat audit log %q: %w", l.path, statErr)
 	}
-	fd, err := syscall.Open(l.path, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_APPEND|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
-	if err != nil {
-		return fmt.Errorf("open audit log %q: %w", l.path, err)
+	fd, openErr := syscall.Open(l.path, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_APPEND|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
+	if openErr != nil {
+		return fmt.Errorf("open audit log %q: %w", l.path, openErr)
 	}
 	f := os.NewFile(uintptr(fd), l.path)
-	defer f.Close()
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close audit log %q: %w", l.path, closeErr)
+		}
+	}()
 	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
+	if err = syscall.Fstat(fd, &st); err != nil {
 		return fmt.Errorf("stat audit log %q: %w", l.path, err)
 	}
 	if (st.Mode & syscall.S_IFMT) != syscall.S_IFREG {
 		return fmt.Errorf("refusing non-regular audit log %q", l.path)
 	}
-	if err := f.Chmod(0o600); err != nil {
+	if err = f.Chmod(0o600); err != nil {
 		return err
 	}
 	_, err = f.Write(line)

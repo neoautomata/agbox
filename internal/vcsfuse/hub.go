@@ -108,11 +108,11 @@ func (n *fileShareNode) openFileOPath() (int, syscall.Errno) {
 	}
 	var st syscall.Stat_t
 	if err := syscall.Fstat(fd, &st); err != nil {
-		_ = unix.Close(fd)
+		closeFD(fd)
 		return -1, fs.ToErrno(err)
 	}
 	if (st.Mode & syscall.S_IFMT) != syscall.S_IFREG {
-		_ = unix.Close(fd)
+		closeFD(fd)
 		return -1, syscall.EPERM
 	}
 	return fd, 0
@@ -124,7 +124,7 @@ func (n *fileShareNode) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall
 	if errno != 0 {
 		return errno
 	}
-	defer unix.Close(fd)
+	defer closeFD(fd)
 	var s syscall.Statfs_t
 	if err := syscall.Fstatfs(fd, &s); err != nil {
 		return fs.ToErrno(err)
@@ -143,13 +143,13 @@ func (n *fileShareNode) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.
 	if errno != 0 {
 		return errno
 	}
-	defer unix.Close(fd)
+	defer closeFD(fd)
 	var st syscall.Stat_t
 	if err := syscall.Fstat(fd, &st); err != nil {
 		return fs.ToErrno(err)
 	}
 	out.FromStat(&st)
-	out.Attr.Mode = n.slot.maskMode(out.Attr.Mode, false)
+	out.Mode = n.slot.maskMode(out.Mode, false)
 	n.slot.idMap.applyAttr(&out.Attr)
 	return 0
 }
@@ -159,7 +159,7 @@ func (n *fileShareNode) Statx(ctx context.Context, f fs.FileHandle, flags uint32
 		if fga, ok := f.(fs.FileStatxer); ok {
 			errno := fga.Statx(ctx, flags, mask, out)
 			if errno == 0 {
-				out.Statx.Mode = uint16(n.slot.maskMode(uint32(out.Statx.Mode), false))
+				out.Mode = uint16(n.slot.maskMode(uint32(out.Mode), false))
 				n.slot.idMap.applyStatx(out)
 			}
 			return errno
@@ -169,14 +169,14 @@ func (n *fileShareNode) Statx(ctx context.Context, f fs.FileHandle, flags uint32
 	if errno != 0 {
 		return errno
 	}
-	defer unix.Close(fd)
+	defer closeFD(fd)
 	var sx unix.Statx_t
 	statxFlags := int(flags) | unix.AT_EMPTY_PATH | unix.AT_SYMLINK_NOFOLLOW
 	if err := unix.Statx(fd, "", statxFlags, int(mask), &sx); err != nil {
 		return fs.ToErrno(err)
 	}
 	out.FromStatx(&sx)
-	out.Statx.Mode = uint16(n.slot.maskMode(uint32(out.Statx.Mode), false))
+	out.Mode = uint16(n.slot.maskMode(uint32(out.Mode), false))
 	n.slot.idMap.applyStatx(out)
 	return 0
 }
@@ -232,7 +232,7 @@ func (n *fileShareNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.S
 	if errno != 0 {
 		return errno
 	}
-	defer unix.Close(fd)
+	defer closeFD(fd)
 
 	var preSt syscall.Stat_t
 	if err := syscall.Fstat(fd, &preSt); err != nil {
@@ -250,7 +250,7 @@ func (n *fileShareNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.S
 		return fs.ToErrno(err)
 	}
 	out.FromStat(&st)
-	out.Attr.Mode = n.slot.maskMode(out.Attr.Mode, false)
+	out.Mode = n.slot.maskMode(out.Mode, false)
 	n.slot.idMap.applyAttr(&out.Attr)
 	return 0
 }
@@ -264,7 +264,7 @@ func (n *fileShareNode) Getxattr(ctx context.Context, attr string, dest []byte) 
 	if errno != 0 {
 		return 0, errno
 	}
-	defer unix.Close(fd)
+	defer closeFD(fd)
 	sz, err := unix.Getxattr(fmt.Sprintf("/proc/self/fd/%d", fd), attr, dest)
 	if err != nil {
 		return 0, fs.ToErrno(err)
@@ -278,7 +278,7 @@ func (n *fileShareNode) Listxattr(ctx context.Context, dest []byte) (uint32, sys
 	if errno != 0 {
 		return 0, errno
 	}
-	defer unix.Close(fd)
+	defer closeFD(fd)
 	return listFilteredXattrs(fd, dest)
 }
 
@@ -303,7 +303,7 @@ func (n *fileShareNode) Setxattr(ctx context.Context, attr string, data []byte, 
 	if errno != 0 {
 		return errno
 	}
-	defer unix.Close(fd)
+	defer closeFD(fd)
 	var st syscall.Stat_t
 	if err := syscall.Fstat(fd, &st); err != nil {
 		return fs.ToErrno(err)
@@ -335,7 +335,7 @@ func (n *fileShareNode) Removexattr(ctx context.Context, attr string) syscall.Er
 	if errno != 0 {
 		return errno
 	}
-	defer unix.Close(fd)
+	defer closeFD(fd)
 	var st syscall.Stat_t
 	if err := syscall.Fstat(fd, &st); err != nil {
 		return fs.ToErrno(err)
@@ -528,7 +528,7 @@ func (h *WorkspaceHub) validateAndPrepareSlot(cfg HubShareConfig) (*shareSlot, f
 		}
 		var st syscall.Stat_t
 		statErr := statAtNoFollow(fd, "", &st, &btime)
-		_ = unix.Close(fd)
+		closeFD(fd)
 		if statErr != nil {
 			pr.Close()
 			return nil, nil, syscall.Stat_t{}, syscall.Timespec{}, fmt.Errorf("stat file share %q: %w", resolvedHost, statErr)
@@ -559,7 +559,7 @@ func (h *WorkspaceHub) validateAndPrepareSlot(cfg HubShareConfig) (*shareSlot, f
 	slot := newShareSlotWithIDMap(slotID, guestName, resolvedHost, false, "", pr, h.hidden, cfg.ReadOnly, policy, h.idMap)
 	slot.initDev = uint64(st.Dev)
 	slot.initIno = st.Ino
-	node := buildRootFilteredNode(resolvedHost, pr, st, slot)
+	node := buildRootFilteredNode(pr, slot)
 	return slot, node, st, btime, nil
 }
 
@@ -629,15 +629,15 @@ func (h *WorkspaceHub) OnAdd(ctx context.Context) {
 			if err != nil {
 				delete(h.slots, name)
 				revocations.merge(slot.detachAll(syscall.ESTALE))
-				fmt.Fprintf(os.Stderr, "[vcsfuse] ERROR: open file share %q on mount: %v\n", name, err)
+				stderrf("[vcsfuse] ERROR: open file share %q on mount: %v\n", name, err)
 				continue
 			}
 			sErr := statAtNoFollow(fd, "", &st, &btime)
-			_ = unix.Close(fd)
+			closeFD(fd)
 			if sErr != nil || (st.Mode&syscall.S_IFMT) != syscall.S_IFREG || (!slot.isReadOnly() && st.Nlink != 1) {
 				delete(h.slots, name)
 				revocations.merge(slot.detachAll(syscall.ESTALE))
-				fmt.Fprintf(os.Stderr, "[vcsfuse] ERROR: invalid file share %q on mount\n", name)
+				stderrf("[vcsfuse] ERROR: invalid file share %q on mount\n", name)
 				continue
 			}
 			ops = &fileShareNode{slot: slot}
@@ -646,18 +646,18 @@ func (h *WorkspaceHub) OnAdd(ctx context.Context) {
 			if err != nil {
 				delete(h.slots, name)
 				revocations.merge(slot.detachAll(syscall.ESTALE))
-				fmt.Fprintf(os.Stderr, "[vcsfuse] ERROR: open directory share %q on mount: %v\n", name, err)
+				stderrf("[vcsfuse] ERROR: open directory share %q on mount: %v\n", name, err)
 				continue
 			}
 			sErr := statAtNoFollow(fd, "", &st, &btime)
-			_ = unix.Close(fd)
+			closeFD(fd)
 			if sErr != nil || (st.Mode&syscall.S_IFMT) != syscall.S_IFDIR {
 				delete(h.slots, name)
 				revocations.merge(slot.detachAll(syscall.ESTALE))
-				fmt.Fprintf(os.Stderr, "[vcsfuse] ERROR: invalid directory share %q on mount\n", name)
+				stderrf("[vcsfuse] ERROR: invalid directory share %q on mount\n", name)
 				continue
 			}
-			ops = buildRootFilteredNode(slot.hostPath, slot.root, st, slot)
+			ops = buildRootFilteredNode(slot.root, slot)
 		}
 		h.attachSlotInode(ctx, slot, ops, &st, &btime)
 	}
@@ -686,6 +686,7 @@ func (h *WorkspaceHub) addShare(cfg HubShareConfig) (HubShareStatus, error) {
 		return HubShareStatus{}, err
 	}
 	if notify {
+		// Kernel entry invalidation is best-effort after adding a live share.
 		_ = h.NotifyEntry(status.GuestName)
 	}
 	return status, nil
@@ -737,7 +738,7 @@ func (h *WorkspaceHub) setShare(name string, readOnly *bool, vcsPolicy *config.V
 		}
 		var st syscall.Stat_t
 		sErr := syscall.Fstat(fd, &st)
-		_ = unix.Close(fd)
+		closeFD(fd)
 		if sErr != nil {
 			slot.unlockRename()
 			h.mu.Unlock()
@@ -765,13 +766,14 @@ func (h *WorkspaceHub) setShare(name string, readOnly *bool, vcsPolicy *config.V
 			return HubShareStatus{}, openWritableHandlesError(name, openW)
 		}
 	} else if downgradingPolicy {
-		if nextPolicy == config.VCSMask {
+		switch nextPolicy {
+		case config.VCSMask:
 			if openW := slot.openWritableVCSCount(); openW > 0 && !force {
 				slot.unlockRename()
 				h.mu.Unlock()
 				return HubShareStatus{}, openWritableHandlesError(name, openW)
 			}
-		} else if nextPolicy == config.VCSAllow {
+		case config.VCSAllow:
 			if openW := slot.openWritableHookCount(); openW > 0 && !force {
 				slot.unlockRename()
 				h.mu.Unlock()
@@ -784,9 +786,10 @@ func (h *WorkspaceHub) setShare(name string, readOnly *bool, vcsPolicy *config.V
 	slot.setVCSPolicy(nextPolicy)
 	var revocations revocationBatch
 	if downgradingPolicy {
-		if nextPolicy == config.VCSMask {
+		switch nextPolicy {
+		case config.VCSMask:
 			revocations.merge(slot.detachVCSDescriptors(syscall.ESTALE))
-		} else if nextPolicy == config.VCSAllow {
+		case config.VCSAllow:
 			revocations.merge(slot.detachWritableHookFiles(syscall.EROFS))
 		}
 	}
@@ -811,6 +814,7 @@ func (h *WorkspaceHub) invalidateSlotKernelCache(slot *shareSlot) {
 		return
 	}
 	if h.mounted.Load() {
+		// Kernel entry invalidation is best-effort during policy updates.
 		_ = h.NotifyEntry(slot.guestName)
 	}
 	slot.inodeMu.RLock()
@@ -819,22 +823,33 @@ func (h *WorkspaceHub) invalidateSlotKernelCache(slot *shareSlot) {
 	if ch == nil {
 		return
 	}
+	// Kernel content invalidation is best-effort during policy updates.
 	_ = ch.NotifyContent(0, 0)
 	maskNow := slot.getVCSPolicy() == config.VCSMask
 	invalidateInodeSubtree(ch, slot.hidden, maskNow)
 	for _, vcsName := range defaultHiddenEntries() {
+		// Kernel entry invalidation is best-effort for masked VCS names.
 		_ = ch.NotifyEntry(vcsName)
 	}
 }
 
-func invalidateContentSubtree(ino *fs.Inode) {
+// invalidateDeletedSubtree notifies content and descendant dentry deletion
+// bottom-up before detaching children from an unmounted or masked subtree.
+func invalidateDeletedSubtree(ino *fs.Inode) {
 	if ino == nil {
 		return
 	}
-	_ = ino.NotifyContent(0, 0)
-	for _, child := range ino.Children() {
-		invalidateContentSubtree(child)
+	for childName, childIno := range ino.Children() {
+		if childIno != nil {
+			invalidateDeletedSubtree(childIno)
+			// Kernel dentry invalidation is best-effort during subtree detach.
+			_ = ino.NotifyDelete(childName, childIno)
+		}
+		// Kernel entry invalidation is best-effort during subtree detach.
+		_ = ino.NotifyEntry(childName)
 	}
+	// Kernel content invalidation is best-effort during subtree detach.
+	_ = ino.NotifyContent(0, 0)
 }
 
 func invalidateInodeSubtree(parent *fs.Inode, hidden map[string]struct{}, maskVCS bool) {
@@ -844,16 +859,20 @@ func invalidateInodeSubtree(parent *fs.Inode, hidden map[string]struct{}, maskVC
 	for childName, childIno := range parent.Children() {
 		if maskVCS && isHiddenEntry(childName, hidden) {
 			if childIno != nil {
-				invalidateContentSubtree(childIno)
+				invalidateDeletedSubtree(childIno)
 				childIno.RmAllChildren()
 				parent.RmChild(childName)
+				// Kernel dentry invalidation is best-effort after masking VCS entries.
 				_ = parent.NotifyDelete(childName, childIno)
 			}
+			// Kernel entry invalidation is best-effort after masking VCS entries.
 			_ = parent.NotifyEntry(childName)
 			continue
 		}
+		// Kernel entry invalidation is best-effort during policy updates.
 		_ = parent.NotifyEntry(childName)
 		if childIno != nil {
+			// Kernel content invalidation is best-effort during policy updates.
 			_ = childIno.NotifyContent(0, 0)
 			if childIno.IsDir() {
 				invalidateInodeSubtree(childIno, hidden, maskVCS)
@@ -880,9 +899,6 @@ func (h *WorkspaceHub) removeShare(name string, force bool) error {
 	ch := slot.inode
 	slot.inodeMu.RUnlock()
 	mounted := h.mounted.Load()
-	if mounted && ch != nil && h.GetChild(name) == ch {
-		h.RmChild(name)
-	}
 	revocations := slot.detachAll(syscall.ESTALE)
 	slot.unlockRename()
 	h.mu.Unlock()
@@ -891,10 +907,17 @@ func (h *WorkspaceHub) removeShare(name string, force bool) error {
 
 	if mounted {
 		if ch != nil {
-			invalidateContentSubtree(ch)
+			invalidateDeletedSubtree(ch)
 			ch.RmAllChildren()
+			h.mu.Lock()
+			if h.GetChild(name) == ch {
+				h.RmChild(name)
+			}
+			h.mu.Unlock()
+			// Kernel dentry invalidation is best-effort after share detach.
 			_ = h.NotifyDelete(name, ch)
 		}
+		// Kernel entry invalidation is best-effort after share detach.
 		_ = h.NotifyEntry(name)
 	}
 	return nil
@@ -946,7 +969,7 @@ func (h *WorkspaceHub) Lookup(ctx context.Context, name string, out *fuse.EntryO
 			return nil, fs.ToErrno(err)
 		}
 		err = statAtNoFollow(fd, "", &st, &btime)
-		_ = unix.Close(fd)
+		closeFD(fd)
 		if err != nil {
 			out.SetEntryTimeout(0)
 			return nil, fs.ToErrno(err)
@@ -962,15 +985,15 @@ func (h *WorkspaceHub) Lookup(ctx context.Context, name string, out *fuse.EntryO
 			return nil, fs.ToErrno(err)
 		}
 		err = statAtNoFollow(fd, "", &st, &btime)
-		_ = unix.Close(fd)
+		closeFD(fd)
 		if err != nil {
 			out.SetEntryTimeout(0)
 			return nil, fs.ToErrno(err)
 		}
 	}
 
-	out.Attr.FromStat(&st)
-	out.Attr.Mode = slot.maskMode(out.Attr.Mode, false)
+	out.FromStat(&st)
+	out.Mode = slot.maskMode(out.Mode, false)
 	slot.idMap.applyAttr(&out.Attr)
 	out.SetEntryTimeout(hubEntryTimeout)
 	out.SetAttrTimeout(hubEntryTimeout)
@@ -1008,7 +1031,7 @@ func (h *WorkspaceHub) Lookup(ctx context.Context, name string, out *fuse.EntryO
 	if slot.isFile {
 		ops = &fileShareNode{slot: slot}
 	} else {
-		ops = buildRootFilteredNode(slot.hostPath, slot.root, st, slot)
+		ops = buildRootFilteredNode(slot.root, slot)
 	}
 	return h.attachSlotInode(ctx, slot, ops, &st, &btime), 0
 }
@@ -1154,9 +1177,7 @@ func mountWorkspaceHubWithOptions(mntDir, sockPath string, initial []HubShareCon
 
 	server, err := fs.Mount(mntDir, hub, fuseOpts)
 	if err != nil {
-		if ln != nil {
-			_ = ln.Close()
-		}
+		closeIgnoreErr(ln)
 		hub.CloseAll()
 		return nil, nil, nil, fmt.Errorf("FUSE hub mount -> %q: %w", mntDir, err)
 	}
@@ -1201,11 +1222,11 @@ func listenVerifiedUnixSocket(sockPath string, hub *WorkspaceHub) (net.Listener,
 	if err != nil {
 		return nil, fmt.Errorf("listen on hub socket %q: %w", sockPath, err)
 	}
+	ul.SetUnlinkOnClose(true)
 	if err := os.Chmod(sockPath, 0o600); err != nil {
-		_ = ul.Close()
+		closeIgnoreErr(ul)
 		return nil, fmt.Errorf("chmod hub socket %q: %w", sockPath, err)
 	}
-	ul.SetUnlinkOnClose(true)
 
 	expectedUID := hub.euid
 	go serveHubControlSocket(ul, hub, expectedUID)
@@ -1244,19 +1265,23 @@ func serveHubControlSocket(ul *net.UnixListener, hub *WorkspaceHub, expectedUID 
 }
 
 func handleHubControlConn(conn *net.UnixConn, hub *WorkspaceHub, expectedUID uint32) {
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	defer closeIgnoreErr(conn)
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return
+	}
 
 	if err := verifyPeerUID(conn, expectedUID); err != nil {
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(conn, maxHubControlBytes+1))
 	if err != nil || len(raw) > maxHubControlBytes {
+		// Response write errors need no action when the client closes early.
 		_ = json.NewEncoder(conn).Encode(hubControlResponse{OK: false, Error: "invalid or oversized hub request"})
 		return
 	}
 	var req hubControlRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
+		// Response write errors need no action when the client closes early.
 		_ = json.NewEncoder(conn).Encode(hubControlResponse{OK: false, Error: "invalid JSON request"})
 		return
 	}
@@ -1294,6 +1319,7 @@ func handleHubControlConn(conn *net.UnixConn, hub *WorkspaceHub, expectedUID uin
 	default:
 		resp = hubControlResponse{OK: false, Error: fmt.Sprintf("unknown hub operation %q", req.Op)}
 	}
+	// Response write errors need no action when the client closes early.
 	_ = json.NewEncoder(conn).Encode(resp)
 }
 
@@ -1314,14 +1340,17 @@ func readBoundedRegularFileNoFollow(path string, maxBytes int64) ([]byte, error)
 		return nil, err
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	defer closeIgnoreErr(f)
 
-	info, err := f.Stat()
-	if err != nil {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
+	if (st.Mode & syscall.S_IFMT) != syscall.S_IFREG {
 		return nil, fmt.Errorf("refusing non-regular hub spec file %q", path)
+	}
+	if st.Uid != uint32(os.Geteuid()) {
+		return nil, fmt.Errorf("refusing hub spec file %q not owned by current user", path)
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
@@ -1351,7 +1380,7 @@ func decodeHubBootstrapSpec(mntDir, sockPath string, specFD int, specFile string
 		}
 		f := os.NewFile(uintptr(specFD), "hub-spec-fd")
 		raw, err := io.ReadAll(io.LimitReader(f, maxHubControlBytes+1))
-		_ = f.Close()
+		closeIgnoreErr(f)
 		if err != nil {
 			return hubBootstrapSpec{}, fmt.Errorf("read hub spec from fd %d: %w", specFD, err)
 		}
@@ -1400,9 +1429,7 @@ func runHubDaemonFromFlags(mntDir, sockPath string, specFD int, specFile string)
 		return err
 	}
 	defer func() {
-		if ln != nil {
-			_ = ln.Close()
-		}
+		closeIgnoreErr(ln)
 		hub.CloseAll()
 	}()
 
@@ -1411,9 +1438,8 @@ func runHubDaemonFromFlags(mntDir, sockPath string, specFD int, specFile string)
 	go func() {
 		select {
 		case <-sigCh:
-			if ln != nil {
-				_ = ln.Close()
-			}
+			closeIgnoreErr(ln)
+			// Signal-triggered unmount is best-effort during hub shutdown.
 			_ = server.Unmount()
 		case <-done:
 		}
@@ -1502,11 +1528,13 @@ func callHubSocketWithUIDAndTimeout(sockPath string, req hubControlRequest, expe
 	}
 	conn, ok := rawConn.(*net.UnixConn)
 	if !ok {
-		_ = rawConn.Close()
+		closeIgnoreErr(rawConn)
 		return hubControlResponse{}, fmt.Errorf("unexpected connection type for workspace hub socket %q", sockPath)
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	defer closeIgnoreErr(conn)
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return hubControlResponse{}, fmt.Errorf("set deadline on workspace hub socket %q: %w", sockPath, err)
+	}
 
 	if err := verifyPeerUID(conn, expectedUID); err != nil {
 		return hubControlResponse{}, err
@@ -1518,7 +1546,9 @@ func callHubSocketWithUIDAndTimeout(sockPath string, req hubControlRequest, expe
 	if _, err := conn.Write(payload); err != nil {
 		return hubControlResponse{}, err
 	}
-	_ = conn.CloseWrite()
+	if err := conn.CloseWrite(); err != nil {
+		return hubControlResponse{}, fmt.Errorf("close write side of workspace hub socket %q: %w", sockPath, err)
+	}
 
 	raw, err := io.ReadAll(io.LimitReader(conn, maxHubControlBytes+1))
 	if err != nil {

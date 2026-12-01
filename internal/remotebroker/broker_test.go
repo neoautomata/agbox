@@ -29,6 +29,15 @@ import (
 	"agbox/internal/remoteproto"
 )
 
+// closeIgnoreTestErr closes a test pipe, socket, or connection during cleanup.
+// The helper ignores close errors because teardown runs after test checks finish.
+func closeIgnoreTestErr(c io.Closer) {
+	if c != nil {
+		// Teardown ignores close errors after test assertions finish.
+		_ = c.Close()
+	}
+}
+
 // syncBuffer is a goroutine-safe bytes.Buffer with write notifications for deterministic prompt waiting.
 type syncBuffer struct {
 	mu     sync.Mutex
@@ -119,7 +128,7 @@ func newFakeBridgeSock(t *testing.T, dir string) *fakeBridgeSock {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(sockPath, 0o600); err != nil {
-		_ = ln.Close()
+		closeIgnoreTestErr(ln)
 		t.Fatal(err)
 	}
 	fb := &fakeBridgeSock{
@@ -144,7 +153,7 @@ func (fb *fakeBridgeSock) acceptLoop() {
 }
 
 func (fb *fakeBridgeSock) handleConn(conn *net.UnixConn) {
-	defer conn.Close()
+	defer closeIgnoreTestErr(conn)
 	typ, payload, _, err := remoteproto.ReadFrame(conn, 4096)
 	if err != nil || typ != "bridge" {
 		return
@@ -159,15 +168,19 @@ func (fb *fakeBridgeSock) handleConn(conn *net.UnixConn) {
 		st := fb.lastStatus
 		st.Attached = fb.conn != nil
 		fb.mu.Unlock()
-		_, _ = remoteproto.WriteFrame(conn, "status", st, 4096)
+		if _, err := remoteproto.WriteFrame(conn, "status", st, 4096); err != nil {
+			return
+		}
 	case "attach":
 		fb.mu.Lock()
 		if fb.closed || fb.conn != nil {
 			fb.mu.Unlock()
-			_, _ = remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
+			if _, err := remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
 				Op:    "attach_err",
 				Error: "already attached",
-			}, 4096)
+			}, 4096); err != nil {
+				return
+			}
 			return
 		}
 		fb.conn = conn
@@ -290,7 +303,7 @@ func (fb *fakeBridgeSock) dropBrokerConn() {
 	conn := fb.conn
 	fb.mu.Unlock()
 	if conn != nil {
-		_ = conn.Close()
+		closeIgnoreTestErr(conn)
 	}
 }
 
@@ -300,10 +313,11 @@ func (fb *fakeBridgeSock) Close() {
 	conn := fb.conn
 	fb.conn = nil
 	fb.mu.Unlock()
-	_ = fb.ln.Close()
+	closeIgnoreTestErr(fb.ln)
 	if conn != nil {
-		_ = conn.Close()
+		closeIgnoreTestErr(conn)
 	}
+	// Cleanup ignores remove errors when TempDir removes the socket first.
 	_ = os.Remove(fb.sockPath)
 }
 
@@ -338,21 +352,23 @@ func (p *tcpDropProxy) serve() {
 		}
 		server, err := net.Dial("tcp", p.target)
 		if err != nil {
-			_ = client.Close()
+			closeIgnoreTestErr(client)
 			continue
 		}
 		p.mu.Lock()
 		p.active = append(p.active, client, server)
 		p.mu.Unlock()
 		go func() {
+			// Proxy copy ignores I/O errors because tests deliberately drop active links.
 			_, _ = io.Copy(server, client)
-			_ = server.Close()
-			_ = client.Close()
+			closeIgnoreTestErr(server)
+			closeIgnoreTestErr(client)
 		}()
 		go func() {
+			// Proxy copy ignores I/O errors because tests deliberately drop active links.
 			_, _ = io.Copy(client, server)
-			_ = client.Close()
-			_ = server.Close()
+			closeIgnoreTestErr(client)
+			closeIgnoreTestErr(server)
 		}()
 	}
 }
@@ -363,12 +379,12 @@ func (p *tcpDropProxy) DropActive() {
 	p.active = nil
 	p.mu.Unlock()
 	for _, c := range conns {
-		_ = c.Close()
+		closeIgnoreTestErr(c)
 	}
 }
 
 func (p *tcpDropProxy) Close() {
-	_ = p.ln.Close()
+	closeIgnoreTestErr(p.ln)
 	p.DropActive()
 }
 
@@ -456,8 +472,9 @@ func startBrokerHarness(t *testing.T, opts harnessOpts) *brokerHarness {
 		cancel()
 		t.Fatal(err)
 	}
+	daemonDone := make(chan error, 1)
 	go func() {
-		_ = daemon.Serve(ctx)
+		daemonDone <- daemon.Serve(ctx)
 	}()
 
 	remoteAddr := addr.String()
@@ -509,8 +526,8 @@ func startBrokerHarness(t *testing.T, opts harnessOpts) *brokerHarness {
 	if err != nil {
 		cancel()
 		daemon.Close()
-		_ = inR.Close()
-		_ = inW.Close()
+		closeIgnoreTestErr(inR)
+		closeIgnoreTestErr(inW)
 		t.Fatal(err)
 	}
 
@@ -557,13 +574,19 @@ func startBrokerHarness(t *testing.T, opts harnessOpts) *brokerHarness {
 	}
 	t.Cleanup(func() {
 		cancel()
-		_ = inW.Close()
+		closeIgnoreTestErr(inW)
 		select {
-		case <-brokerDone:
+		case err := <-brokerDone:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("broker cleanup error: %v", err)
+			}
 		case <-time.After(3 * time.Second):
 		}
-		_ = inR.Close()
+		closeIgnoreTestErr(inR)
 		daemon.Close()
+		if err := <-daemonDone; err != nil {
+			t.Errorf("daemon Serve error: %v", err)
+		}
 	})
 	return h
 }
@@ -917,8 +940,10 @@ func TestPollReadLineEOFNoSpin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
-	_ = w.Close()
+	defer closeIgnoreTestErr(r)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	b := &Broker{wakeR: -1, wakeW: -1}
 	if err := b.initWakePipe(); err != nil {
@@ -982,11 +1007,11 @@ func TestPhase1GateAndSessionGrants(t *testing.T) {
 	var slowEditDone atomic.Bool
 
 	h := startBrokerHarness(t, harnessOpts{
-		askTimeout: 600 * time.Millisecond,
+		askTimeout: 1000 * time.Millisecond,
 		viewText: func(_ context.Context, text string) {
 			viewedText.Store(text)
 			// Sleep longer than AskTimeout to verify pager pauses the ask-timeout.
-			time.Sleep(680 * time.Millisecond)
+			time.Sleep(1100 * time.Millisecond)
 		},
 		editBytes: func(_ context.Context, prefix string, content []byte) ([]byte, error) {
 			switch prefix {
@@ -997,25 +1022,30 @@ func TestPhase1GateAndSessionGrants(t *testing.T) {
 				}
 				if n == 2 {
 					// NUL byte inside args must trigger validation retry.
-					var p editRequestPayload
-					_ = json.Unmarshal(content, &p)
-					p.Args = []string{"bad\x00arg"}
+					p := editRequestPayload{
+						Executable: "echo",
+						Args:       []string{"bad\x00arg"},
+					}
 					return json.Marshal(p)
 				}
 				if n == 3 {
 					// Policy deny rule ("rm") must trigger validation retry.
 					var p editRequestPayload
-					_ = json.Unmarshal(content, &p)
+					if err := json.Unmarshal(content, &p); err != nil {
+						return nil, err
+					}
 					p.Executable = "rm"
 					p.Args = []string{"-rf", "/"}
 					return json.Marshal(p)
 				}
 				if n == 4 {
 					// Valid edit with lower max_output_bytes and changed args.
-					time.Sleep(680 * time.Millisecond)
+					time.Sleep(1100 * time.Millisecond)
 					slowEditDone.Store(true)
 					var p editRequestPayload
-					_ = json.Unmarshal(content, &p)
+					if err := json.Unmarshal(content, &p); err != nil {
+						return nil, err
+					}
 					p.Executable = "echo"
 					p.Args = []string{"edited-ok"}
 					p.MaxOutputBytes = 4096
@@ -1129,7 +1159,12 @@ func TestPhase1GateAndSessionGrants(t *testing.T) {
 	})
 	off = h.stdout.waitFor(t, off, "oversize-trigger", 5*time.Second)
 	off = h.stdout.waitFor(t, off, "[v]iew-stdin", 5*time.Second)
-	promptSlice := h.stdout.String()[off-120:]
+	outSoFar := h.stdout.String()
+	choiceStart := strings.LastIndex(outSoFar[:off], "Choice (")
+	if choiceStart < 0 {
+		t.Fatalf("missing Choice line before [v]iew-stdin in %q", outSoFar[:off])
+	}
+	promptSlice := outSoFar[choiceStart:]
 	if strings.Contains(promptSlice, "[s]ession-exact") {
 		t.Fatalf("expected [s] hidden when stdin is non-empty, got %q", promptSlice)
 	}
@@ -1146,7 +1181,9 @@ func TestPhase1GateAndSessionGrants(t *testing.T) {
 		t.Fatalf("expected oversize stdin warning in stderr, got %q", h.stderr.String())
 	}
 	h.writeIn("d\n")
-	_ = h.waitResp(ch9)
+	if resp9 := h.waitResp(ch9); resp9.Status != remoteproto.StatusDenied {
+		t.Fatalf("expected denied response for ch9, got %#v", resp9)
+	}
 
 	// Valid [i] UTF-8 stdin edit succeeds and sends edited stdin to cat.
 	_, ch10 := h.submitAsync(remoteproto.GuestRequest{
@@ -1174,27 +1211,29 @@ func TestPhase1GateAndSessionGrants(t *testing.T) {
 		t.Fatalf("expected [s] hidden for interpreter python3, got %q", fullChoice)
 	}
 	h.writeIn("d\n")
-	_ = h.waitResp(ch11)
+	if resp11 := h.waitResp(ch11); resp11.Status != remoteproto.StatusDenied {
+		t.Fatalf("expected denied response for ch11, got %#v", resp11)
+	}
 
-	// Verify pre-editor wait time is not refunded (M7):
-	// AskTimeout is 600ms. Wait 350ms, press [v] (which pauses the timer),
-	// then wait at the returned prompt -> remaining budget is ~250ms, not refunded to 600ms.
+	// Verify pre-editor wait time is not refunded:
+	// AskTimeout is 1000ms. Wait 550ms, press [v] (which pauses the timer),
+	// then wait at the returned prompt -> remaining budget is ~450ms, not refunded to 1000ms.
 	_, ch12 := h.submitAsync(remoteproto.GuestRequest{
 		Executable: "cat",
 		StdinB64:   base64.StdEncoding.EncodeToString([]byte("budget-check")),
 	})
 	off = h.stdout.waitFor(t, off, "budget-check", 5*time.Second)
 	off = h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
-	time.Sleep(350 * time.Millisecond)
+	time.Sleep(550 * time.Millisecond)
 	h.writeIn("v\n")
-	off = h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
+	h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
 	startWait := time.Now()
 	resp12 := h.waitResp(ch12)
 	waited := time.Since(startWait)
 	if resp12.Status != remoteproto.StatusDenied {
 		t.Fatalf("expected timeout deny after non-refunded pre-pager wait, got %#v", resp12)
 	}
-	if waited > 520*time.Millisecond {
+	if waited > 850*time.Millisecond {
 		t.Fatalf("pre-pager wait appears to have been refunded (waited %v after pager)", waited)
 	}
 
@@ -1336,7 +1375,7 @@ func TestPhase2OutputReviewModes(t *testing.T) {
 	off = h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
 	h.writeIn("a\n")
 	off = h.stdout.waitFor(t, off, "PHASE 2: OUTPUT REVIEW", 5*time.Second)
-	off = h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
+	h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
 	resp7 := h.waitResp(ch7)
 	if resp7.Status != remoteproto.StatusDenied || resp7.OperatorNote != "" {
 		t.Fatalf("expected Phase 2 timeout uniform deny, got %#v", resp7)
@@ -1392,7 +1431,7 @@ func TestPhase2EditErrorsAndOversizeCap(t *testing.T) {
 	h.writeIn("r1\n")
 	wantOversize := fmt.Sprintf("[agbox-remote] Edit aborted: combined output exceeds %d bytes", remoteproto.MaxOutputBytes)
 	errOff = h.stderr.waitFor(t, errOff, wantOversize, 5*time.Second)
-	off = h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
+	h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
 	h.writeIn("a\n")
 	resp2 := h.waitResp(ch2)
 	if resp2.Status != remoteproto.StatusCompleted || decodeB64(t, resp2.StdoutB64) != "out1\n" || decodeB64(t, resp2.StderrB64) != "err1\n" {
@@ -1440,7 +1479,7 @@ func TestPhase1PolicyHotReloadTOCTOU(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, ch2 := h.submitAsync(remoteproto.GuestRequest{Executable: "echo", Args: []string{"toctou-deny"}})
-	off = h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
+	h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
 	denyPol := `{"version":1,"default_action":"ask","rules":[{"id":"deny-echo","action":"deny","executables":["echo"]}]}`
 	if err := os.WriteFile(h.polPath, []byte(denyPol), 0o600); err != nil {
 		t.Fatal(err)
@@ -1503,7 +1542,10 @@ func TestCLIRedactPatternIndependentOfPolicy(t *testing.T) {
 	// Re-enable policy auto_redact with 60 policy + 60 CLI = 120 patterns (>100): both must apply without dropping patterns!
 	enabledTrue := true
 	pol.AutoRedact.Enabled = &enabledTrue
-	polBytes, _ = json.Marshal(pol)
+	polBytes, err = json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(h.polPath, polBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1558,7 +1600,7 @@ func TestMidFlightTCPDropResumeAndAuditAbort(t *testing.T) {
 	}
 
 	// Wait for automatic RESUME reconnect without re-pairing.
-	off = h.stdout.waitFor(t, off, "Reconnected to remote daemon cleanly.", 5*time.Second)
+	h.stdout.waitFor(t, off, "Reconnected to remote daemon cleanly.", 5*time.Second)
 
 	// Verify subsequent command succeeds over resumed connection (connSeq=2).
 	slot2, ch2 := h.submitAsync(remoteproto.GuestRequest{Executable: "echo", Args: []string{"after-resume"}})
@@ -1595,6 +1637,7 @@ func TestCancelQueuedActivePhase1ActiveExecAndSandboxDisconnect(t *testing.T) {
 	slotA, chA := h.submitAsync(remoteproto.GuestRequest{Executable: "echo", Args: []string{"first-active"}})
 	off = h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
 
+	// Discard response channel because cancel purges the queued slot.
 	slotB, _ := h.submitAsync(remoteproto.GuestRequest{Executable: "echo", Args: []string{"second-queued"}})
 	// Cancel queued request B while A is active.
 	h.bridge.cancel(t, slotB)
@@ -1631,15 +1674,17 @@ func TestCancelQueuedActivePhase1ActiveExecAndSandboxDisconnect(t *testing.T) {
 	}
 
 	// 4. Sandbox disconnect cancels active Phase 1 request AND purges queued requests.
-	_, _ = h.submitAsync(remoteproto.GuestRequest{Executable: "echo", Args: []string{"active-on-disconnect"}})
+	h.submitAsync(remoteproto.GuestRequest{Executable: "echo", Args: []string{"active-on-disconnect"}})
 	off = h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
-	_, _ = h.submitAsync(remoteproto.GuestRequest{Executable: "echo", Args: []string{"queued-on-disconnect"}})
+	beforeDisconnect := off
+	h.submitAsync(remoteproto.GuestRequest{Executable: "echo", Args: []string{"queued-on-disconnect"}})
 	h.bridge.dropBrokerConn()
 	// Broker logs disconnect, cancels active Phase 1, re-attaches, and returns to Idle cleanly without prompting for queued item.
 	h.bridge.waitAttached(t, 5*time.Second)
 	off = h.stdout.waitFor(t, off, "Idle (sandbox=agbox-sb1", 5*time.Second)
-	if strings.Contains(h.stdout.String()[off-200:], "queued-on-disconnect") {
-		t.Fatalf("expected queued request to be purged on sandbox disconnect")
+	afterDisconnect := h.stdout.String()[beforeDisconnect:off]
+	if strings.Contains(afterDisconnect, "queued-on-disconnect") {
+		t.Fatalf("expected queued request to be purged on sandbox disconnect, got %q", afterDisconnect)
 	}
 
 	h.quit()
@@ -1682,8 +1727,8 @@ func TestIdleMenuSwitchSandboxesAndDynamicAttach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = daemon.Serve(ctx) }()
-	defer daemon.Close()
+	daemonDone := make(chan error, 1)
+	go func() { daemonDone <- daemon.Serve(ctx) }()
 
 	// Start with 0 sandboxes, then reveal 2 sandboxes (one ephemeral) to test dynamic wait + auto-select prompt + [w] switching!
 	var candMu sync.Mutex
@@ -1691,6 +1736,8 @@ func TestIdleMenuSwitchSandboxesAndDynamicAttach(t *testing.T) {
 
 	inR, inW, err := os.Pipe()
 	if err != nil {
+		cancel()
+		daemon.Close()
 		t.Fatal(err)
 	}
 
@@ -1713,21 +1760,37 @@ func TestIdleMenuSwitchSandboxesAndDynamicAttach(t *testing.T) {
 		},
 	})
 	if err != nil {
-		_ = inR.Close()
-		_ = inW.Close()
+		cancel()
+		daemon.Close()
+		closeIgnoreTestErr(inR)
+		closeIgnoreTestErr(inW)
 		t.Fatal(err)
 	}
 	brokerDone := make(chan error, 1)
 	go func() { brokerDone <- broker.Run(ctx) }()
 	t.Cleanup(func() {
 		cancel()
-		_ = inW.Close()
+		closeIgnoreTestErr(inW)
 		select {
-		case <-brokerDone:
+		case err := <-brokerDone:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("broker cleanup error: %v", err)
+			}
 		case <-time.After(3 * time.Second):
 		}
-		_ = inR.Close()
+		closeIgnoreTestErr(inR)
+		daemon.Close()
+		if err := <-daemonDone; err != nil {
+			t.Errorf("daemon Serve error: %v", err)
+		}
 	})
+
+	writeIn := func(s string) {
+		t.Helper()
+		if _, err := inW.WriteString(s); err != nil {
+			t.Fatalf("write stdin %q: %v", s, err)
+		}
+	}
 
 	// Wait for 0-sandbox wait message.
 	off := bOut.waitFor(t, 0, "Waiting for a sandbox with remote bridge", 5*time.Second)
@@ -1741,21 +1804,21 @@ func TestIdleMenuSwitchSandboxesAndDynamicAttach(t *testing.T) {
 	candMu.Unlock()
 
 	off = bOut.waitFor(t, off, "Select sandbox [1..2] or [q]uit:", 5*time.Second)
-	_, _ = inW.WriteString("1\n")
+	writeIn("1\n")
 	fb1.waitAttached(t, 5*time.Second)
 	off = bOut.waitFor(t, off, "Idle (sandbox=agbox-alpha", 5*time.Second)
 
 	// Idle [t] toggles output review ON and back OFF.
-	_, _ = inW.WriteString("t\n")
+	writeIn("t\n")
 	off = bOut.waitFor(t, off, "output-review=ON", 5*time.Second)
-	_, _ = inW.WriteString("t\n")
+	writeIn("t\n")
 	off = bOut.waitFor(t, off, "output-review=OFF", 5*time.Second)
 
 	// Record one exact session grant on agbox-alpha, then inspect and clear it with [c].
 	slot1 := fmt.Sprintf("%032x", 1)
 	ch1 := fb1.submit(t, slot1, remoteproto.GuestRequest{Executable: "echo", Args: []string{"grant-me"}})
 	off = bOut.waitFor(t, off, "Choice (", 5*time.Second)
-	_, _ = inW.WriteString("s\n")
+	writeIn("s\n")
 	select {
 	case <-ch1:
 	case <-time.After(5 * time.Second):
@@ -1763,33 +1826,33 @@ func TestIdleMenuSwitchSandboxesAndDynamicAttach(t *testing.T) {
 	}
 	off = bOut.waitFor(t, off, "session-grants=1", 5*time.Second)
 
-	_, _ = inW.WriteString("c\n")
+	writeIn("c\n")
 	off = bOut.waitFor(t, off, "Clear all session approvals? [y/N]:", 5*time.Second)
-	_, _ = inW.WriteString("y\n")
+	writeIn("y\n")
 	off = bOut.waitFor(t, off, "session-grants=0", 5*time.Second)
 
 	// Switch [w] from agbox-alpha -> agbox-run-99999 -> agbox-alpha -> agbox-run-99999
-	// to confirm no leaked readBridgeLoop watcher steals switch events (H7).
-	_, _ = inW.WriteString("w\n")
+	// to confirm no leaked readBridgeLoop watcher steals switch events.
+	writeIn("w\n")
 	off = bOut.waitFor(t, off, "Select sandbox [1..N]", 5*time.Second)
-	_, _ = inW.WriteString("2\n")
+	writeIn("2\n")
 	fb2.waitAttached(t, 5*time.Second)
 	off = bOut.waitFor(t, off, "Idle (sandbox=agbox-run-99999", 5*time.Second)
 
-	_, _ = inW.WriteString("w\n")
+	writeIn("w\n")
 	off = bOut.waitFor(t, off, "Select sandbox [1..N]", 5*time.Second)
-	_, _ = inW.WriteString("1\n")
+	writeIn("1\n")
 	fb1.waitAttached(t, 5*time.Second)
 	off = bOut.waitFor(t, off, "Idle (sandbox=agbox-alpha", 5*time.Second)
 
-	_, _ = inW.WriteString("w\n")
+	writeIn("w\n")
 	off = bOut.waitFor(t, off, "Select sandbox [1..N]", 5*time.Second)
-	_, _ = inW.WriteString("2\n")
+	writeIn("2\n")
 	fb2.waitAttached(t, 5*time.Second)
 	off = bOut.waitFor(t, off, "Idle (sandbox=agbox-run-99999", 5*time.Second)
 
-	// Now ephemeral sandbox agbox-run-99999 exits! Remove it from candidate list and drop its conn.
-	// Broker must clear targetSB (CLI-M6) and auto-attach to remaining agbox-alpha!
+	// Now ephemeral sandbox agbox-run-99999 exits. Remove it from candidate list and drop its conn.
+	// Broker must clear targetSB and auto-attach to remaining agbox-alpha.
 	candMu.Lock()
 	cands = []SandboxCandidate{
 		{Name: "agbox-alpha", SockPath: fb1.sockPath, HasBridge: true, IsRunning: true},
@@ -1798,9 +1861,9 @@ func TestIdleMenuSwitchSandboxesAndDynamicAttach(t *testing.T) {
 	fb2.dropBrokerConn()
 
 	fb1.waitAttached(t, 5*time.Second)
-	off = bOut.waitFor(t, off, "Idle (sandbox=agbox-alpha", 5*time.Second)
+	bOut.waitFor(t, off, "Idle (sandbox=agbox-alpha", 5*time.Second)
 
-	_, _ = inW.WriteString("q\n")
+	writeIn("q\n")
 	select {
 	case err := <-brokerDone:
 		if err != nil {
@@ -1814,7 +1877,7 @@ func TestIdleMenuSwitchSandboxesAndDynamicAttach(t *testing.T) {
 
 func TestRemotePairRejectAbortsImmediatelyAndHelloSanitizeAndFrameBye(t *testing.T) {
 	t.Parallel()
-	// Part 1 (M2): Remote sends PAIR_REJECT while local confirmPairing is blocked -> aborts at once.
+	// Part 1: Remote sends PAIR_REJECT while local confirmPairing is blocked -> aborts at once.
 	t.Run("peer_pair_reject_aborts_prompt", func(t *testing.T) {
 		srvID, err := remoteproto.GenerateEphemeralIdentity("test-remote")
 		if err != nil {
@@ -1824,42 +1887,68 @@ func TestRemotePairRejectAbortsImmediatelyAndHelloSanitizeAndFrameBye(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer ln.Close()
+		defer closeIgnoreTestErr(ln)
 
+		srvErrCh := make(chan error, 1)
 		go func() {
 			raw, err := ln.Accept()
 			if err != nil {
+				srvErrCh <- err
 				return
 			}
-			defer raw.Close()
+			defer closeIgnoreTestErr(raw)
 			tc := tls.Server(raw, remoteproto.ServerTLSConfig(srvID, func() ([32]byte, bool) { return [32]byte{}, false }))
 			if err := tc.Handshake(); err != nil {
+				srvErrCh <- err
 				return
 			}
-			_, _ = remoteproto.WriteFrame(tc, remoteproto.FrameHello, remoteproto.HelloPayload{
+			if _, err := remoteproto.WriteFrame(tc, remoteproto.FrameHello, remoteproto.HelloPayload{
 				ProtoVer:   remoteproto.ProtocolVersion,
 				Role:       "remote",
 				User:       "u",
 				Host:       "h",
 				DefaultCWD: "/tmp",
-			}, remoteproto.PreAuthMaxFrameBytes)
-			_, _, _, _ = remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes) // Hello_H
-			_, _, _, _ = remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes) // Commit_H
-			nonceR, _ := remoteproto.RandomBytes32()
-			_, _ = remoteproto.WriteFrame(tc, remoteproto.FrameNonce, remoteproto.NoncePayload{
+			}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
+			if _, _, _, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
+			if _, _, _, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
+			nonceR, err := remoteproto.RandomBytes32()
+			if err != nil {
+				srvErrCh <- err
+				return
+			}
+			if _, err := remoteproto.WriteFrame(tc, remoteproto.FrameNonce, remoteproto.NoncePayload{
 				NonceHex: hex.EncodeToString(nonceR[:]),
-			}, remoteproto.PreAuthMaxFrameBytes)
-			_, _, _, _ = remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes) // Reveal_H
+			}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
+			if _, _, _, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
 			// Reject immediately while broker prompt is waiting!
-			_, _ = remoteproto.WriteFrame(tc, remoteproto.FramePairReject, remoteproto.PairDecisionPayload{Reason: "operator rejected"}, remoteproto.PreAuthMaxFrameBytes)
+			if _, err := remoteproto.WriteFrame(tc, remoteproto.FramePairReject, remoteproto.PairDecisionPayload{Reason: "operator rejected"}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
+			srvErrCh <- nil
 		}()
 
 		inR, inW, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer inR.Close()
-		defer inW.Close()
+		defer closeIgnoreTestErr(inR)
+		defer closeIgnoreTestErr(inW)
 
 		b, err := New(Config{
 			RemoteAddr: ln.Addr().String(),
@@ -1881,9 +1970,12 @@ func TestRemotePairRejectAbortsImmediatelyAndHelloSanitizeAndFrameBye(t *testing
 		if elapsed > 2*time.Second {
 			t.Fatalf("expected prompt to abort immediately on remote PAIR_REJECT, took %v", elapsed)
 		}
+		if sErr := <-srvErrCh; sErr != nil {
+			t.Fatalf("fake remote error: %v", sErr)
+		}
 	})
 
-	// Part 2 (CLI-H1 + L5): Hello_R ANSI escape sanitization in DialAttach + FrameBye triggers clean exit.
+	// Part 2: Hello_R ANSI escape sanitization in DialAttach + FrameBye triggers clean exit.
 	t.Run("hello_sanitize_and_frame_bye_clean_exit", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		fb := newFakeBridgeSock(t, tmpDir)
@@ -1895,46 +1987,78 @@ func TestRemotePairRejectAbortsImmediatelyAndHelloSanitizeAndFrameBye(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer ln.Close()
+		defer closeIgnoreTestErr(ln)
 
 		sendByeCh := make(chan struct{})
+		srvErrCh := make(chan error, 1)
 		go func() {
 			raw, err := ln.Accept()
 			if err != nil {
+				srvErrCh <- err
 				return
 			}
-			defer raw.Close()
+			defer closeIgnoreTestErr(raw)
 			tc := tls.Server(raw, remoteproto.ServerTLSConfig(srvID, func() ([32]byte, bool) { return [32]byte{}, false }))
 			if err := tc.Handshake(); err != nil {
+				srvErrCh <- err
 				return
 			}
-			_, _ = remoteproto.WriteFrame(tc, remoteproto.FrameHello, remoteproto.HelloPayload{
+			if _, err := remoteproto.WriteFrame(tc, remoteproto.FrameHello, remoteproto.HelloPayload{
 				ProtoVer:   remoteproto.ProtocolVersion,
 				Role:       "remote",
 				User:       "evil\x1b[31muser",
 				Host:       "bad\x07host\u202e",
 				DefaultCWD: "/tmp",
-			}, remoteproto.PreAuthMaxFrameBytes)
-			_, _, _, _ = remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes) // Hello_H
-			_, _, _, _ = remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes) // Commit_H
-			nonceR, _ := remoteproto.RandomBytes32()
-			_, _ = remoteproto.WriteFrame(tc, remoteproto.FrameNonce, remoteproto.NoncePayload{
+			}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
+			if _, _, _, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
+			if _, _, _, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
+			nonceR, err := remoteproto.RandomBytes32()
+			if err != nil {
+				srvErrCh <- err
+				return
+			}
+			if _, err := remoteproto.WriteFrame(tc, remoteproto.FrameNonce, remoteproto.NoncePayload{
 				NonceHex: hex.EncodeToString(nonceR[:]),
-			}, remoteproto.PreAuthMaxFrameBytes)
-			_, _, _, _ = remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes) // Reveal_H
-			_, _ = remoteproto.WriteFrame(tc, remoteproto.FramePairAck, remoteproto.PairDecisionPayload{}, remoteproto.PreAuthMaxFrameBytes)
-			_, _, _, _ = remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes) // PairAck_H
+			}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
+			if _, _, _, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
+			if _, err := remoteproto.WriteFrame(tc, remoteproto.FramePairAck, remoteproto.PairDecisionPayload{}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
+			if _, _, _, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
 
 			<-sendByeCh
-			_, _ = remoteproto.WriteFrame(tc, remoteproto.FrameBye, nil, remoteproto.PostAuthMaxFrameBytes)
+			if _, err := remoteproto.WriteFrame(tc, remoteproto.FrameBye, nil, remoteproto.PostAuthMaxFrameBytes); err != nil {
+				srvErrCh <- err
+				return
+			}
+			srvErrCh <- nil
 		}()
 
 		inR, inW, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer inR.Close()
-		defer inW.Close()
+		defer closeIgnoreTestErr(inR)
+		defer closeIgnoreTestErr(inW)
 
 		bOut := newSyncBuffer()
 		b, err := New(Config{
@@ -1982,6 +2106,9 @@ func TestRemotePairRejectAbortsImmediatelyAndHelloSanitizeAndFrameBye(t *testing
 		case <-time.After(3 * time.Second):
 			t.Fatalf("broker did not exit cleanly after remote FrameBye\nstdout:\n%s", bOut.String())
 		}
+		if sErr := <-srvErrCh; sErr != nil {
+			t.Fatalf("fake remote error: %v", sErr)
+		}
 		if strings.Contains(bOut.String(), "Attempting reconnect") {
 			t.Fatalf("broker attempted reconnect after clean remote FrameBye:\n%s", bOut.String())
 		}
@@ -2025,7 +2152,11 @@ func TestEndToEndLoopbackWithFUSEBridge(t *testing.T) {
 	if err := bridge.Mount(); err != nil {
 		t.Skipf("FUSE mount unavailable: %v", err)
 	}
-	defer bridge.Close()
+	defer func() {
+		if err := bridge.Close(); err != nil {
+			t.Errorf("close bridge: %v", err)
+		}
+	}()
 
 	// 1. Before broker attaches, agbox-remote returns uniform exit 126.
 	var cOut, cErr bytes.Buffer
@@ -2040,7 +2171,6 @@ func TestEndToEndLoopbackWithFUSEBridge(t *testing.T) {
 
 	// 2. Start remote daemon on 127.0.0.1:0.
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
 	var dOut, dErr bytes.Buffer
 	sasRemoteCh := make(chan string, 1)
@@ -2056,24 +2186,33 @@ func TestEndToEndLoopbackWithFUSEBridge(t *testing.T) {
 		},
 	})
 	if err != nil {
+		cancel()
 		t.Fatal(err)
 	}
 	addr, err := daemon.Listen()
 	if err != nil {
+		cancel()
 		t.Fatal(err)
 	}
+	daemonDone := make(chan error, 1)
 	go func() {
-		_ = daemon.Serve(ctx)
+		daemonDone <- daemon.Serve(ctx)
 	}()
-	defer daemon.Close()
+	defer func() {
+		cancel()
+		daemon.Close()
+		if err := <-daemonDone; err != nil {
+			t.Errorf("daemon Serve error: %v", err)
+		}
+	}()
 
 	// 3. Start host broker connected to daemon + FUSE bridge.
 	brokerInR, brokerInW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer brokerInR.Close()
-	defer brokerInW.Close()
+	defer closeIgnoreTestErr(brokerInR)
+	defer closeIgnoreTestErr(brokerInW)
 
 	bOut := newSyncBuffer()
 	bErr := newSyncBuffer()
@@ -2109,9 +2248,22 @@ func TestEndToEndLoopbackWithFUSEBridge(t *testing.T) {
 		brokerDone <- broker.Run(ctx)
 	}()
 
-	// Verify SAS matches identically on both sides.
-	sasH := <-sasHostCh
-	sasR := <-sasRemoteCh
+	// Verify SAS matches identically on both sides with timeout and brokerDone select.
+	var sasH, sasR string
+	select {
+	case sasH = <-sasHostCh:
+	case err := <-brokerDone:
+		t.Fatalf("broker exited before host SAS: %v\nstdout:\n%s\nstderr:\n%s", err, bOut.String(), bErr.String())
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for host SAS\nstdout:\n%s\nstderr:\n%s", bOut.String(), bErr.String())
+	}
+	select {
+	case sasR = <-sasRemoteCh:
+	case err := <-brokerDone:
+		t.Fatalf("broker exited before remote SAS: %v\nstdout:\n%s\nstderr:\n%s", err, bOut.String(), bErr.String())
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for remote SAS\nstdout:\n%s\nstderr:\n%s", bOut.String(), bErr.String())
+	}
 	if sasH != sasR || len(sasH) != 14 {
 		t.Fatalf("SAS mismatch: host=%q remote=%q", sasH, sasR)
 	}
@@ -2195,7 +2347,9 @@ func TestEndToEndLoopbackWithFUSEBridge(t *testing.T) {
 	}
 
 	// Clean quit with [q].
-	_, _ = brokerInW.WriteString("q\n")
+	if _, err := brokerInW.WriteString("q\n"); err != nil {
+		t.Fatalf("write quit: %v", err)
+	}
 	select {
 	case err := <-brokerDone:
 		if err != nil {
@@ -2204,5 +2358,648 @@ func TestEndToEndLoopbackWithFUSEBridge(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		cancel()
 		t.Fatal("broker did not exit cleanly on [q]")
+	}
+}
+
+func TestEvaluateAndFormatPolicyTestAndSuspendSignals(t *testing.T) {
+	t.Parallel()
+	pol, _, err := remotepolicy.Parse([]byte(`{
+		"version": 1,
+		"default_action": "ask",
+		"rules": [
+			{"id": "allow-uname", "description": "Read host kernel", "action": "allow", "executables": ["uname"], "args": {"exact": ["-a"]}},
+			{"id": "deny-rm", "description": "Block deletes", "action": "deny", "executables": ["rm"], "args": {"allow_any_args": true}}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("parse policy: %v", err)
+	}
+
+	decAllow, txtAllow := EvaluateAndFormatPolicyTest(pol, remotepolicy.EvalInput{
+		Executable: "uname",
+		Args:       []string{"-a"},
+		DefaultCWD: "/tmp",
+	})
+	if decAllow.Action != remotepolicy.ActionAllow {
+		t.Fatalf("expected allow decision, got %+v", decAllow)
+	}
+	for _, want := range []string{"action:        allow", "rule_id:       allow-uname", "description:   Read host kernel", "output_review:", "max_output:", "max_timeout:"} {
+		if !strings.Contains(txtAllow, want) {
+			t.Errorf("EvaluateAndFormatPolicyTest(allow) missing %q:\n%s", want, txtAllow)
+		}
+	}
+
+	decDeny, txtDeny := EvaluateAndFormatPolicyTest(pol, remotepolicy.EvalInput{
+		Executable: "rm",
+		Args:       []string{"-rf", "/"},
+		DefaultCWD: "/tmp",
+	})
+	if decDeny.Action != remotepolicy.ActionDeny || !strings.Contains(txtDeny, "rule_id:       deny-rm") {
+		t.Fatalf("unexpected deny test output: dec=%+v\n%s", decDeny, txtDeny)
+	}
+
+	decDefault, txtDefault := EvaluateAndFormatPolicyTest(pol, remotepolicy.EvalInput{
+		Executable: "echo",
+		Args:       []string{"hi"},
+		DefaultCWD: "/tmp",
+	})
+	if decDefault.Action != remotepolicy.ActionAsk || strings.Contains(txtDefault, "rule_id:") {
+		t.Fatalf("unexpected default ask output: dec=%+v\n%s", decDefault, txtDefault)
+	}
+
+	// suspendSignals pauses SIGINT handling and restores it when the returned callback runs.
+	b := &Broker{}
+	if b.sigPaused.Load() {
+		t.Fatal("expected sigPaused initially false")
+	}
+	resume := b.suspendSignals()
+	if !b.sigPaused.Load() {
+		t.Fatal("expected sigPaused true while suspended")
+	}
+	resume()
+	if b.sigPaused.Load() {
+		t.Fatal("expected sigPaused false after resume")
+	}
+}
+
+func TestNonFileReaderPersistentChannelAndCancel(t *testing.T) {
+	t.Parallel()
+
+	// 1. strings.Reader: read lines sequentially, EOF without trailing newline, then io.EOF.
+	b1 := &Broker{
+		cfg:   Config{Stdin: strings.NewReader("first\nsecond")},
+		wakeR: -1,
+		wakeW: -1,
+	}
+	line1, woke1, err := b1.readIdleOrWake(context.Background())
+	if err != nil || woke1 || line1 != "first" {
+		t.Fatalf("readIdleOrWake(1) = (%q, %v, %v), want (\"first\", false, nil)", line1, woke1, err)
+	}
+	line2, err := b1.readLinePoll(context.Background())
+	if err != nil || line2 != "second" {
+		t.Fatalf("readLinePoll(2) = (%q, %v), want (\"second\", nil)", line2, err)
+	}
+	_, err = b1.readLinePoll(context.Background())
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("readLinePoll(3) err = %v, want io.EOF", err)
+	}
+
+	// 2. io.Pipe: wake on queued log, cancel flag aborts without leaking reader goroutines, then read next line.
+	pr, pw := io.Pipe()
+	defer closeIgnoreTestErr(pr)
+	defer closeIgnoreTestErr(pw)
+
+	b2 := &Broker{
+		cfg:   Config{Stdin: pr},
+		wakeR: -1,
+		wakeW: -1,
+	}
+	// Pending log causes readIdleOrWake to wake immediately without consuming stdin.
+	b2.queueLog("hello")
+	_, woke, err := b2.readIdleOrWake(context.Background())
+	if err != nil || !woke {
+		t.Fatalf("expected immediate wake with pending log, got woke=%v err=%v", woke, err)
+	}
+	b2.logMu.Lock()
+	b2.logBuf = nil
+	b2.logMu.Unlock()
+
+	// Canceled flag aborts readLinePollCancel cleanly.
+	var cancelFlag atomic.Bool
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		cancelFlag.Store(true)
+	}()
+	if _, err := b2.readLinePollCancel(context.Background(), &cancelFlag); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from cancel flag, got %v", err)
+	}
+
+	// Context timeout aborts readLinePollCancel cleanly.
+	tCtx, tCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer tCancel()
+	if _, err := b2.readLinePollCancel(tCtx, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+
+	// Writing a line after repeated wakes/cancels delivers it cleanly via the same single reader goroutine.
+	writeErrCh := make(chan error, 1)
+	go func() {
+		_, wErr := pw.Write([]byte("after-wake\n"))
+		writeErrCh <- wErr
+	}()
+	gotLine, err := b2.readLinePoll(context.Background())
+	if err != nil || gotLine != "after-wake" {
+		t.Fatalf("readLinePoll(after wake) = (%q, %v), want (\"after-wake\", nil)", gotLine, err)
+	}
+	if wErr := <-writeErrCh; wErr != nil {
+		t.Fatalf("pipe write failed: %v", wErr)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b2.readLinePoll(context.Background()); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF after pipe close, got %v", err)
+	}
+}
+
+func TestBrokerNewValidationErrorsAndConfirmPairing(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+
+	// Broker.New validation error cases.
+	badCases := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"empty_addr", Config{RemoteAddr: "  ", NoPolicy: true}, "must not be empty"},
+		{"invalid_addr", Config{RemoteAddr: "no-port", NoPolicy: true}, "invalid remote address"},
+		{"max_output_exceeded", Config{RemoteAddr: "127.0.0.1:9999", MaxOutputBytes: remoteproto.MaxOutputBytes + 1, NoPolicy: true}, "--max-output"},
+		{"bad_redact_pattern", Config{RemoteAddr: "127.0.0.1:9999", ExtraRedactPatterns: []string{"[unclosed"}, NoPolicy: true}, "--redact-pattern"},
+		{"missing_policy_file", Config{RemoteAddr: "127.0.0.1:9999", PolicyPath: filepath.Join(tmpDir, "nope.json")}, "load policy"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := New(tc.cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("New(%s) = err %v, want %q", tc.name, err, tc.want)
+			}
+		})
+	}
+
+	// Symlinked audit log fails New.
+	symAudit := filepath.Join(tmpDir, "sym-audit.jsonl")
+	if err := os.Symlink(filepath.Join(tmpDir, "target.jsonl"), symAudit); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(Config{RemoteAddr: "127.0.0.1:9999", AuditLogPath: symAudit, NoPolicy: true}); err == nil {
+		t.Fatal("expected New to reject symlinked audit log path")
+	}
+
+	// confirmPairing interactive "y\n" and "n\n" with uid=0 root warning.
+	t.Run("confirm_yes_root_warning", func(t *testing.T) {
+		var outBuf, errBuf bytes.Buffer
+		b := &Broker{
+			cfg:   Config{Stdin: strings.NewReader("y\n"), Stdout: &outBuf, Stderr: &errBuf},
+			wakeR: -1,
+			wakeW: -1,
+		}
+		ok, err := b.confirmPairing(context.Background(), "10.0.0.5:4000", remoteproto.HelloPayload{
+			User:       "root",
+			Host:       "prod",
+			UID:        0,
+			OSArch:     "linux/amd64",
+			DefaultCWD: "/root",
+		}, "ABCD-EFGH-JKMN")
+		if err != nil || !ok {
+			t.Fatalf("confirmPairing(y) = (%v, %v), want (true, nil)", ok, err)
+		}
+		if !strings.Contains(errBuf.String(), "RUNNING AS ROOT (uid=0)") {
+			t.Errorf("expected root warning on stderr, got %q", errBuf.String())
+		}
+		if !strings.Contains(outBuf.String(), "ABCD-EFGH-JKMN") {
+			t.Errorf("expected SAS in stdout, got %q", outBuf.String())
+		}
+	})
+
+	t.Run("confirm_no", func(t *testing.T) {
+		var outBuf, errBuf bytes.Buffer
+		b := &Broker{
+			cfg:   Config{Stdin: strings.NewReader("n\n"), Stdout: &outBuf, Stderr: &errBuf},
+			wakeR: -1,
+			wakeW: -1,
+		}
+		ok, err := b.confirmPairing(context.Background(), "10.0.0.5:4000", remoteproto.HelloPayload{
+			User:       "dev",
+			Host:       "box",
+			UID:        1000,
+			OSArch:     "linux/amd64",
+			DefaultCWD: "/home/dev",
+		}, "WXYZ-1234-5678")
+		if err != nil || ok {
+			t.Fatalf("confirmPairing(n) = (%v, %v), want (false, nil)", ok, err)
+		}
+		if errBuf.Len() != 0 {
+			t.Errorf("unexpected root warning for uid=1000: %q", errBuf.String())
+		}
+	})
+}
+
+func TestPhase2StderrOnlyEditIdleMenuEdgesAndPhase1EditAbort(t *testing.T) {
+	t.Parallel()
+	var editStep atomic.Int32
+	h := startBrokerHarness(t, harnessOpts{
+		outputReview: true,
+		askTimeout:   3 * time.Second,
+		editBytes: func(_ context.Context, prefix string, content []byte) ([]byte, error) {
+			if prefix == "stderr" {
+				return []byte("edited-stderr-only\n"), nil
+			}
+			if prefix == "req" {
+				step := editStep.Add(1)
+				var p editRequestPayload
+				if err := json.Unmarshal(content, &p); err != nil {
+					return nil, err
+				}
+				switch step {
+				case 1:
+					// Invalid executable (contains space/empty).
+					p.Executable = ""
+				case 2:
+					// Invalid CWD (relative path).
+					p.CWD = "relative/path"
+				}
+				return json.Marshal(p)
+			}
+			return content, nil
+		},
+	})
+
+	// 1. Phase 2 [r] stderr-only edit (stdout empty, stderr non-empty UTF-8).
+	off := h.stdout.Len()
+	_, ch1 := h.submitAsync(remoteproto.GuestRequest{
+		Executable: "python3",
+		Args:       []string{"-c", "import sys; sys.stderr.write('raw-err\\n')"},
+	})
+	off = h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
+	h.writeIn("a\n")
+	off = h.stdout.waitFor(t, off, "[r]edact-stderr", 5*time.Second)
+	h.writeIn("r\n")
+	off = h.stdout.waitFor(t, off, "edited-stderr-only", 5*time.Second)
+	off = h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
+	h.writeIn("a\n")
+	resp1 := h.waitResp(ch1)
+	if resp1.Status != remoteproto.StatusCompleted || decodeB64(t, resp1.StderrB64) != "edited-stderr-only\n" {
+		t.Fatalf("expected stderr-only [r] edit result, got %#v err=%q", resp1, decodeB64(t, resp1.StderrB64))
+	}
+
+	// 2. editPhase1Request invalid executable -> retry, invalid CWD -> [d] abort edit.
+	_, ch2 := h.submitAsync(remoteproto.GuestRequest{Executable: "echo", Args: []string{"edit-abort"}})
+	off = h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
+	h.writeIn("e\n")
+	off = h.stdout.waitFor(t, off, "[e] re-edit draft", 5*time.Second)
+	h.writeIn("e\n")
+	off = h.stdout.waitFor(t, off, "[e] re-edit draft", 5*time.Second)
+	h.writeIn("d\n")
+	off = h.stdout.waitFor(t, off, "Choice (", 5*time.Second)
+	h.writeIn("d\n")
+	resp2 := h.waitResp(ch2)
+	if resp2.Status != remoteproto.StatusDenied {
+		t.Fatalf("expected denied after aborted edit, got %#v", resp2)
+	}
+
+	// 3. Idle menu edges: unknown idle key prints help, [c] with zero grants prints empty message.
+	off = h.stdout.waitFor(t, off, "Idle (sandbox=agbox-sb1", 5*time.Second)
+	h.writeIn("z\n")
+	off = h.stdout.waitFor(t, off, "Idle keys:", 5*time.Second)
+	h.writeIn("c\n")
+	h.stdout.waitFor(t, off, "No active exact-match session approvals.", 5*time.Second)
+
+	h.quit()
+
+	// 4. handleSwitchSandboxPrompt with zero running sandboxes and with ListSandboxes error.
+	var swOut, swErr bytes.Buffer
+	bEmpty := &Broker{
+		cfg: Config{
+			Stdin:  strings.NewReader(""),
+			Stdout: &swOut,
+			Stderr: &swErr,
+			ListSandboxes: func() ([]SandboxCandidate, error) {
+				return nil, nil
+			},
+		},
+		wakeR: -1,
+		wakeW: -1,
+	}
+	bEmpty.handleSwitchSandboxPrompt(context.Background())
+	if !strings.Contains(swOut.String(), "No running sandboxes with remote bridge found.") {
+		t.Errorf("expected no-sandbox message, got %q", swOut.String())
+	}
+
+	bListErr := &Broker{
+		cfg: Config{
+			Stdin:  strings.NewReader(""),
+			Stdout: &swOut,
+			Stderr: &swErr,
+			ListSandboxes: func() ([]SandboxCandidate, error) {
+				return nil, errors.New("discovery boom")
+			},
+		},
+		wakeR: -1,
+		wakeW: -1,
+	}
+	bListErr.handleSwitchSandboxPrompt(context.Background())
+	if !strings.Contains(swErr.String(), "discovery boom") {
+		t.Errorf("expected ListSandboxes error on stderr, got %q", swErr.String())
+	}
+}
+
+func TestCorruptBase64DaemonOutputFailsClosed(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fb := newFakeBridgeSock(t, tmpDir)
+	srvID, err := remoteproto.GenerateEphemeralIdentity("bad-b64-remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeIgnoreTestErr(ln)
+
+	// Fake remote daemon completes pairing and returns corrupt base64 in StdoutB64.
+	srvErrCh := make(chan error, 1)
+	go func() {
+		raw, err := ln.Accept()
+		if err != nil {
+			srvErrCh <- err
+			return
+		}
+		defer closeIgnoreTestErr(raw)
+		tc := tls.Server(raw, remoteproto.ServerTLSConfig(srvID, func() ([32]byte, bool) { return [32]byte{}, false }))
+		if err := tc.Handshake(); err != nil {
+			srvErrCh <- err
+			return
+		}
+		if _, err := remoteproto.WriteFrame(tc, remoteproto.FrameHello, remoteproto.HelloPayload{
+			ProtoVer:   remoteproto.ProtocolVersion,
+			Role:       "remote",
+			User:       "u",
+			Host:       "h",
+			DefaultCWD: "/tmp",
+		}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+			srvErrCh <- err
+			return
+		}
+		if _, _, _, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes); err != nil {
+			srvErrCh <- err
+			return
+		}
+		if _, _, _, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes); err != nil {
+			srvErrCh <- err
+			return
+		}
+		nonceR, err := remoteproto.RandomBytes32()
+		if err != nil {
+			srvErrCh <- err
+			return
+		}
+		if _, err := remoteproto.WriteFrame(tc, remoteproto.FrameNonce, remoteproto.NoncePayload{
+			NonceHex: hex.EncodeToString(nonceR[:]),
+		}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+			srvErrCh <- err
+			return
+		}
+		if _, _, _, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes); err != nil {
+			srvErrCh <- err
+			return
+		}
+		if _, err := remoteproto.WriteFrame(tc, remoteproto.FramePairAck, remoteproto.PairDecisionPayload{}, remoteproto.PreAuthMaxFrameBytes); err != nil {
+			srvErrCh <- err
+			return
+		}
+		if _, _, _, err := remoteproto.ReadFrame(tc, remoteproto.PreAuthMaxFrameBytes); err != nil {
+			srvErrCh <- err
+			return
+		}
+
+		for {
+			typ, payload, _, rErr := remoteproto.ReadFrame(tc, remoteproto.PostAuthMaxFrameBytes)
+			if rErr != nil {
+				srvErrCh <- nil
+				return
+			}
+			switch typ {
+			case remoteproto.FrameExecReq:
+				var req remoteproto.ExecRequest
+				if err := remoteproto.DecodeStrict(payload, &req); err != nil {
+					srvErrCh <- err
+					return
+				}
+				if _, err := remoteproto.WriteFrame(tc, remoteproto.FrameExecResp, remoteproto.ExecResponse{
+					ReqID:     req.ReqID,
+					Status:    remoteproto.StatusCompleted,
+					ExitCode:  0,
+					StdoutB64: "!!!not-valid-base64!!!",
+				}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+					srvErrCh <- err
+					return
+				}
+			case remoteproto.FrameBye:
+				srvErrCh <- nil
+				return
+			}
+		}
+	}()
+
+	polPath := filepath.Join(tmpDir, "policy.json")
+	if err := os.WriteFile(polPath, []byte(`{"version":1,"default_action":"ask","rules":[{"id":"allow-echo","action":"allow","executables":["echo"],"args":{"allow_any_args":true}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(tmpDir, "audit.jsonl")
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeIgnoreTestErr(inR)
+	defer closeIgnoreTestErr(inW)
+
+	bOut := newSyncBuffer()
+	bErr := newSyncBuffer()
+	b, err := New(Config{
+		RemoteAddr:   ln.Addr().String(),
+		SandboxName:  "agbox-b64",
+		DataDir:      tmpDir,
+		PolicyPath:   polPath,
+		AuditLogPath: auditPath,
+		Stdin:        inR,
+		Stdout:       bOut,
+		Stderr:       bErr,
+		ListSandboxes: func() ([]SandboxCandidate, error) {
+			return []SandboxCandidate{{Name: "agbox-b64", SockPath: fb.sockPath, HasBridge: true, IsRunning: true}}, nil
+		},
+		PromptConfirmPairing: func(_ context.Context, _ string, _ remoteproto.HelloPayload, _ string) (bool, error) {
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- b.Run(ctx) }()
+
+	fb.waitAttached(t, 5*time.Second)
+	off := bOut.waitFor(t, 0, "Idle (sandbox=agbox-b64", 5*time.Second)
+
+	slotID := fmt.Sprintf("%032x", 1)
+	ch := fb.submit(t, slotID, remoteproto.GuestRequest{Executable: "echo", Args: []string{"test"}})
+	select {
+	case resp := <-ch:
+		if resp.Status != remoteproto.StatusDenied || resp.ExitCode != remoteproto.DenyExitCode || resp.ReqID != slotID {
+			t.Fatalf("expected fail-closed uniform deny on corrupt base64 output, got %#v", resp)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for corrupt base64 deny response")
+	}
+
+	bErr.waitFor(t, 0, "invalid base64 output", 5*time.Second)
+	// Wait for processOneRequest to finish writing audit entry and return to Idle.
+	bOut.waitFor(t, off, "Idle (sandbox=agbox-b64", 5*time.Second)
+	entries := readAuditEntries(t, auditPath)
+	foundDecodeErr := false
+	for _, e := range entries {
+		if e.OperatorEvent == "remote_output_decode_error" && e.Status == remoteproto.StatusDenied {
+			foundDecodeErr = true
+			break
+		}
+	}
+	if !foundDecodeErr {
+		t.Fatalf("expected remote_output_decode_error audit entry, got %#v", entries)
+	}
+
+	if _, err := inW.WriteString("q\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("broker quit error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("broker did not exit on quit")
+	}
+	if sErr := <-srvErrCh; sErr != nil {
+		t.Fatalf("fake remote error: %v", sErr)
+	}
+}
+
+func TestAuditLoggerWriteWarningAndRotationError(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.jsonl")
+	logger, err := NewAuditLogger(logPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create log file at maxAuditLogBytes and block <log>.1 with a non-empty directory so os.Remove fails.
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(logPath, maxAuditLogBytes); err != nil {
+		t.Fatal(err)
+	}
+	rotDir := logPath + ".1"
+	if err := os.Mkdir(rotDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rotDir, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := logger.Log(AuditEntry{Executable: "echo", Status: remoteproto.StatusCompleted}); err == nil || !strings.Contains(err.Error(), "remove rotated audit log") {
+		t.Fatalf("expected rotation remove error, got %v", err)
+	}
+
+	// Broker.logAudit warns on stderr when AuditLogger.Log returns an error.
+	var errBuf bytes.Buffer
+	b := &Broker{
+		cfg:   Config{Stderr: &errBuf},
+		audit: logger,
+	}
+	b.logAudit(AuditEntry{Executable: "echo", Status: remoteproto.StatusCompleted})
+	if !strings.Contains(errBuf.String(), "failed to write audit log entry") {
+		t.Fatalf("expected logAudit warning on stderr, got %q", errBuf.String())
+	}
+}
+
+func TestEditorResolveEdgesSecureTempDirFallbackAndPagerFallback(t *testing.T) {
+	t.Parallel()
+	fakeLook := func(name string) (string, error) { return "/usr/bin/" + name, nil }
+
+	// 1. ResolveEditor: emacs, emacs-nox, ed, vi-unknown flavor, unset fallback, and no-editor error.
+	for _, em := range []string{"emacs", "emacs-nox"} {
+		argv, warn, err := ResolveEditor(func(k string) string {
+			if k == "EDITOR" {
+				return em
+			}
+			return ""
+		}, fakeLook)
+		if err != nil || warn != "" || !strings.Contains(strings.Join(argv, " "), "make-backup-files nil") {
+			t.Fatalf("ResolveEditor(%s) = (%v, %q, %v)", em, argv, warn, err)
+		}
+	}
+
+	argvEd, warnEd, err := ResolveEditor(func(k string) string {
+		if k == "EDITOR" {
+			return "ed"
+		}
+		return ""
+	}, fakeLook)
+	if err != nil || warnEd != "" || len(argvEd) != 1 || argvEd[0] != "/usr/bin/ed" {
+		t.Fatalf("ResolveEditor(ed) = (%v, %q, %v)", argvEd, warnEd, err)
+	}
+
+	// Unknown vi flavor warns operator.
+	viUnknown := filepath.Join(t.TempDir(), "vi")
+	if err := os.WriteFile(viUnknown, []byte("#!/bin/sh\necho 'busybox vi'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, warnVi, err := ResolveEditor(func(k string) string {
+		if k == "EDITOR" {
+			return "vi"
+		}
+		return ""
+	}, func(string) (string, error) { return viUnknown, nil })
+	if err != nil || !strings.Contains(warnVi, "not Vim or Neovim") {
+		t.Fatalf("ResolveEditor(unknown vi) = warn=%q err=%v", warnVi, err)
+	}
+
+	// Unset VISUAL/EDITOR falls back to nano/vi/ed, or returns error if none found.
+	argvFallback, _, err := ResolveEditor(func(string) string { return "" }, func(name string) (string, error) {
+		if name == "ed" {
+			return "/bin/ed", nil
+		}
+		return "", errors.New("not found")
+	})
+	if err != nil || len(argvFallback) != 1 || argvFallback[0] != "/bin/ed" {
+		t.Fatalf("ResolveEditor(unset fallback) = (%v, %v)", argvFallback, err)
+	}
+	if _, _, err := ResolveEditor(func(string) string { return "" }, func(string) (string, error) {
+		return "", errors.New("not found")
+	}); err == nil {
+		t.Fatal("expected ResolveEditor error when no editor exists")
+	}
+
+	// 2. SecureTempDir disk fallback and empty dataDir error when no tmpfs candidates exist.
+	dataDir := t.TempDir()
+	diskDir, onTmpfs, err := secureTempDirWithCandidates(dataDir, func(string) string { return "" }, nil)
+	if err != nil || onTmpfs || diskDir != filepath.Join(dataDir, "tmp") {
+		t.Fatalf("secureTempDirWithCandidates(disk fallback) = (%q, %v, %v)", diskDir, onTmpfs, err)
+	}
+	if _, _, err := secureTempDirWithCandidates("", func(string) string { return "" }, nil); err == nil {
+		t.Fatal("expected error when no tmpfs and dataDir is empty")
+	}
+
+	// 3. ViewInPager falls back to stdout when pager exits with error.
+	badPager := filepath.Join(t.TempDir(), "fail-pager.sh")
+	if err := os.WriteFile(badPager, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var fallbackOut bytes.Buffer
+	ViewInPager(context.Background(), "fallback-visible-text", func(k string) string {
+		if k == "PAGER" {
+			return badPager
+		}
+		return ""
+	}, bytes.NewReader(nil), &fallbackOut, io.Discard, nil)
+	if !strings.Contains(fallbackOut.String(), "fallback-visible-text") {
+		t.Fatalf("expected ViewInPager stdout fallback on pager error, got %q", fallbackOut.String())
 	}
 }

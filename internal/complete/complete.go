@@ -194,7 +194,12 @@ func completeNormalized(args []string, p Providers) Result {
 		return completeFlagsOnly(basicFlags, cur)
 	case "remove":
 		return completeFlagsOnly(removeFlags, cur)
-	case "version", "help":
+	case "version":
+		if strings.HasPrefix(cur, "-") {
+			return filterResult(basicFlags, cur, DirectiveNoFiles)
+		}
+		return Result{Directive: DirectiveNoFiles}
+	case "help":
 		return Result{Directive: DirectiveNoFiles}
 	case "create-base":
 		return completeCreateBase(modePrev, cur, p)
@@ -835,7 +840,14 @@ func completeRemote(prev []string, cur string, p Providers) Result {
 			if strings.HasPrefix(cur, "-") {
 				return filterResult([]string{"--policy", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
 			}
-			if countPositionals(subTail, valFlags) == 0 {
+			hasPolicyFlag := false
+			for _, tok := range subTail {
+				if tok == "--policy" || strings.HasPrefix(tok, "--policy=") {
+					hasPolicyFlag = true
+					break
+				}
+			}
+			if !hasPolicyFlag && countPositionals(subTail, valFlags) == 0 {
 				return Result{Directive: DirectiveFile}
 			}
 			return Result{Directive: DirectiveNoFiles}

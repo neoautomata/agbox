@@ -30,13 +30,16 @@ func (r *serviceFakeRunner) Run(ctx context.Context, req msb.CommandRequest) (ms
 }
 
 type fakeServiceCtl struct {
-	mu            sync.Mutex
-	calls         []string
-	lingerEnabled bool
-	lingerErr     error
-	disableErr    error
-	states        map[string]service.UnitState
-	logsOutput    string
+	mu              sync.Mutex
+	calls           []string
+	lingerEnabled   bool
+	lingerErr       error
+	lingerStatusErr error
+	disableErr      error
+	logsErr         error
+	daemonReloadErr error
+	states          map[string]service.UnitState
+	logsOutput      string
 }
 
 func (f *fakeServiceCtl) record(call string) {
@@ -47,7 +50,9 @@ func (f *fakeServiceCtl) record(call string) {
 
 func (f *fakeServiceCtl) DaemonReload(_ context.Context) error {
 	f.record("daemon-reload")
-	return nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.daemonReloadErr
 }
 
 func (f *fakeServiceCtl) Enable(_ context.Context, unit string, now bool) error {
@@ -121,13 +126,24 @@ func (f *fakeServiceCtl) Status(_ context.Context, unit string) (service.UnitSta
 
 func (f *fakeServiceCtl) Logs(_ context.Context, unit string, follow bool, lines int, stdout, _ io.Writer) error {
 	f.record("logs " + unit)
-	_, _ = io.WriteString(stdout, f.logsOutput)
+	f.mu.Lock()
+	err := f.logsErr
+	out := f.logsOutput
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	// Ignore test buffer write errors in fake controller.
+	_, _ = io.WriteString(stdout, out)
 	return nil
 }
 
 func (f *fakeServiceCtl) LingerEnabled(_ context.Context, _ string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.lingerStatusErr != nil {
+		return false, f.lingerStatusErr
+	}
 	return f.lingerEnabled, nil
 }
 
@@ -190,8 +206,12 @@ func newServiceTestApp(t *testing.T, svcCtl *fakeServiceCtl, fakeMSB msb.Runner)
 			return 9999, nil
 		},
 		StartRemoteBridge: func(mntDir, sockPath, pidFile string, dieWithParent bool) (int, error) {
-			_ = os.MkdirAll(mntDir, 0o700)
-			_ = os.WriteFile(pidFile, []byte("9997\n"), 0o600)
+			if err := os.MkdirAll(mntDir, 0o700); err != nil {
+				return 0, err
+			}
+			if err := os.WriteFile(pidFile, []byte("9997\n"), 0o600); err != nil {
+				return 0, err
+			}
 			return 9997, nil
 		},
 	}
@@ -368,7 +388,10 @@ func TestServiceRunSupervisedRemoteControlAndShutdown(t *testing.T) {
 				return msb.CommandResult{Stdout: "NAME STATUS\n"}, nil
 			case "exec":
 				if req.Stdin != nil && strings.Contains(strings.Join(req.Args, " "), ".agbox-keys.sh") {
-					b, _ := io.ReadAll(req.Stdin)
+					b, err := io.ReadAll(req.Stdin)
+					if err != nil {
+						return msb.CommandResult{}, err
+					}
 					mu.Lock()
 					streamedKeys = string(b)
 					mu.Unlock()
@@ -534,7 +557,7 @@ func TestRemoveCleansUpManagedServices(t *testing.T) {
 	t.Parallel()
 
 	svcCtl := &fakeServiceCtl{}
-	app, _, stderr, home := newServiceTestApp(t, svcCtl, &serviceFakeRunner{})
+	app, _, stderr, _ := newServiceTestApp(t, svcCtl, &serviceFakeRunner{})
 
 	if err := service.SaveSpec(app.Env.DataDir, service.Spec{
 		Name:  "bg",
@@ -555,7 +578,6 @@ func TestRemoveCleansUpManagedServices(t *testing.T) {
 	if _, err := os.Lstat(unitPath); !os.IsNotExist(err) {
 		t.Fatalf("expected agbox@.service to be removed by 'agbox remove --yes': %v", err)
 	}
-	_ = home
 }
 
 func TestServiceRunRemoteControlStatusUnhealthyTriggersRestart(t *testing.T) {
@@ -1138,7 +1160,7 @@ func TestServiceSuperviseCmdServeExitZeroPersistStartupFailureAndStaleNonPersist
 		t.Fatalf("unexpected stderr for exit-0 serve: %s", stderr2.String())
 	}
 
-	// 3. H8: Supervised --persist serve failing readiness deletes the broken VM instead of persisting it.
+	// 3. Delete the broken persistent serve microVM when readiness fails.
 	var removedBroken bool
 	app3, _, stderr3, _ := newServiceTestApp(t, &fakeServiceCtl{}, &serviceFakeRunner{
 		fn: func(runCtx context.Context, req msb.CommandRequest) (msb.CommandResult, error) {
@@ -1248,7 +1270,10 @@ func TestServiceRunPersistentRestartPreservesFlagsAndDynamicShares(t *testing.T)
 				return msb.CommandResult{}, nil
 			case "exec":
 				if req.Stdin != nil && strings.Contains(strings.Join(req.Args, " "), ".agbox-keys.sh") {
-					b, _ := io.ReadAll(req.Stdin)
+					b, err := io.ReadAll(req.Stdin)
+					if err != nil {
+						return msb.CommandResult{}, err
+					}
 					mu.Lock()
 					streamedKeys = append(streamedKeys, string(b))
 					mu.Unlock()
@@ -1547,5 +1572,201 @@ func TestServiceRemoteFlagsAndPersistConflict(t *testing.T) {
 	stderr2.Reset()
 	if code := app2.dispatch(ctx, []string{service.SubcommandName, "perrem"}); code == 0 || !strings.Contains(stderr2.String(), "cannot change --remote or --no-remote") {
 		t.Fatalf("expected persistent service restart with conflicting NoRemote to fail, code=%d stderr=%q", code, stderr2.String())
+	}
+}
+
+func TestServiceHelpersErrorsHelpAndStaleDeletingRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. currentUsername fallback to USER env var and error when absent.
+	bare := &appRuntime{
+		Getenv: func(k string) string {
+			if k == "USER" {
+				return "fallback-user"
+			}
+			return ""
+		},
+	}
+	if u, err := bare.currentUsername(); err != nil || u != "fallback-user" {
+		t.Fatalf("currentUsername fallback = (%q, %v), want (fallback-user, nil)", u, err)
+	}
+	bare.Getenv = func(string) string { return "" }
+	if _, err := bare.currentUsername(); err == nil {
+		t.Fatal("expected currentUsername error when CurrentUser and USER are empty")
+	}
+
+	// 2. describeServiceLifecycle with Profile.
+	if got := describeServiceLifecycle(service.Spec{Profile: "work"}); got != "profile:work" {
+		t.Errorf("describeServiceLifecycle(profile) = %q, want profile:work", got)
+	}
+
+	// 3. Test empty serviceList with linger error, missing services on control actions, and logs controller errors.
+	svcCtl := &fakeServiceCtl{lingerStatusErr: errors.New("logind offline")}
+	app, stdout, stderr, _ := newServiceTestApp(t, svcCtl, &serviceFakeRunner{})
+
+	if rc := app.dispatch(ctx, []string{"service", "list"}); rc != 0 {
+		t.Fatalf("service list empty failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "linger: unknown") || !strings.Contains(stdout.String(), "services: none") {
+		t.Fatalf("unexpected empty service list output:\n%s", stdout.String())
+	}
+
+	for _, missing := range [][]string{
+		{"service", "enable", "ghost"},
+		{"service", "start", "ghost"},
+		{"service", "stop", "ghost"},
+		{"service", "restart", "ghost"},
+		{"service", "logs", "ghost"},
+		{"service", "rm", "ghost"},
+	} {
+		stderr.Reset()
+		if rc := app.dispatch(ctx, missing); rc == 0 || !strings.Contains(stderr.String(), "does not exist") {
+			t.Errorf("%v: rc=%d stderr=%q, want does not exist", missing, rc, stderr.String())
+		}
+	}
+
+	// 4. serviceAdd --serve missing password warning, --probe/--continue/--session rejection, and <existing> --help.
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "add", "nopassweb", "--serve", "--port", "4098"}); rc != 0 {
+		t.Fatalf("service add --serve without password failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "OPENCODE_SERVER_PASSWORD") {
+		t.Errorf("expected missing OPENCODE_SERVER_PASSWORD warning, got %q", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "add", "nopassweb", "--help"}); rc != 0 {
+		t.Fatalf("service add <existing> --help failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "agbox service") {
+		t.Errorf("expected service usage on <existing> --help, got %q", stdout.String())
+	}
+
+	for _, badAdd := range []struct {
+		args    []string
+		wantSub string
+	}{
+		{[]string{"service", "add", "bad1", "--serve", "--port", "4099", "--probe"}, "--probe"},
+		{[]string{"service", "add", "bad2", "--remote-control", "--continue"}, "--continue"},
+		{[]string{"service", "add", "bad3", "--remote-control", "--session", "sess-1"}, "--session"},
+	} {
+		stderr.Reset()
+		if rc := app.dispatch(ctx, badAdd.args); rc == 0 || !strings.Contains(stderr.String(), badAdd.wantSub) {
+			t.Errorf("%v: rc=%d stderr=%q, want %q", badAdd.args, rc, stderr.String(), badAdd.wantSub)
+		}
+	}
+
+	// serviceLogs controller error on existing service.
+	svcCtl.logsErr = errors.New("journalctl unavailable")
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "logs", "nopassweb"}); rc == 0 || !strings.Contains(stderr.String(), "journalctl unavailable") {
+		t.Fatalf("expected service logs error propagation, rc=%d stderr=%q", rc, stderr.String())
+	}
+	svcCtl.logsErr = nil
+
+	// 5. printServiceStatus with linger unknown (error), disabled, and enabled.
+	stdout.Reset()
+	app.printServiceStatus(ctx)
+	if !strings.Contains(stdout.String(), "services: nopassweb (linger: unknown)") {
+		t.Errorf("printServiceStatus(err) = %q", stdout.String())
+	}
+	svcCtl.lingerStatusErr = nil
+	svcCtl.lingerEnabled = false
+	stdout.Reset()
+	app.printServiceStatus(ctx)
+	if !strings.Contains(stdout.String(), "services: nopassweb (linger: disabled)") {
+		t.Errorf("printServiceStatus(disabled) = %q", stdout.String())
+	}
+	svcCtl.lingerEnabled = true
+	stdout.Reset()
+	app.printServiceStatus(ctx)
+	if !strings.Contains(stdout.String(), "services: nopassweb (linger: enabled)") {
+		t.Errorf("printServiceStatus(enabled) = %q", stdout.String())
+	}
+
+	// DaemonReload warning on serviceRemove last service.
+	svcCtl.daemonReloadErr = errors.New("reload bus closed")
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "rm", "nopassweb"}); rc != 0 {
+		t.Fatalf("service rm failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Could not reload systemd user daemon") {
+		t.Errorf("expected DaemonReload warning on service rm, got %q", stderr.String())
+	}
+	svcCtl.daemonReloadErr = nil
+
+	// 6. superviseRemoteControl with initialHealthy=false waits for healthy poll before sending READY=1.
+	var mu sync.Mutex
+	var events []string
+	pollCount := 0
+	supCtx, cancelSup := context.WithCancel(ctx)
+	defer cancelSup()
+	supMSB := &serviceFakeRunner{
+		fn: func(_ context.Context, req msb.CommandRequest) (msb.CommandResult, error) {
+			if len(req.Args) > 0 && req.Args[0] == "exec" {
+				mu.Lock()
+				pollCount++
+				n := pollCount
+				mu.Unlock()
+				if n == 1 {
+					return msb.CommandResult{Stdout: "Remote Control running\n"}, nil
+				}
+				cancelSup()
+				return msb.CommandResult{Stdout: "Remote Control running\n"}, nil
+			}
+			return msb.CommandResult{}, nil
+		},
+	}
+	supApp, _, _, _ := newServiceTestApp(t, &fakeServiceCtl{}, supMSB)
+	supApp.NotifySystemd = func(state string) {
+		mu.Lock()
+		events = append(events, state)
+		mu.Unlock()
+	}
+	ready, err := supApp.superviseRemoteControl(supCtx, "agbox-rcinit", "/workspace", nil, false)
+	if err != nil || !ready {
+		t.Fatalf("superviseRemoteControl(initialHealthy=false) = (%v, %v), want (true, nil)", ready, err)
+	}
+	mu.Lock()
+	evStr := strings.Join(events, ",")
+	mu.Unlock()
+	if !strings.Contains(evStr, "READY=1") || !strings.Contains(evStr, "WATCHDOG=1") || !strings.Contains(evStr, "STOPPING=1") {
+		t.Fatalf("expected delayed READY=1, WATCHDOG=1, STOPPING=1, got %v", events)
+	}
+
+	// 7. recoverStaleServiceSandbox: clears stale deleting marker, rejects already-running, rejects missing run.meta.
+	recApp, _, _, _ := newServiceTestApp(t, &fakeServiceCtl{}, &serviceFakeRunner{
+		fn: func(_ context.Context, req msb.CommandRequest) (msb.CommandResult, error) {
+			if len(req.Args) > 0 && req.Args[0] == "ls" {
+				return msb.CommandResult{Stdout: "NAME STATUS\nagbox-stale stopped\nagbox-alive running\nagbox-nometa stopped\n"}, nil
+			}
+			return msb.CommandResult{}, nil
+		},
+	})
+	staleDir := filepath.Join(recApp.Env.DataDir, "run", "stale")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveRunMeta(filepath.Join(staleDir, "suspended"), config.RunMeta{Sandbox: "agbox-stale", Persist: true}); err != nil {
+		t.Fatal(err)
+	}
+	delMarker := filepath.Join(staleDir, "deleting")
+	if err := writeMarkerAtomic(delMarker, "agbox-stale\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recApp.recoverStaleServiceSandbox(ctx, service.Spec{Name: "stale", Persist: true}); err != nil {
+		t.Fatalf("recoverStaleServiceSandbox(stale) failed: %v", err)
+	}
+	if hasMarker(delMarker) {
+		t.Fatal("expected recoverStaleServiceSandbox to clear stale deleting marker")
+	}
+
+	if err := recApp.recoverStaleServiceSandbox(ctx, service.Spec{Name: "alive", Persist: true}); err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("expected already running error, got %v", err)
+	}
+	if err := recApp.recoverStaleServiceSandbox(ctx, service.Spec{Name: "nometa", Persist: true}); err == nil || !strings.Contains(err.Error(), "no recoverable metadata") {
+		t.Fatalf("expected missing metadata error, got %v", err)
 	}
 }

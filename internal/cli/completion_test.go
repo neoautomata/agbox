@@ -188,7 +188,10 @@ func TestHiddenCompleteLiveHubSocketAndTimeoutFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen unix: %v", err)
 	}
-	defer ln.Close()
+	defer func() {
+		// Ignore close error on test Unix listener cleanup.
+		_ = ln.Close()
+	}()
 
 	done := make(chan struct{})
 	go func() {
@@ -197,16 +200,24 @@ func TestHiddenCompleteLiveHubSocketAndTimeoutFallback(t *testing.T) {
 		if acceptErr != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() {
+			// Ignore close error on test Unix connection cleanup.
+			_ = conn.Close()
+		}()
 		buf := make([]byte, 1024)
+		// Ignore read errors because the client writes a short fixed request.
 		_, _ = conn.Read(buf)
-		resp, _ := json.Marshal(map[string]any{
+		resp, mErr := json.Marshal(map[string]any{
 			"ok": true,
 			"shares": []map[string]any{
 				{"guest_name": "live-zeta"},
 				{"guest_name": "live-alpha"},
 			},
 		})
+		if mErr != nil {
+			return
+		}
+		// Ignore write errors on short-lived test socket.
 		_, _ = conn.Write(resp)
 	}()
 
@@ -224,6 +235,7 @@ func TestHiddenCompleteLiveHubSocketAndTimeoutFallback(t *testing.T) {
 			return
 		}
 		<-stalled
+		// Ignore the close error when closing the stalled test connection.
 		_ = conn.Close()
 	}()
 	defer close(stalled)

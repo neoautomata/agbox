@@ -313,6 +313,9 @@ func buildNetArgs(noNet bool, specs []string) ([]string, error) {
 			} else {
 				args = append(args, "--net-rule", "deny@169.254.169.254/32")
 			}
+			args = append(args, "--net-rule", "deny@[::/128]")
+			args = append(args, "--net-rule", "deny@[::ffff:0:0/96]")
+			args = append(args, "--net-rule", "deny@[64:ff9b::/96]")
 			args = append(args, "--net-rule", "deny@[fd00:ec2::254/128]")
 		}
 		for _, r := range groupScopedAllows {
@@ -352,14 +355,18 @@ func buildNetArgs(noNet bool, specs []string) ([]string, error) {
 		}
 		if !allowLinkLocal && !linkLocalCIDREmittedEarly {
 			denies = appendUnique(denies, "deny@169.254.0.0/16")
+		} else if allowLinkLocal && !metaEmittedEarly {
+			denies = appendUnique(denies, "deny@169.254.169.254/32")
 		}
 	}
 	if !allowMulticast {
 		denies = appendUnique(denies, "deny@240.0.0.0/4")
 	}
-	denies = appendUnique(denies, "deny@[::/128]")
-	denies = appendUnique(denies, "deny@[::ffff:0:0/96]")
-	denies = appendUnique(denies, "deny@[64:ff9b::/96]")
+	if !metaEmittedEarly {
+		denies = appendUnique(denies, "deny@[::/128]")
+		denies = appendUnique(denies, "deny@[::ffff:0:0/96]")
+		denies = appendUnique(denies, "deny@[64:ff9b::/96]")
+	}
 	if !allowLinkLocal {
 		denies = appendUnique(denies, "deny@[fe80::/10]")
 	}
@@ -714,7 +721,9 @@ func isValidNetDomain(s string, requireMultiLabel bool) bool {
 		}
 		for i := 0; i < len(label); i++ {
 			c := label[i]
-			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			isLower := c >= 'a' && c <= 'z'
+			isDigit := c >= '0' && c <= '9'
+			if !isLower && !isDigit && c != '-' {
 				return false
 			}
 		}
@@ -742,17 +751,23 @@ func looksLikePortSpec(s string) bool {
 		return false
 	}
 	if lo, hi, ok := strings.Cut(s, "-"); ok {
-		return isValidUint16Digits(lo) && isValidUint16Digits(hi)
+		_, loOK := parseUint16Digits(lo)
+		_, hiOK := parseUint16Digits(hi)
+		return loOK && hiOK
 	}
-	return isValidUint16Digits(s)
+	_, ok := parseUint16Digits(s)
+	return ok
 }
 
-func isValidUint16Digits(s string) bool {
+func parseUint16Digits(s string) (uint16, bool) {
 	if !isAllDigits(s) {
-		return false
+		return 0, false
 	}
-	_, err := strconv.ParseUint(s, 10, 16)
-	return err == nil
+	v, err := strconv.ParseUint(s, 10, 16)
+	if err != nil {
+		return 0, false
+	}
+	return uint16(v), true
 }
 
 func validateNetProto(proto, dir, fullToken string) error {
@@ -774,17 +789,17 @@ func validateNetPorts(ports, fullToken string) error {
 		return nil
 	}
 	if loStr, hiStr, ok := strings.Cut(ports, "-"); ok {
-		if !isValidUint16Digits(loStr) || !isValidUint16Digits(hiStr) {
+		lo, loOK := parseUint16Digits(loStr)
+		hi, hiOK := parseUint16Digits(hiStr)
+		if !loOK || !hiOK {
 			return fmt.Errorf("invalid --net-rule %q: invalid port range %q", fullToken, ports)
 		}
-		lo, _ := strconv.ParseUint(loStr, 10, 16)
-		hi, _ := strconv.ParseUint(hiStr, 10, 16)
 		if lo > hi {
 			return fmt.Errorf("invalid --net-rule %q: port range start %d exceeds end %d", fullToken, lo, hi)
 		}
 		return nil
 	}
-	if !isValidUint16Digits(ports) {
+	if _, ok := parseUint16Digits(ports); !ok {
 		return fmt.Errorf("invalid --net-rule %q: invalid port %q", fullToken, ports)
 	}
 	return nil
@@ -1083,16 +1098,15 @@ func hasNetRule(args []string, rule string) bool {
 }
 
 func ingressRuleForPublishedPort(spec string) (string, error) {
-	trimmed := strings.TrimSpace(spec)
-	if trimmed == "" {
+	if spec == "" {
 		return "", errors.New("empty published port spec")
 	}
-	for _, r := range trimmed {
+	for _, r := range spec {
 		if r <= 0x20 || r == 0x7f {
 			return "", fmt.Errorf("invalid published port spec %q: omit whitespace and control characters", spec)
 		}
 	}
-	base, protoRaw, hasProto := strings.Cut(trimmed, "/")
+	base, protoRaw, hasProto := strings.Cut(spec, "/")
 	proto := "tcp"
 	if hasProto {
 		proto = strings.ToLower(protoRaw)
@@ -1142,11 +1156,8 @@ func ingressRuleForPublishedPort(spec string) (string, error) {
 }
 
 func isValidPort1To65535(s string) bool {
-	if !isValidUint16Digits(s) {
-		return false
-	}
-	v, err := strconv.ParseUint(s, 10, 16)
-	return err == nil && v >= 1
+	v, ok := parseUint16Digits(s)
+	return ok && v >= 1
 }
 
 // ExecCmdOpts holds parameters for msb exec.
@@ -1230,14 +1241,16 @@ else
   fi
   useradd -m -u 1000 -g 1000 -s /bin/bash "agent"
 fi
+# Read the existing UID 1000 primary group when present. Ignore failures if group 1000 is absent.
 cur_grp="$(id -gn 1000 2>/dev/null || true)"
 if [[ -n "${cur_grp}" && "${cur_grp}" != "agent" ]] && ! getent group "agent" >/dev/null 2>&1; then
+  # Keep guest setup running if the base image rejects renaming the primary group.
   groupmod -n "agent" "${cur_grp}" || true
 fi
 usermod -s /bin/bash -d "/home/agent" -aG sudo "agent"
 mkdir -p /etc/sudoers.d "/home/agent" "/home/agent/.local/bin" "/home/agent/.agbox-skills" "/home/agent/.agbox-rules" "/home/agent/.agbox-agents" "/home/agent/.agbox-profile" "/home/agent/.gemini/antigravity-cli" "/home/agent/.config/opencode" /workspace
 chmod 0700 "/home/agent/.agbox-skills" "/home/agent/.agbox-rules" "/home/agent/.agbox-agents" "/home/agent/.agbox-profile" "/home/agent/.gemini" "/home/agent/.gemini/antigravity-cli" "/home/agent/.config" "/home/agent/.config/opencode"
-if [[ ! -e /home/agent/.gemini/antigravity-cli/settings.json ]]; then
+if [[ ! -e /home/agent/.gemini/antigravity-cli/settings.json && ! -L /home/agent/.gemini/antigravity-cli/settings.json ]]; then
   cat <<'EOF' > /home/agent/.gemini/antigravity-cli/settings.json
 {
   "allowNonWorkspaceAccess": true,
@@ -1250,7 +1263,7 @@ if [[ ! -e /home/agent/.gemini/antigravity-cli/settings.json ]]; then
 EOF
   chmod 0600 /home/agent/.gemini/antigravity-cli/settings.json
 fi
-if [[ ! -e /home/agent/.config/opencode/opencode.json ]]; then
+if [[ ! -e /home/agent/.config/opencode/opencode.json && ! -L /home/agent/.config/opencode/opencode.json ]]; then
   cat <<'EOF' > /home/agent/.config/opencode/opencode.json
 {
   "$schema": "https://opencode.ai/config.json",
@@ -1281,7 +1294,7 @@ func ProvisionAgyRetryHookScript() string {
 mkdir -p /home/agent/.gemini/config/scripts
 chmod 0700 /home/agent/.gemini /home/agent/.gemini/config
 chmod 0755 /home/agent/.gemini/config/scripts
-if [[ ! -e /home/agent/.gemini/config/scripts/retry-high-traffic.py ]]; then
+if [[ ! -e /home/agent/.gemini/config/scripts/retry-high-traffic.py && ! -L /home/agent/.gemini/config/scripts/retry-high-traffic.py ]]; then
   cat <<'EOF' > /home/agent/.gemini/config/scripts/retry-high-traffic.py
 #!/usr/bin/env python3
 import json
@@ -1293,7 +1306,7 @@ SLEEP_SECONDS = 60
 
 try:
     payload = json.load(sys.stdin)
-except Exception:
+except (ValueError, OSError):
     payload = {}
 if not isinstance(payload, dict):
     payload = {}
@@ -1321,7 +1334,7 @@ else:
 EOF
   chmod 0755 /home/agent/.gemini/config/scripts/retry-high-traffic.py
 fi
-if [[ ! -e /home/agent/.gemini/config/hooks.json ]]; then
+if [[ ! -e /home/agent/.gemini/config/hooks.json && ! -L /home/agent/.gemini/config/hooks.json ]]; then
   cat <<'EOF' > /home/agent/.gemini/config/hooks.json
 {
   "retry-high-traffic": {
@@ -1452,13 +1465,19 @@ type ExecRunner struct {
 }
 
 func resolveBinary(explicit string) (string, error) {
+	// Use an empty home directory when the environment omits HOME.
 	home, _ := os.UserHomeDir()
 	return resolveBinaryWith(explicit, exec.LookPath, home, []string{"/usr/local/bin/msb"})
 }
 
+func isExecutableFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir() && st.Mode().IsRegular() && st.Mode()&0o111 != 0
+}
+
 func resolveBinaryWith(explicit string, lookPath func(string) (string, error), home string, extraPaths []string) (string, error) {
 	if explicit != "" {
-		if st, err := os.Stat(explicit); err == nil && !st.IsDir() {
+		if isExecutableFile(explicit) {
 			return explicit, nil
 		}
 		return "", fmt.Errorf("msb binary not found at %q", explicit)
@@ -1470,15 +1489,13 @@ func resolveBinaryWith(explicit string, lookPath func(string) (string, error), h
 	}
 	if home != "" {
 		fallback := filepath.Join(home, ".local", "bin", "msb")
-		if st, err := os.Stat(fallback); err == nil && !st.IsDir() {
+		if isExecutableFile(fallback) {
 			return fallback, nil
 		}
 	}
 	for _, candidate := range extraPaths {
-		if candidate != "" {
-			if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
-				return candidate, nil
-			}
+		if candidate != "" && isExecutableFile(candidate) {
+			return candidate, nil
 		}
 	}
 	return "", errors.New("cannot find msb on PATH, ~/.local/bin/msb, or /usr/local/bin/msb (run install.sh)")

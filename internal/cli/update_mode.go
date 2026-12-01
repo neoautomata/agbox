@@ -32,11 +32,11 @@ func (a *appRuntime) update(ctx context.Context, args []string) error {
 			return err
 		}
 		if len(cached) == 0 {
-			fmt.Fprintln(a.Stdout, "No cached agent updates.")
+			a.outln("No cached agent updates.")
 			return nil
 		}
 		for _, info := range cached {
-			fmt.Fprintf(a.Stdout, "%s: version=%s sha256=%s updated_at=%s\n",
+			a.outf("%s: version=%s sha256=%s updated_at=%s\n",
 				info.Agent, info.Version, shortSHA256(info.SHA256), info.UpdatedAt)
 		}
 		return nil

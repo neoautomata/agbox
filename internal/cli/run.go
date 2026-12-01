@@ -140,6 +140,7 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 	var profLock *persist.ProfileLock
 	defer func() {
 		if profLock != nil {
+			// Ignore unlock error because process exit releases the profile flock.
 			_ = profLock.Unlock()
 		}
 	}()
@@ -221,7 +222,10 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 	var cleanupOnce sync.Once
 	cleanup := func() {
 		cleanupOnce.Do(func() {
-			if keepAlive || hasMarker(filepath.Join(runFilterDir, "deleting")) || hasMarker(filepath.Join(runFilterDir, "suspended")) {
+			if keepAlive ||
+				hasMarker(filepath.Join(runFilterDir, "deleting")) ||
+				hasMarker(filepath.Join(runFilterDir, "suspending")) ||
+				hasMarker(filepath.Join(runFilterDir, "suspended")) {
 				cancelRun()
 				return
 			}
@@ -231,13 +235,17 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 				return
 			}
 			cancelRun()
+			sandboxDestroyed := true
 			if sandboxCreated {
 				if rmRes, rmErr := a.destroySandbox(context.Background(), runSandbox, opts.Profile != "", true); rmErr != nil {
+					sandboxDestroyed = false
 					a.warnf("Could not delete sandbox %s: %v", runSandbox, formatMSBError("msb rm", rmRes, rmErr))
 				}
 			}
-			if tdErr := mounttab.TeardownFilterDir(runFilterDir, a.MountCtl); tdErr != nil {
-				a.warnf("Could not delete run directory %s: %v", runFilterDir, tdErr)
+			if sandboxDestroyed {
+				if tdErr := mounttab.TeardownFilterDir(runFilterDir, a.MountCtl); tdErr != nil {
+					a.warnf("Could not delete run directory %s: %v", runFilterDir, tdErr)
+				}
 			}
 		})
 	}
@@ -285,13 +293,11 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 				return fmt.Errorf("DATA_DIR (%s) contains unsupported characters for FUSE mounts", a.Env.DataDir)
 			}
 			a.warnf("DATA_DIR (%s) contains characters unsupported by FUSE. Mounting shares directly without VCS masking (AGBOX_MASK_VCS=auto).", a.Env.DataDir)
-			useMask = false
 		} else if a.StartHub == nil {
 			if opts.MaskMode == config.MaskStrict || opts.ShareHub {
 				return errors.New("FUSE Workspace Hub starter is not configured")
 			}
 			a.warnf("FUSE Workspace Hub starter is nil. Mounting shares directly without VCS masking (AGBOX_MASK_VCS=auto).")
-			useMask = false
 		} else {
 			wsDir := filepath.Join(runFilterDir, "ws")
 			wsSock := filepath.Join(runFilterDir, "ws.sock")
@@ -313,7 +319,6 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 					return fmt.Errorf("FUSE Workspace Hub failed for /workspace (%w). Fix FUSE or pass --no-mask", fErr)
 				}
 				a.warnf("FUSE Workspace Hub failed (%v). Mounting shares directly without VCS masking (AGBOX_MASK_VCS=auto).", fErr)
-				useMask = false
 			} else {
 				workspaceHub = true
 				volumes = append(volumes, msb.VolumeSpec{
@@ -524,7 +529,9 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 
 	detachedMarker := filepath.Join(runFilterDir, "detached")
 	supervisedReady, execErr := a.execSession(runCtx, runSandbox, meta, willDetach, opts.Probe, opts.Supervised)
-	if hasMarker(filepath.Join(runFilterDir, "suspended")) || hasMarker(filepath.Join(runFilterDir, "deleting")) {
+	if hasMarker(filepath.Join(runFilterDir, "suspending")) ||
+		hasMarker(filepath.Join(runFilterDir, "suspended")) ||
+		hasMarker(filepath.Join(runFilterDir, "deleting")) {
 		return nil
 	}
 	if execErr != nil {
@@ -651,12 +658,12 @@ func (a *appRuntime) execSession(ctx context.Context, sandbox string, meta confi
 			Stdout: a.Stdout,
 			Stderr: a.Stderr,
 		})
-		fmt.Fprintln(a.Stdout, "[agbox] Antigravity Remote Control active: https://antigravity.google.com")
+		a.outln("[agbox] Antigravity Remote Control active: https://antigravity.google.com")
 		if supervised {
 			initialHealthy := isRemoteControlStatusHealthy(statusRes.Stdout, statusRes.Stderr, statusErr)
 			return a.superviseRemoteControl(ctx, sandbox, workDir, envFlags, initialHealthy)
 		}
-		fmt.Fprintf(a.Stdout, "[agbox] Suspend: agbox suspend %s | Stop: agbox stop %s\n", sandbox, sandbox)
+		a.outf("[agbox] Suspend: agbox suspend %s | Stop: agbox stop %s\n", sandbox, sandbox)
 		return true, nil
 
 	case config.RunModeServe:
@@ -668,7 +675,7 @@ func (a *appRuntime) execSession(ctx context.Context, sandbox string, meta confi
 			if a.Getenv == nil || a.Getenv("OPENCODE_SERVER_PASSWORD") == "" {
 				a.warnf("Loopback TCP (127.0.0.1:%d) accepts connections from any local user on this host. Set OPENCODE_SERVER_PASSWORD in the service env file on multi-user systems.", meta.Port)
 			}
-			fmt.Fprintf(a.Stdout, "[agbox] OpenCode web UI: http://127.0.0.1:%d\n", meta.Port)
+			a.outf("[agbox] OpenCode web UI: http://127.0.0.1:%d\n", meta.Port)
 			execArgs := msb.BuildExecArgs(msb.ExecCmdOpts{
 				Sandbox: sandbox,
 				User:    config.GuestUser,
@@ -701,6 +708,7 @@ func (a *appRuntime) execSession(ctx context.Context, sandbox string, meta confi
 				waitFn = a.defaultWaitServeUI
 			}
 			if !waitFn(ctx, meta.Port, sandbox) {
+				// Ignore log read errors because the serve readiness timeout already returns an error.
 				logRes, _ := a.runGuestRootScript(ctx, sandbox, "read serve log", "sh", "tail -n 30 /tmp/agbox-serve.log 2>/dev/null || true")
 				detail := strings.TrimSpace(logRes.Stdout)
 				if detail != "" {
@@ -709,26 +717,26 @@ func (a *appRuntime) execSession(ctx context.Context, sandbox string, meta confi
 				return false, fmt.Errorf("opencode serve did not answer on http://127.0.0.1:%d", meta.Port)
 			}
 			if probe {
-				fmt.Fprintf(a.Stdout, "[agbox] OpenCode web UI: http://127.0.0.1:%d\n", meta.Port)
-				fmt.Fprintf(a.Stdout, "[agbox] --probe: UI verified at http://127.0.0.1:%d.\n", meta.Port)
+				a.outf("[agbox] OpenCode web UI: http://127.0.0.1:%d\n", meta.Port)
+				a.outf("[agbox] --probe: UI verified at http://127.0.0.1:%d.\n", meta.Port)
 				return true, nil
 			}
 			if a.Getenv == nil || a.Getenv("OPENCODE_SERVER_PASSWORD") == "" {
 				a.warnf("Loopback TCP (127.0.0.1:%d) accepts connections from any local user on this host. Set OPENCODE_SERVER_PASSWORD before 'agbox run --serve' on multi-user systems.", meta.Port)
 			}
-			fmt.Fprintf(a.Stdout, "[agbox] OpenCode web UI: http://127.0.0.1:%d\n", meta.Port)
-			fmt.Fprintf(a.Stdout, "[agbox] Suspend: agbox suspend %s | Stop: agbox stop %s\n", sandbox, sandbox)
+			a.outf("[agbox] OpenCode web UI: http://127.0.0.1:%d\n", meta.Port)
+			a.outf("[agbox] Suspend: agbox suspend %s | Stop: agbox stop %s\n", sandbox, sandbox)
 			return true, nil
 		}
 
 		if a.Getenv == nil || a.Getenv("OPENCODE_SERVER_PASSWORD") == "" {
 			a.warnf("Loopback TCP (127.0.0.1:%d) accepts connections from any local user on this host. Set OPENCODE_SERVER_PASSWORD before 'agbox run --serve' on multi-user systems.", meta.Port)
 		}
-		fmt.Fprintf(a.Stdout, "[agbox] OpenCode web UI: http://127.0.0.1:%d\n", meta.Port)
+		a.outf("[agbox] OpenCode web UI: http://127.0.0.1:%d\n", meta.Port)
 		if meta.Persist {
-			fmt.Fprintf(a.Stdout, "[agbox] Press Ctrl-C to stop and persist %s.\n", sandbox)
+			a.outf("[agbox] Press Ctrl-C to stop and persist %s.\n", sandbox)
 		} else {
-			fmt.Fprintln(a.Stdout, "[agbox] Press Ctrl-C to stop and delete this sandbox.")
+			a.outln("[agbox] Press Ctrl-C to stop and delete this sandbox.")
 		}
 		execArgs := msb.BuildExecArgs(msb.ExecCmdOpts{
 			Sandbox: sandbox,
@@ -760,13 +768,16 @@ func (a *appRuntime) execSession(ctx context.Context, sandbox string, meta confi
 	}
 }
 
-func (a *appRuntime) defaultProbeServeUI(ctx context.Context, port int) bool {
-	client := &http.Client{
+func newServeProbeClient() *http.Client {
+	return &http.Client{
 		Timeout: 3 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+func (a *appRuntime) probeServeUIWithClient(ctx context.Context, client *http.Client, port int) bool {
 	url := fmt.Sprintf("http://127.0.0.1:%d/doc", port)
 	user := "opencode"
 	pass := ""
@@ -785,16 +796,36 @@ func (a *appRuntime) defaultProbeServeUI(ctx context.Context, port int) bool {
 	if err != nil {
 		return false
 	}
+	// Ignore close error after reading the HTTP status code.
 	_ = resp.Body.Close()
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
+}
+
+func (a *appRuntime) defaultProbeServeUI(ctx context.Context, port int) bool {
+	client := a.serveProbeClient
+	if client == nil {
+		client = newServeProbeClient()
+	}
+	return a.probeServeUIWithClient(ctx, client, port)
 }
 
 func (a *appRuntime) defaultWaitServeUI(ctx context.Context, port int, sandbox string) bool {
 	waitCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 
+	probeFn := a.ProbeServeUI
+	if probeFn == nil {
+		client := a.serveProbeClient
+		if client == nil {
+			client = newServeProbeClient()
+		}
+		probeFn = func(pCtx context.Context, p int) bool {
+			return a.probeServeUIWithClient(pCtx, client, p)
+		}
+	}
+
 	for waitCtx.Err() == nil {
-		if a.defaultProbeServeUI(waitCtx, port) {
+		if probeFn(waitCtx, port) {
 			return true
 		}
 		if a.MSB != nil {
@@ -909,7 +940,10 @@ func pickFreeLoopbackPort() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer ln.Close()
+	defer func() {
+		// Ignore close error because the OS already assigned the ephemeral port.
+		_ = ln.Close()
+	}()
 	addr, ok := ln.Addr().(*net.TCPAddr)
 	if !ok || addr.Port <= 0 {
 		return 0, errors.New("unexpected listener address")

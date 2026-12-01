@@ -25,7 +25,7 @@ if [[ "${AGBOX_ALLOW_ROOT:-0}" == "1" ]]; then
 fi
 
 SUITE_ID="t$(date +%H%M%S)-$$"
-REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_DIR="$(CDPATH="" cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 HOME_REAL=""
 CREATED_CACHE_DIR=0
 TEST_ROOT=""
@@ -514,22 +514,46 @@ sweep_suite_resources() {
 
 restore_install_bin_if_needed() {
   [[ "${DISRUPTIVE_MODE}" -eq 1 ]] || return 0
+  local rc=0
   if [[ -n "${ORIG_INSTALL_BIN}" ]]; then
-    if [[ "${ORIG_INSTALL_EXISTED}" -eq 1 && -n "${BACKUP_INSTALL_BIN}" && -f "${BACKUP_INSTALL_BIN}" ]]; then
-      mkdir -p "$(dirname "${ORIG_INSTALL_BIN}")"
-      install -m 0755 "${BACKUP_INSTALL_BIN}" "${ORIG_INSTALL_BIN}" 2>/dev/null || true
+    if [[ "${ORIG_INSTALL_EXISTED}" -eq 1 ]]; then
+      if [[ -z "${BACKUP_INSTALL_BIN}" || ! -s "${BACKUP_INSTALL_BIN}" ]]; then
+        printf '[agbox-test %s] CRITICAL: Backup for %s is missing or empty (%s).\n' \
+          "$(timestamp_hms)" "${ORIG_INSTALL_BIN}" "${BACKUP_INSTALL_BIN:-unset}" >&2
+        rc=1
+      elif ! mkdir -p -- "$(dirname -- "${ORIG_INSTALL_BIN}")" || ! cp -p -- "${BACKUP_INSTALL_BIN}" "${ORIG_INSTALL_BIN}"; then
+        printf '[agbox-test %s] CRITICAL: Failed to restore %s from %s.\n' \
+          "$(timestamp_hms)" "${ORIG_INSTALL_BIN}" "${BACKUP_INSTALL_BIN}" >&2
+        rc=1
+      fi
     elif [[ "${ORIG_INSTALL_EXISTED}" -eq 0 && -f "${ORIG_INSTALL_BIN}" && ! -L "${ORIG_INSTALL_BIN}" ]]; then
-      rm -f "${ORIG_INSTALL_BIN}" 2>/dev/null || true
+      if ! rm -f -- "${ORIG_INSTALL_BIN}"; then
+        printf '[agbox-test %s] CRITICAL: Failed to delete temporary binary %s.\n' \
+          "$(timestamp_hms)" "${ORIG_INSTALL_BIN}" >&2
+        rc=1
+      fi
     fi
   fi
   if [[ -n "${ORIG_COMP_FILE}" ]]; then
-    if [[ "${ORIG_COMP_EXISTED}" -eq 1 && -n "${BACKUP_COMP_FILE}" && -f "${BACKUP_COMP_FILE}" ]]; then
-      mkdir -p "$(dirname "${ORIG_COMP_FILE}")"
-      install -m 0644 "${BACKUP_COMP_FILE}" "${ORIG_COMP_FILE}" 2>/dev/null || true
+    if [[ "${ORIG_COMP_EXISTED}" -eq 1 ]]; then
+      if [[ -z "${BACKUP_COMP_FILE}" || ! -s "${BACKUP_COMP_FILE}" ]]; then
+        printf '[agbox-test %s] CRITICAL: Backup for %s is missing or empty (%s).\n' \
+          "$(timestamp_hms)" "${ORIG_COMP_FILE}" "${BACKUP_COMP_FILE:-unset}" >&2
+        rc=1
+      elif ! mkdir -p -- "$(dirname -- "${ORIG_COMP_FILE}")" || ! cp -p -- "${BACKUP_COMP_FILE}" "${ORIG_COMP_FILE}"; then
+        printf '[agbox-test %s] CRITICAL: Failed to restore %s from %s.\n' \
+          "$(timestamp_hms)" "${ORIG_COMP_FILE}" "${BACKUP_COMP_FILE}" >&2
+        rc=1
+      fi
     elif [[ "${ORIG_COMP_EXISTED}" -eq 0 && -f "${ORIG_COMP_FILE}" && ! -L "${ORIG_COMP_FILE}" ]]; then
-      rm -f "${ORIG_COMP_FILE}" 2>/dev/null || true
+      if ! rm -f -- "${ORIG_COMP_FILE}"; then
+        printf '[agbox-test %s] CRITICAL: Failed to delete temporary completion file %s.\n' \
+          "$(timestamp_hms)" "${ORIG_COMP_FILE}" >&2
+        rc=1
+      fi
     fi
   fi
+  return "${rc}"
 }
 
 global_cleanup() {
@@ -540,17 +564,22 @@ global_cleanup() {
 
   sweep_suite_resources
 
+  local restore_ok=1
   if [[ "${DISRUPTIVE_MODE}" -eq 1 && "${DISRUPTIVE_SETUP_DONE}" -eq 1 ]]; then
     local rem_bin="${ACTIVE_BIN:-${TEST_BIN:-}}"
     if [[ "${DISRUPTIVE_CLEANUP_DONE}" -ne 1 && -n "${rem_bin}" && -x "${rem_bin}" ]]; then
       MSB_HOME="${ORIG_MSB_HOME}" AGBOX_DATA_DIR="${ORIG_DATA_DIR}" with_timeout 60 agbox_exec "${rem_bin}" remove --yes >/dev/null 2>&1 || true
     fi
-    restore_install_bin_if_needed
+    if ! restore_install_bin_if_needed; then
+      restore_ok=0
+    fi
   fi
 
   if [[ -n "${TEST_ROOT}" && -d "${TEST_ROOT}" ]]; then
     unmount_tree "${TEST_ROOT}"
-    if [[ -z "$(list_active_mounts_under "${TEST_ROOT}")" ]]; then
+    if [[ "${restore_ok}" -ne 1 ]]; then
+      warn_msg "Restore failed. Preserved ${TEST_ROOT} to keep backup files."
+    elif [[ -z "$(list_active_mounts_under "${TEST_ROOT}")" ]]; then
       rm -rf "${TEST_ROOT}" 2>/dev/null || true
     else
       warn_msg "Active mounts remain under ${TEST_ROOT}. Preserved directory to protect mount targets."
@@ -865,7 +894,7 @@ func checkGoFile(path, rel string) ([]string, error) {
 	var out []string
 	for _, cg := range f.Comments {
 		for _, c := range cg.List {
-			if strings.HasPrefix(c.Text, "//") && strings.Contains(c.Text, ";") {
+			if (strings.HasPrefix(c.Text, "//") || strings.HasPrefix(c.Text, "/*")) && strings.Contains(c.Text, ";") {
 				pos := fset.Position(c.Pos())
 				out = append(out, fmt.Sprintf("%s:%d: semicolon in comment", rel, pos.Line))
 			}
@@ -1105,27 +1134,27 @@ EOF
 }
 
 build_test_binaries() {
-  write_helpers
+  write_helpers || return 1
   if [[ -z "${ACTIVE_BIN}" ]]; then
     ACTIVE_BIN="${TEST_BIN}"
   fi
   if [[ -x "${TEST_BIN}" && -x "${STUB_AGY_BIN}" ]]; then
     return 0
   fi
-  mkdir -p "${TEST_ROOT}/bin"
-  chmod 0700 "${TEST_ROOT}/bin"
+  mkdir -p "${TEST_ROOT}/bin" || return 1
+  chmod 0700 "${TEST_ROOT}/bin" || return 1
 
   (
-    cd "${REPO_DIR}"
+    CDPATH="" cd -- "${REPO_DIR}" || exit 1
     CGO_ENABLED=0 go_exec build -o "${TEST_BIN}" ./cmd/agbox
-  )
-  chmod 0755 "${TEST_BIN}"
+  ) || return 1
+  chmod 0755 "${TEST_BIN}" || return 1
 
   (
-    cd "${TEST_ROOT}/helpers"
+    CDPATH="" cd -- "${TEST_ROOT}/helpers" || exit 1
     CGO_ENABLED=0 GOOS=linux go_exec build -ldflags="-s -w" -o "${STUB_AGY_BIN}" ./stubagy
-  )
-  chmod 0755 "${STUB_AGY_BIN}"
+  ) || return 1
+  chmod 0755 "${STUB_AGY_BIN}" || return 1
 }
 
 install_stub_agy_cache() {
@@ -1445,7 +1474,7 @@ check_01_static_and_style() {
   echo "bash -n install.sh test.sh: OK"
 
   local unformatted=""
-  unformatted="$(cd "${REPO_DIR}" && gofmt -l ./cmd ./internal)"
+  unformatted="$(CDPATH="" cd -- "${REPO_DIR}" && gofmt -l ./cmd ./internal)"
   if [[ -n "${unformatted}" ]]; then
     printf 'Unformatted Go files:\n%s\n' "${unformatted}" >&2
     return 1
@@ -1453,13 +1482,13 @@ check_01_static_and_style() {
   echo "gofmt: OK"
 
   (
-    cd "${TEST_ROOT}/helpers"
+    CDPATH="" cd -- "${TEST_ROOT}/helpers"
     go_exec run "${STYLECHECK_SRC}" "${REPO_DIR}"
   )
 
   if [[ -n "${MDFORMAT_BIN}" ]]; then
     (
-      cd "${REPO_DIR}"
+      CDPATH="" cd -- "${REPO_DIR}"
       "${MDFORMAT_BIN}" --check README.md USER_GUIDE.md AGENTS.md AGBOX_ENV_RULES.md
     )
     echo "mdformat --check README.md USER_GUIDE.md AGENTS.md AGBOX_ENV_RULES.md: OK"
@@ -1470,14 +1499,14 @@ check_01_static_and_style() {
 
 check_02_go_vet() {
   (
-    cd "${REPO_DIR}"
+    CDPATH="" cd -- "${REPO_DIR}"
     with_timeout 240 go_exec vet ./...
   )
 }
 
 check_03_go_unit_race() {
   (
-    cd "${REPO_DIR}"
+    CDPATH="" cd -- "${REPO_DIR}"
     with_timeout 600 go_exec test -count=1 -race ./...
   )
 }
@@ -1644,11 +1673,14 @@ check_06_security_validation_and_tamper_checks() {
   trap cleanup_06 EXIT
 
   if [[ "${EUID_VAL}" -eq 0 ]]; then
-    local root_err=""
-    local root_rc=0
-    root_err="$(AGBOX_ALLOW_ROOT=0 AGBOX_DATA_DIR="${sec_data}" with_timeout 15 "${TEST_BIN}" status 2>&1)" || root_rc=$?
-    [[ "${root_rc}" -ne 0 ]] || { echo "Expected root run without --allow-root to fail" >&2; return 1; }
-    assert_contains "${root_err}" "do not run as root" "root rejection stderr"
+    local root_cmd=""
+    for root_cmd in status version --version; do
+      local root_err=""
+      local root_rc=0
+      root_err="$(AGBOX_ALLOW_ROOT=0 AGBOX_DATA_DIR="${sec_data}" with_timeout 15 "${TEST_BIN}" "${root_cmd}" 2>&1)" || root_rc=$?
+      [[ "${root_rc}" -ne 0 ]] || { echo "Expected root run (${root_cmd}) without --allow-root to fail" >&2; return 1; }
+      assert_contains "${root_err}" "do not run as root" "root rejection stderr (${root_cmd})"
+    done
   fi
 
   local err_out=""
@@ -1739,13 +1771,16 @@ check_06_security_validation_and_tamper_checks() {
   assert_contains "${err_out}" "symlink" "service add symlink env-file error detail"
   rm -f "${bad_env_mode}" "${good_env_target}" "${bad_env_link}"
 
-  # Check that install.sh refuses a symlink at the target binary path.
+  # Check that install.sh refuses a symlink at the target binary, completion file, or ancestor directory before compiling.
   local inst_target_dir="${TEST_ROOT}/sec-install-dir"
+  local inst_comp_dir="${TEST_ROOT}/sec-install-comp"
+  local inst_sym_parent="${TEST_ROOT}/sec-install-sym-parent"
   local inst_mock_bin="${TEST_ROOT}/sec-install-mock-bin"
-  rm -rf "${inst_target_dir}" "${inst_mock_bin}"
-  mkdir -p "${inst_target_dir}" "${inst_mock_bin}"
-  chmod 0700 "${inst_target_dir}" "${inst_mock_bin}"
+  rm -rf "${inst_target_dir}" "${inst_comp_dir}" "${inst_sym_parent}" "${inst_mock_bin}"
+  mkdir -p "${inst_target_dir}" "${inst_comp_dir}" "${inst_mock_bin}"
+  chmod 0700 "${inst_target_dir}" "${inst_comp_dir}" "${inst_mock_bin}"
   ln -s /nonexistent/agbox-target "${inst_target_dir}/agbox"
+  ln -s "${inst_target_dir}" "${inst_sym_parent}"
   cat > "${inst_mock_bin}/msb" <<'EOF'
 #!/usr/bin/env bash
 echo "msb 0.7.14-mock"
@@ -1754,7 +1789,12 @@ EOF
 #!/usr/bin/env bash
 exit 0
 EOF
-  chmod 0755 "${inst_mock_bin}/msb" "${inst_mock_bin}/fusermount3"
+  cat > "${inst_mock_bin}/go" <<'EOF'
+#!/usr/bin/env bash
+echo "unexpected go invocation" >&2
+exit 99
+EOF
+  chmod 0755 "${inst_mock_bin}/msb" "${inst_mock_bin}/fusermount3" "${inst_mock_bin}/go"
   local -a inst_sym_args=(--skip-setup --skip-completion)
   if [[ "${ALLOW_ROOT}" -eq 1 ]]; then
     inst_sym_args+=(--allow-root)
@@ -1765,7 +1805,26 @@ EOF
   [[ "${rc}" -ne 0 ]] || { echo "Expected install.sh to refuse symlink at install target" >&2; return 1; }
   assert_contains "${err_out}" "Refusing to overwrite symlink" "install.sh symlink target refusal"
   [[ -L "${inst_target_dir}/agbox" ]] || { echo "Expected symlink at install target to stay untouched" >&2; return 1; }
-  rm -rf "${inst_target_dir}" "${inst_mock_bin}"
+
+  rc=0
+  err_out="$(AGBOX_DATA_DIR="${sec_data}" AGBOX_INSTALL_DIR="${inst_sym_parent}/sub" PATH="${inst_mock_bin}:${PATH}" \
+    with_timeout 120 "${REPO_DIR}/install.sh" "${inst_sym_args[@]}" 2>&1)" || rc=$?
+  [[ "${rc}" -ne 0 ]] || { echo "Expected install.sh to refuse symlink ancestor directory" >&2; return 1; }
+  assert_contains "${err_out}" "Refusing to use symlink directory" "install.sh symlink ancestor refusal"
+
+  rm -f "${inst_target_dir}/agbox"
+  ln -s /nonexistent/agbox-comp "${inst_comp_dir}/agbox"
+  local -a inst_comp_args=(--skip-setup)
+  if [[ "${ALLOW_ROOT}" -eq 1 ]]; then
+    inst_comp_args+=(--allow-root)
+  fi
+  rc=0
+  err_out="$(AGBOX_DATA_DIR="${sec_data}" AGBOX_INSTALL_DIR="${inst_target_dir}" AGBOX_COMPLETION_DIR="${inst_comp_dir}" PATH="${inst_mock_bin}:${PATH}" \
+    with_timeout 120 "${REPO_DIR}/install.sh" "${inst_comp_args[@]}" 2>&1)" || rc=$?
+  [[ "${rc}" -ne 0 ]] || { echo "Expected install.sh to refuse symlink at completion target before compiling" >&2; return 1; }
+  assert_contains "${err_out}" "Refusing to overwrite symlink" "install.sh completion symlink refusal"
+  [[ -L "${inst_comp_dir}/agbox" ]] || { echo "Expected symlink at completion target to stay untouched" >&2; return 1; }
+  rm -rf "${inst_target_dir}" "${inst_comp_dir}" "${inst_sym_parent}" "${inst_mock_bin}"
 
   # Check that install.sh --remote-only --skip-completion works without msb or fusermount3 and installs a static ELF.
   local inst_ro_dir="${TEST_ROOT}/sec-install-ro-bin"
@@ -2048,7 +2107,7 @@ EOF
     done
   else
     (
-      cd "${REPO_DIR}"
+      CDPATH="" cd -- "${REPO_DIR}"
       with_timeout 120 go_exec test -count=1 -run TestTranslateNetSpecAndBuildNetArgs ./internal/msb >/dev/null
       with_timeout 120 go_exec test -count=1 ./internal/pathsec >/dev/null
     )
@@ -2094,6 +2153,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
     "AGBOX_AGY_INSTALLER_URL=http://plain.example.com/install.sh|invalid AGBOX_AGY_INSTALLER_URL"
     "AGBOX_AGY_INSTALLER_URL=https://example.com/install.sh;id|invalid AGBOX_AGY_INSTALLER_URL"
     "AGBOX_MASK_VCS=nope|invalid mask mode"
+    "AGBOX_REMOTE=maybe|invalid AGBOX_REMOTE"
     "AGBOX_DATA_DIR=relative/path|invalid AGBOX_DATA_DIR"
     "MSB_HOME=relative/path|invalid MSB_HOME"
   )
@@ -2996,7 +3056,7 @@ try:
 except OSError as e:
     if e.errno != errno.EPERM:
         sys.exit(2)
-' "${mnt}" 2>/dev/null; then
+' "${mnt}"; then
     :
   else
     echo "Expected setxattr(trusted.test) to fail with EPERM" >&2
@@ -3492,6 +3552,7 @@ try:
     out3, err3 = p3.communicate(timeout=15)
     assert p3.returncode == 0, (p3.returncode, out3, err3)
     assert "[REDACTED:AWS_KEY]" in out3 and "AKIAIOSFODNN7EXAMPLE" not in out3, out3
+    assert "[agbox-remote] NOTE: the host broker redacted 1 secret pattern(s)." in err3, err3
 
     # 3b. --stdin-file over live FUSE mount echoes file contents cleanly.
     stdin_path = os.path.join(rwork, "stdin-payload.txt")
@@ -3608,7 +3669,6 @@ check_11_bootstrap_isolated_base() {
 
 check_10_disruptive_clean_pre() {
   build_test_binaries
-  DISRUPTIVE_SETUP_DONE=1
   MSB_HOME="${ORIG_MSB_HOME}" AGBOX_DATA_DIR="${ORIG_DATA_DIR}" with_timeout 120 agbox_exec "${TEST_BIN}" remove --yes
   local st_out=""
   MSB_HOME="${ORIG_MSB_HOME}" AGBOX_DATA_DIR="${ORIG_DATA_DIR}" run_capture st_out with_timeout 30 agbox_exec "${TEST_BIN}" status
@@ -3617,22 +3677,19 @@ check_10_disruptive_clean_pre() {
 }
 
 check_11_disruptive_install_sh() {
-  DISRUPTIVE_SETUP_DONE=1
   local -a inst_args=()
   if [[ "${ALLOW_ROOT}" -eq 1 ]]; then
     inst_args+=(--allow-root)
   fi
   (
-    cd "${REPO_DIR}"
+    CDPATH="" cd -- "${REPO_DIR}"
     MSB_HOME="${ORIG_MSB_HOME}" AGBOX_DATA_DIR="${ORIG_DATA_DIR}" with_timeout 300 ./install.sh "${inst_args[@]}"
   )
   [[ -x "${ORIG_INSTALL_BIN}" ]] || { echo "Expected installed binary at ${ORIG_INSTALL_BIN}" >&2; return 1; }
   [[ -f "${ORIG_DATA_DIR}/rules/AGBOX_ENV_RULES.md" ]] || { echo "Expected default AGBOX_ENV_RULES.md in ${ORIG_DATA_DIR}/rules" >&2; return 1; }
-  ACTIVE_BIN="${ORIG_INSTALL_BIN}"
 }
 
 check_12_disruptive_create_and_edit_base() {
-  DISRUPTIVE_SETUP_DONE=1
   [[ -f "${ORIG_DATA_DIR}/rules/AGBOX_ENV_RULES.md" ]] || { echo "Expected default AGBOX_ENV_RULES.md in ${ORIG_DATA_DIR}/rules" >&2; return 1; }
   local base_cmd_out=""
   if [[ "${FULL_MODE}" -eq 1 ]]; then
@@ -4252,6 +4309,7 @@ try:
     assert g_out == expected, (len(g_out), len(expected), g_out[:64], g_out[-64:], g_err)
     assert "AKIAIOSFODNN7EXAMPLE" not in g_out
     assert "[REDACTED:AWS_KEY]" in g_out
+    assert "[agbox-remote] NOTE: the host broker redacted 1 secret pattern(s)." in g_err, g_err
 
     os.write(brk_fd, b"q\n")
     brk_p.wait(timeout=10)
@@ -4301,7 +4359,8 @@ finally:
     return 1
   }
 
-  MSB_HOME="${RUNTIME_MSB_HOME}" AGBOX_DATA_DIR="${RUNTIME_DATA_DIR}" with_timeout 60 agbox_exec "${ACTIVE_BIN}" stop "${sbx_live_full}" >/dev/null 2>&1 || true
+  MSB_HOME="${RUNTIME_MSB_HOME}" AGBOX_DATA_DIR="${RUNTIME_DATA_DIR}" with_timeout 60 agbox_exec "${ACTIVE_BIN}" stop "${sbx_live_full}"
+  wait_for_sandbox_gone "${RUNTIME_MSB_HOME}" "${sbx_live_full}" 15 || { echo "Expected ${sbx_live_full} deleted after stop" >&2; return 1; }
   sbx_live_full=""
   if [[ -n "${bg_pid_24}" ]]; then
     kill "${bg_pid_24}" 2>/dev/null || true
@@ -4319,12 +4378,13 @@ check_30_network_isolation_firewall() {
   local rc=0
   MSB_HOME="${RUNTIME_MSB_HOME}" AGBOX_DATA_DIR="${RUNTIME_DATA_DIR}" with_timeout 120 \
     agbox_exec "${ACTIVE_BIN}" run --no-net --name "${SUITE_ID}-nonet" --cmd \
-    '! curl -fsS --connect-timeout 2 --max-time 3 https://1.1.1.1 >/dev/null 2>&1' || rc=$?
+    'command -v curl >/dev/null && ! curl -fsS --connect-timeout 2 --max-time 3 https://1.1.1.1 >/dev/null 2>&1' || rc=$?
   [[ "${rc}" -eq 0 ]] || { echo "Expected --no-net to block 1.1.1.1" >&2; return 1; }
 
   # Default --net public must block cloud IMDS and RFC1918 ranges.
   local net_script='
 set -eu
+command -v curl >/dev/null
 for ip in 169.254.169.254 168.63.129.16 100.100.100.200 10.255.255.1 192.168.255.1; do
   if curl -fsS --connect-timeout 2 --max-time 3 "http://${ip}/" >/dev/null 2>&1; then
     echo "BLOCKED_IP_REACHABLE: ${ip}" >&2
@@ -4340,7 +4400,7 @@ echo "BLOCKED_RANGES_OK"
   assert_contains "${out}" "BLOCKED_RANGES_OK" "guest firewall check"
 
   # Check public HTTPS only if the host itself can reach example.com.
-  if with_timeout 10 curl -fsSI --connect-timeout 4 https://example.com >/dev/null 2>&1; then
+  if with_timeout 10 curl -fsSI --connect-timeout 4 --max-time 8 https://example.com >/dev/null 2>&1; then
     MSB_HOME="${RUNTIME_MSB_HOME}" AGBOX_DATA_DIR="${RUNTIME_DATA_DIR}" with_timeout 120 \
       agbox_exec "${ACTIVE_BIN}" run --name "${SUITE_ID}-pubok" --cmd 'curl -fsSI --connect-timeout 5 --max-time 10 https://example.com >/dev/null'
   else
@@ -4687,7 +4747,7 @@ check_40_isolated_full_lifecycle() {
   local iso_comp_dir="${TEST_ROOT}/full-iso-comp"
   mkdir -p "${iso_comp_dir}"
   (
-    cd "${REPO_DIR}"
+    CDPATH="" cd -- "${REPO_DIR}"
     MSB_HOME="${iso_msb}" AGBOX_DATA_DIR="${iso_data}" AGBOX_INSTALL_DIR="${iso_bin_dir}" AGBOX_COMPLETION_DIR="${iso_comp_dir}" with_timeout 300 ./install.sh "${inst_args[@]}"
   )
   local ibin="${iso_bin_dir}/agbox"
@@ -4721,11 +4781,13 @@ check_40_isolated_full_lifecycle() {
     return 1
   fi
 
-  local post_snaps=""
-  post_snaps="$(MSB_HOME="${iso_msb}" with_timeout 30 "${MSB_BIN_PATH}" snap ls </dev/null 2>/dev/null || true)"
-  if grep -Eq 'agbox(:| )|agbox-base(:| )' <<< "${post_snaps}"; then
-    echo "Expected isolated snapshots deleted after remove --yes" >&2
-    return 1
+  if [[ -d "${iso_msb}" ]]; then
+    local post_snaps=""
+    MSB_HOME="${iso_msb}" run_capture post_snaps with_timeout 30 "${MSB_BIN_PATH}" snap ls </dev/null
+    if grep -Eq 'agbox(:| )|agbox-base(:| )' <<< "${post_snaps}"; then
+      echo "Expected isolated snapshots deleted after remove --yes" >&2
+      return 1
+    fi
   fi
 }
 
@@ -4783,6 +4845,15 @@ check_99_verify_disruptive_cleanup() {
   canonical_msb_snaps "${ORIG_MSB_HOME}" "${after_dir}/snaps.txt"
   canonical_msb_volumes "${ORIG_MSB_HOME}" "${after_dir}/volumes.txt"
 
+  local msb_file=""
+  for msb_file in sandboxes.txt snaps.txt volumes.txt; do
+    if grep -Eq '^(NO_MSB|MSB_.*_ERR)$' "${after_dir}/${msb_file}"; then
+      echo "Cannot inspect msb state in ${msb_file}:" >&2
+      cat "${after_dir}/${msb_file}" >&2
+      return 1
+    fi
+  done
+
   if grep -Eq '^agbox(-base|-[[:alnum:]_-]+)[[:space:]]' "${after_dir}/sandboxes.txt"; then
     echo "agbox sandboxes remain after disruptive cleanup:" >&2
     cat "${after_dir}/sandboxes.txt" >&2
@@ -4808,7 +4879,7 @@ check_99_verify_disruptive_cleanup() {
 
 init_environment() {
   unset_passthrough_secrets
-  unset AGBOX_ALLOW_OUTSIDE_HOME AGBOX_MASK_VCS 2>/dev/null || true
+  unset AGBOX_ALLOW_OUTSIDE_HOME AGBOX_MASK_VCS AGBOX_REMOTE AGBOX_REMOTE_DIR 2>/dev/null || true
 
   if [[ "${EUID_VAL}" -eq 0 && "${ALLOW_ROOT}" -ne 1 ]]; then
     die_msg "Do not run ${SCRIPT_NAME} as root. Pass --allow-root or set AGBOX_ALLOW_ROOT=1."
@@ -4819,7 +4890,7 @@ init_environment() {
     [[ -n "${HOME}" ]] || die_msg "HOME is not set."
     export HOME
   fi
-  HOME_REAL="$(cd -- "${HOME}" && pwd -P)" || die_msg "Failed to resolve HOME directory ${HOME}."
+  HOME_REAL="$(CDPATH="" cd -- "${HOME}" && pwd -P)" || die_msg "Failed to resolve HOME directory ${HOME}."
 
   case "${HOME_REAL}" in
     *[[:space:]\\:,]*)
@@ -4836,7 +4907,7 @@ init_environment() {
       ORIG_DATA_DIR="/"
     else
       local data_parent=""
-      data_parent="$(if cd -- "$(dirname -- "${raw_data_dir}")" 2>/dev/null; then pwd -P; fi)"
+      data_parent="$(if CDPATH="" cd -- "$(dirname -- "${raw_data_dir}")" 2>/dev/null; then pwd -P; fi)"
       if [[ -n "${data_parent}" ]]; then
         if [[ "${data_parent}" == "/" ]]; then
           ORIG_DATA_DIR="/$(basename -- "${raw_data_dir}")"
@@ -4892,8 +4963,8 @@ init_environment() {
   else
     TEST_ROOT="${HOME_REAL}/.agbox-e2e-${SUITE_ID}"
   fi
-  mkdir -p "${TEST_ROOT}"
-  chmod 0700 "${TEST_ROOT}"
+  mkdir -p "${TEST_ROOT}" || die_msg "Failed to create test directory ${TEST_ROOT}."
+  chmod 0700 "${TEST_ROOT}" || die_msg "Failed to set permissions on ${TEST_ROOT}."
   trap global_cleanup EXIT
   trap 'handle_interrupt INT 130' INT
   trap 'handle_interrupt TERM 143' TERM
@@ -4914,8 +4985,8 @@ init_environment() {
     if [[ -z "${GOCACHE:-}" && "$(stat -c %u "${HOME_REAL}" 2>/dev/null || echo 1)" -ne 0 ]]; then
       # Keep root Go build artifacts inside TEST_ROOT when HOME_REAL is non-root.
       export GOCACHE="${TEST_ROOT}/gocache"
-      mkdir -p "${GOCACHE}"
-      chmod 0700 "${GOCACHE}"
+      mkdir -p "${GOCACHE}" || die_msg "Failed to create Go cache directory ${GOCACHE}."
+      chmod 0700 "${GOCACHE}" || die_msg "Failed to set permissions on ${GOCACHE}."
     fi
     if [[ -z "${GOMODCACHE:-}" && ! -d "${HOME_REAL}/go/pkg/mod" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
       local sudo_home=""
@@ -4928,23 +4999,25 @@ init_environment() {
 
   if [[ -n "${CUSTOM_LOG_DIR}" ]]; then
     LOG_DIR="${CUSTOM_LOG_DIR}"
-    mkdir -p "${LOG_DIR}"
+    mkdir -p "${LOG_DIR}" || die_msg "Failed to create log directory ${LOG_DIR}."
   else
-    LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agbox-test-logs-XXXXXXXX")"
+    LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agbox-test-logs-XXXXXXXX")" || die_msg "Failed to create temporary log directory."
   fi
-  chmod 0700 "${LOG_DIR}"
+  chmod 0700 "${LOG_DIR}" || die_msg "Failed to set permissions on ${LOG_DIR}."
   SUITE_LOG="${LOG_DIR}/suite.log"
-  : > "${SUITE_LOG}"
+  : > "${SUITE_LOG}" || die_msg "Failed to initialize suite log ${SUITE_LOG}."
 
   if [[ "${DISRUPTIVE_MODE}" -eq 1 && -f "${ORIG_INSTALL_BIN}" && ! -L "${ORIG_INSTALL_BIN}" ]]; then
-    ORIG_INSTALL_EXISTED=1
     BACKUP_INSTALL_BIN="${TEST_ROOT}/backup-orig-agbox"
-    cp -p "${ORIG_INSTALL_BIN}" "${BACKUP_INSTALL_BIN}"
+    cp -p -- "${ORIG_INSTALL_BIN}" "${BACKUP_INSTALL_BIN}" || die_msg "Failed to back up ${ORIG_INSTALL_BIN} to ${BACKUP_INSTALL_BIN}."
+    [[ -s "${BACKUP_INSTALL_BIN}" ]] || die_msg "Backup of ${ORIG_INSTALL_BIN} is empty at ${BACKUP_INSTALL_BIN}."
+    ORIG_INSTALL_EXISTED=1
   fi
   if [[ "${DISRUPTIVE_MODE}" -eq 1 && -f "${ORIG_COMP_FILE}" && ! -L "${ORIG_COMP_FILE}" ]]; then
-    ORIG_COMP_EXISTED=1
     BACKUP_COMP_FILE="${TEST_ROOT}/backup-orig-agbox-completion"
-    cp -p "${ORIG_COMP_FILE}" "${BACKUP_COMP_FILE}"
+    cp -p -- "${ORIG_COMP_FILE}" "${BACKUP_COMP_FILE}" || die_msg "Failed to back up ${ORIG_COMP_FILE} to ${BACKUP_COMP_FILE}."
+    [[ -s "${BACKUP_COMP_FILE}" ]] || die_msg "Backup of ${ORIG_COMP_FILE} is empty at ${BACKUP_COMP_FILE}."
+    ORIG_COMP_EXISTED=1
   fi
 
   export AGBOX_CPUS="${AGBOX_TEST_CPUS:-2}"
@@ -4988,7 +5061,7 @@ prepare_runtime_env_for_vm_tests() {
   fi
 
   if [[ ! -x "${TEST_BIN}" || ! -x "${STUB_AGY_BIN}" ]]; then
-    build_test_binaries
+    build_test_binaries || die_msg "Failed to build test binaries."
   fi
 
   if [[ "${DISRUPTIVE_MODE}" -eq 1 ]]; then
@@ -5057,7 +5130,7 @@ prepare_runtime_env_for_vm_tests() {
         mkdir -p "${RUNTIME_DATA_DIR}/run/${bid}"
         chmod 0700 "${RUNTIME_DATA_DIR}/run/${bid}"
         local mf=""
-        for mf in run.meta suspended detached deleting; do
+        for mf in run.meta suspended detached suspending deleting; do
           if [[ -f "${d}/${mf}" ]]; then
             install -m 0600 "${d}/${mf}" "${RUNTIME_DATA_DIR}/run/${bid}/${mf}"
           fi
@@ -5121,7 +5194,7 @@ maybe_run_phase_check() {
 
   if [[ "${needs_vm}" -eq 1 ]]; then
     if [[ ! -x "${TEST_BIN}" || ! -x "${STUB_AGY_BIN}" ]]; then
-      build_test_binaries
+      build_test_binaries || die_msg "Failed to build test binaries."
     fi
     ensure_vm_preflight_evaluated
     if [[ "${VM_READY}" -ne 1 ]]; then
@@ -5233,7 +5306,7 @@ main() {
     if [[ "${DISRUPTIVE_MODE}" -eq 0 ]]; then
       if should_run_check "40-isolated-full-lifecycle" "Run isolated clean-slate install, create-base, edit-base, update, and remove"; then
         if [[ ! -x "${TEST_BIN}" || ! -x "${STUB_AGY_BIN}" ]]; then
-          build_test_binaries
+          build_test_binaries || die_msg "Failed to build test binaries."
         fi
         ensure_vm_preflight_evaluated
         if [[ "${VM_READY}" -ne 1 ]]; then

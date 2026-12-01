@@ -4,6 +4,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -23,7 +25,23 @@ const (
 	statusQueryMaxBytes = 4 * 1024
 	statusQueryTimeout  = 2 * time.Second
 	daemonStartTimeout  = 5 * time.Second
+	errLogTailMaxBytes  = 4 * 1024
 )
+
+func writeStderrf(format string, args ...any) {
+	// Ignore best-effort stderr write errors because the bridge daemon exits with a status code.
+	_, _ = fmt.Fprintf(os.Stderr, format, args...)
+}
+
+func removeIfUnixSocket(path string) {
+	if path == "" {
+		return
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode()&os.ModeSocket != 0 {
+		// Ignore best-effort socket removal error during cleanup.
+		_ = os.Remove(path)
+	}
+}
 
 func (b *Bridge) startControlSocket() error {
 	sockDir := filepath.Dir(b.opts.SockPath)
@@ -34,7 +52,11 @@ func (b *Bridge) startControlSocket() error {
 		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeSocket == 0 {
 			return fmt.Errorf("refusing non-socket path at %s", b.opts.SockPath)
 		}
-		_ = os.Remove(b.opts.SockPath)
+		if err := os.Remove(b.opts.SockPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove stale socket %s: %w", b.opts.SockPath, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat remote socket %s: %w", b.opts.SockPath, err)
 	}
 	addr, err := net.ResolveUnixAddr("unix", b.opts.SockPath)
 	if err != nil {
@@ -45,8 +67,9 @@ func (b *Bridge) startControlSocket() error {
 		return fmt.Errorf("listen on %s: %w", b.opts.SockPath, err)
 	}
 	if err := os.Chmod(b.opts.SockPath, 0o600); err != nil {
+		// Ignore cleanup errors because chmod already failed.
 		_ = ln.Close()
-		_ = os.Remove(b.opts.SockPath)
+		removeIfUnixSocket(b.opts.SockPath)
 		return fmt.Errorf("chmod %s: %w", b.opts.SockPath, err)
 	}
 	b.listener = ln
@@ -58,6 +81,7 @@ func (b *Bridge) startControlSocket() error {
 
 func (b *Bridge) closeControlSocket() {
 	if b.listener != nil {
+		// Ignore listener close error during shutdown.
 		_ = b.listener.Close()
 	}
 	b.mu.Lock()
@@ -68,11 +92,7 @@ func (b *Bridge) closeControlSocket() {
 	if sess != nil {
 		sess.close()
 	}
-	if b.opts.SockPath != "" {
-		if info, err := os.Lstat(b.opts.SockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
-			_ = os.Remove(b.opts.SockPath)
-		}
-	}
+	removeIfUnixSocket(b.opts.SockPath)
 }
 
 func (b *Bridge) acceptControlLoop(ln *net.UnixListener) {
@@ -100,11 +120,16 @@ func (b *Bridge) acceptControlLoop(ln *net.UnixListener) {
 }
 
 func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
-	defer conn.Close()
+	defer func() {
+		// Ignore close error because the control connection already finished.
+		_ = conn.Close()
+	}()
 	if err := VerifyUnixSocketOwner("", conn, wantUID); err != nil {
 		return
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(statusQueryTimeout))
+	if err := conn.SetReadDeadline(time.Now().Add(statusQueryTimeout)); err != nil {
+		return
+	}
 	typ, payload, _, err := remoteproto.ReadFrame(conn, statusQueryMaxBytes)
 	if err != nil || typ != "bridge" {
 		return
@@ -117,12 +142,17 @@ func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
 	switch msg.Op {
 	case "status":
 		st := b.Status()
-		_ = conn.SetWriteDeadline(time.Now().Add(statusQueryTimeout))
+		if err := conn.SetWriteDeadline(time.Now().Add(statusQueryTimeout)); err != nil {
+			return
+		}
+		// Ignore status reply write error because the connection closes immediately.
 		_, _ = remoteproto.WriteFrame(conn, "status", st, statusQueryMaxBytes)
 		return
 
 	case "attach":
-		_ = conn.SetReadDeadline(time.Time{})
+		if err := conn.SetReadDeadline(time.Time{}); err != nil {
+			return
+		}
 		sess := &brokerSession{
 			conn:     conn,
 			peer:     msg.Peer,
@@ -132,9 +162,24 @@ func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
 			closed:   make(chan struct{}),
 		}
 		b.mu.Lock()
+		if b.closing {
+			b.mu.Unlock()
+			if err := conn.SetWriteDeadline(time.Now().Add(statusQueryTimeout)); err != nil {
+				return
+			}
+			// Ignore error reply write failure because the bridge is closing.
+			_, _ = remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
+				Op:    "attach_err",
+				Error: "remote bridge is closing",
+			}, remoteproto.PostAuthMaxFrameBytes)
+			return
+		}
 		if b.broker != nil {
 			b.mu.Unlock()
-			_ = conn.SetWriteDeadline(time.Now().Add(statusQueryTimeout))
+			if err := conn.SetWriteDeadline(time.Now().Add(statusQueryTimeout)); err != nil {
+				return
+			}
+			// Ignore error reply write failure because the rejected connection closes immediately.
 			_, _ = remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
 				Op:    "attach_err",
 				Error: "another remote broker is already attached to this sandbox",
@@ -162,7 +207,10 @@ func (b *Bridge) brokerWriterLoop(sess *brokerSession) {
 			sess.close()
 			return
 		case msg := <-sess.sendCh:
-			_ = sess.conn.SetWriteDeadline(time.Now().Add(brokerWriteDeadline))
+			if err := sess.conn.SetWriteDeadline(time.Now().Add(brokerWriteDeadline)); err != nil {
+				b.detachBroker(sess)
+				return
+			}
 			if _, err := remoteproto.WriteFrame(sess.conn, "bridge", msg, remoteproto.PostAuthMaxFrameBytes); err != nil {
 				b.detachBroker(sess)
 				return
@@ -248,11 +296,16 @@ func QueryStatus(sockPath string) (remoteproto.BridgeStatus, error) {
 	if err != nil {
 		return remoteproto.BridgeStatus{}, err
 	}
-	defer conn.Close()
+	defer func() {
+		// Ignore close error because the status query already finished.
+		_ = conn.Close()
+	}()
 	if err := VerifyUnixSocketOwner("", conn, os.Geteuid()); err != nil {
 		return remoteproto.BridgeStatus{}, err
 	}
-	_ = conn.SetDeadline(time.Now().Add(statusQueryTimeout))
+	if err := conn.SetDeadline(time.Now().Add(statusQueryTimeout)); err != nil {
+		return remoteproto.BridgeStatus{}, err
+	}
 	if _, err := remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{Op: "status"}, statusQueryMaxBytes); err != nil {
 		return remoteproto.BridgeStatus{}, err
 	}
@@ -270,6 +323,11 @@ func QueryStatus(sockPath string) (remoteproto.BridgeStatus, error) {
 	return st, nil
 }
 
+func closeConnOnError(conn *net.UnixConn) {
+	// Ignore close error because the attach error takes precedence.
+	_ = conn.Close()
+}
+
 // DialAttach connects exclusively to remote.sock as the active host broker.
 func DialAttach(sockPath, peer, remoteID, policy string) (*net.UnixConn, error) {
 	if err := VerifyUnixSocketOwner(sockPath, nil, os.Geteuid()); err != nil {
@@ -284,42 +342,48 @@ func DialAttach(sockPath, peer, remoteID, policy string) (*net.UnixConn, error) 
 		return nil, err
 	}
 	if err := VerifyUnixSocketOwner("", conn, os.Geteuid()); err != nil {
-		_ = conn.Close()
+		closeConnOnError(conn)
 		return nil, err
 	}
-	_ = conn.SetDeadline(time.Now().Add(statusQueryTimeout))
+	if err := conn.SetDeadline(time.Now().Add(statusQueryTimeout)); err != nil {
+		closeConnOnError(conn)
+		return nil, err
+	}
 	if _, err := remoteproto.WriteFrame(conn, "bridge", remoteproto.BridgeMessage{
 		Op:       "attach",
 		Peer:     peer,
 		RemoteID: remoteID,
 		Policy:   policy,
 	}, statusQueryMaxBytes); err != nil {
-		_ = conn.Close()
+		closeConnOnError(conn)
 		return nil, err
 	}
 	typ, payload, _, err := remoteproto.ReadFrame(conn, statusQueryMaxBytes)
 	if err != nil {
-		_ = conn.Close()
+		closeConnOnError(conn)
 		return nil, err
 	}
 	if typ != "bridge" {
-		_ = conn.Close()
+		closeConnOnError(conn)
 		return nil, fmt.Errorf("unexpected bridge attach reply %q", typ)
 	}
 	var reply remoteproto.BridgeMessage
 	if err := remoteproto.DecodeStrict(payload, &reply); err != nil {
-		_ = conn.Close()
+		closeConnOnError(conn)
 		return nil, err
 	}
 	if reply.Op == "attach_err" {
-		_ = conn.Close()
+		closeConnOnError(conn)
 		return nil, errors.New(reply.Error)
 	}
 	if reply.Op != "attach_ok" {
-		_ = conn.Close()
+		closeConnOnError(conn)
 		return nil, fmt.Errorf("unexpected bridge attach status %q", reply.Op)
 	}
-	_ = conn.SetDeadline(time.Time{})
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		closeConnOnError(conn)
+		return nil, err
+	}
 	return conn, nil
 }
 
@@ -357,35 +421,54 @@ func StartSubprocess(exePath, mntDir, sockPath, pidFile string, dieWithParent bo
 	cmd.SysProcAttr = sysAttr
 
 	if err := cmd.Start(); err != nil {
+		// Ignore close error because daemon startup already failed.
 		_ = errFile.Close()
 		return 0, fmt.Errorf("start remote bridge daemon: %w", err)
 	}
+	// Ignore parent close error because the child inherited the error log FD.
 	_ = errFile.Close()
 
+	type waitResult struct {
+		err error
+	}
 	pid := cmd.Process.Pid
-	exitCh := make(chan error, 1)
+	exitCh := make(chan waitResult, 1)
 	go func() {
-		exitCh <- cmd.Wait()
+		exitCh <- waitResult{err: cmd.Wait()}
 	}()
 
 	cleanupFailedStart := func(alreadyExited bool) {
 		if !alreadyExited {
+			select {
+			case <-exitCh:
+				// Ignore child exit status because startup already failed.
+				alreadyExited = true
+			default:
+			}
+		}
+		if !alreadyExited {
+			// Ignore SIGTERM error because the child may have exited concurrently.
 			_ = syscall.Kill(pid, syscall.SIGTERM)
 			select {
 			case <-exitCh:
+				// Ignore child exit status during failed-start cleanup.
 			case <-time.After(500 * time.Millisecond):
+				// Ignore SIGKILL error because the child may have exited concurrently.
 				_ = syscall.Kill(pid, syscall.SIGKILL)
 				select {
 				case <-exitCh:
+					// Ignore child exit status during failed-start cleanup.
 				case <-time.After(500 * time.Millisecond):
 				}
 			}
 		}
+		// Ignore best-effort PID file removal error during failed-start cleanup.
 		_ = os.Remove(pidFile)
-		_ = os.Remove(sockPath)
-		if mounted, _ := mounttab.IsPathMounted(mntDir); mounted {
+		removeIfUnixSocket(sockPath)
+		if mounted, err := mounttab.IsPathMounted(mntDir); mounted || err != nil {
 			ctl := mounttab.OSController{}
 			if ctl.Unmount(mntDir, false) != nil {
+				// Ignore lazy unmount error because cleanup already tried normal unmount.
 				_ = ctl.Unmount(mntDir, true)
 			}
 		}
@@ -399,17 +482,17 @@ func StartSubprocess(exePath, mntDir, sockPath, pidFile string, dieWithParent bo
 	deadline := time.Now().Add(daemonStartTimeout)
 	for time.Now().Before(deadline) {
 		select {
-		case wErr := <-exitCh:
+		case res := <-exitCh:
 			detail := readTailFile(errLogPath)
 			cleanupFailedStart(true)
 			if detail != "" {
 				return 0, fmt.Errorf("remote bridge exited early: %s", detail)
 			}
-			return 0, fmt.Errorf("remote bridge exited early: %v", wErr)
+			return 0, fmt.Errorf("remote bridge exited early: %v", res.err)
 		default:
 		}
-		mounted, _ := mounttab.IsPathMounted(mntDir)
-		if mounted {
+		mounted, mErr := mounttab.IsPathMounted(mntDir)
+		if mErr == nil && mounted {
 			if _, sErr := QueryStatus(sockPath); sErr == nil {
 				return pid, nil
 			}
@@ -439,7 +522,25 @@ func writePrivateFileNoFollow(path string, data []byte) error {
 }
 
 func readTailFile(path string) string {
-	raw, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return ""
+	}
+	defer func() {
+		// Ignore close error on read-only bridge error log file.
+		_ = f.Close()
+	}()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	size := info.Size()
+	if size > errLogTailMaxBytes {
+		if _, err := f.Seek(size-errLogTailMaxBytes, io.SeekStart); err != nil {
+			return ""
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, errLogTailMaxBytes))
 	if err != nil {
 		return ""
 	}
@@ -455,11 +556,15 @@ func RunMain(args []string) int {
 	guestUID := fsFlags.Uint("guest-uid", config.GuestUID, "mapped guest UID")
 	guestGID := fsFlags.Uint("guest-gid", config.GuestGID, "mapped guest GID")
 	if err := fsFlags.Parse(args); err != nil {
-		fmt.Fprintf(os.Stderr, "parse bridge flags: %v\n", err)
+		writeStderrf("parse bridge flags: %v\n", err)
 		return 2
 	}
-	if !*bridgeMode || *mntDir == "" || *sockPath == "" {
-		fmt.Fprintln(os.Stderr, "usage: agbox __filter -bridge -mnt <dir> -sock <path>")
+	if !*bridgeMode || *mntDir == "" || *sockPath == "" || fsFlags.NArg() != 0 {
+		writeStderrf("usage: agbox __filter -bridge -mnt <dir> -sock <path>\n")
+		return 2
+	}
+	if uint64(*guestUID) > math.MaxUint32 || uint64(*guestGID) > math.MaxUint32 {
+		writeStderrf("guest UID and GID must fit in uint32\n")
 		return 2
 	}
 
@@ -471,22 +576,32 @@ func RunMain(args []string) int {
 		RequireStaticELF: true,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
+		writeStderrf("%v\n", err)
 		return 1
 	}
 	if err := b.Mount(); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
+		// Ignore cleanup close error because mount already failed.
+		_ = b.Close()
+		writeStderrf("%v\n", err)
 		return 1
 	}
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-sigCh
-		_ = b.Close()
+		select {
+		case <-sigCh:
+			// Ignore close error during signal shutdown.
+			_ = b.Close()
+		case <-done:
+		}
 	}()
 
 	b.Wait()
+	// Ignore final close error because the FUSE server already exited.
 	_ = b.Close()
 	return 0
 }

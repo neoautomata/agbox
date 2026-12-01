@@ -4,9 +4,9 @@
 // Security properties:
 //   - All prompts and logs serialize through one TTY actor using unix.Poll on blocking fd 0.
 //   - Idle menu keys ([w], [t], [c], [q]) are disjoint from Phase 1 and Phase 2 approval keys.
-//   - Unread terminal input is flushed (TCIFLUSH) before Phase 1 and Phase 2 prompts.
-//   - Editor temp files are created at mode 0600 on verified tmpfs (0700 dir) and zeroized on delete.
-//   - $VISUAL and $EDITOR are parsed without a shell and receive per-editor no-swap/no-history flags.
+//   - FlushTTYInput discards unread terminal input (TCIFLUSH) before Phase 1 and Phase 2 prompts.
+//   - EditBytesInEditor creates mode 0600 temp files on checked tmpfs (0700 dir) and zeroizes them on delete.
+//   - SplitEditorCommand parses $VISUAL and $EDITOR without a shell. ResolveEditor adds no-swap flags.
 //   - Baseline secret redaction runs on every response and on audit log arguments and edits.
 package remotebroker
 
@@ -155,7 +155,7 @@ func ResolveEditor(getenv func(string) string, lookPath func(string) (string, er
 		case "vim":
 			argv = append(argv, "-n", "-i", "NONE", "--cmd", "set nobackup nowritebackup noswapfile noundofile viminfo=")
 		default:
-			warning = "Editor 'vi' is not Vim or Neovim. Verify it does not write swap or backup files."
+			warning = "Editor 'vi' is not Vim or Neovim. Check that it does not write swap or backup files."
 		}
 	case base == "nano":
 		argv = append(argv, "-I")
@@ -185,9 +185,13 @@ func detectViFlavor(binPath string) string {
 	return ""
 }
 
-// SecureTempDir picks a private 0700 directory on tmpfs ($XDG_RUNTIME_DIR then /dev/shm),
-// falling back to $DATA_DIR/tmp with onTmpfs=false only when no tmpfs is available.
+// SecureTempDir picks a private 0700 directory on tmpfs ($XDG_RUNTIME_DIR then /dev/shm).
+// It falls back to $DATA_DIR/tmp with onTmpfs=false when no tmpfs exists.
 func SecureTempDir(dataDir string, getenv func(string) string) (string, bool, error) {
+	return secureTempDirWithCandidates(dataDir, getenv, []string{"/dev/shm"})
+}
+
+func secureTempDirWithCandidates(dataDir string, getenv func(string) string, defaultCandidates []string) (string, bool, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
@@ -196,7 +200,7 @@ func SecureTempDir(dataDir string, getenv func(string) string) (string, bool, er
 	if xdg := strings.TrimSpace(getenv("XDG_RUNTIME_DIR")); xdg != "" && filepath.IsAbs(xdg) {
 		candidates = append(candidates, xdg)
 	}
-	candidates = append(candidates, "/dev/shm")
+	candidates = append(candidates, defaultCandidates...)
 
 	for _, base := range candidates {
 		if !isVerifiedTmpfs(base) {
@@ -252,15 +256,18 @@ func zeroizeAndRemove(path string) {
 		f := os.NewFile(uintptr(fd), path)
 		if st, sErr := f.Stat(); sErr == nil && st.Mode().IsRegular() && st.Size() > 0 && st.Size() <= 8*1024*1024 {
 			zeros := make([]byte, st.Size())
+			// Ignore best-effort overwrite and sync errors before deleting the temporary file.
 			_, _ = f.WriteAt(zeros, 0)
 			_ = f.Sync()
 		}
+		// Ignore close error on temporary file before deletion.
 		_ = f.Close()
 	}
+	// Ignore delete error during best-effort temporary file cleanup.
 	_ = os.Remove(path)
 }
 
-// EditBytesInEditor edits content in a verified mode-0600 tmpfs file and returns the edited bytes.
+// EditBytesInEditor edits content in a checked mode-0600 tmpfs file and returns the edited bytes.
 func EditBytesInEditor(
 	ctx context.Context,
 	dataDir, prefix string,
@@ -276,14 +283,16 @@ func EditBytesInEditor(
 		return nil, err
 	}
 	if warn != "" && stderr != nil {
-		fmt.Fprintf(stderr, "[agbox-remote] WARN: %s\n", warn)
+		// Ignore terminal stderr write error for best-effort editor warning.
+		_, _ = fmt.Fprintf(stderr, "[agbox-remote] WARN: %s\n", warn)
 	}
 	tmpDir, onTmpfs, err := SecureTempDir(dataDir, getenv)
 	if err != nil {
 		return nil, err
 	}
 	if !onTmpfs && stderr != nil {
-		fmt.Fprintf(stderr, "[agbox-remote] WARN: no tmpfs available. Using disk directory %s for temporary edit file.\n", tmpDir)
+		// Ignore terminal stderr write error for best-effort tmpfs warning.
+		_, _ = fmt.Fprintf(stderr, "[agbox-remote] WARN: no tmpfs available. Using disk directory %s for temporary edit file.\n", tmpDir)
 	}
 
 	tmp, err := os.CreateTemp(tmpDir, prefix+"-*")
@@ -294,10 +303,12 @@ func EditBytesInEditor(
 	defer zeroizeAndRemove(tmpPath)
 
 	if err := tmp.Chmod(0o600); err != nil {
+		// Close the temporary file before returning the chmod error.
 		_ = tmp.Close()
 		return nil, err
 	}
 	if _, err := tmp.Write(content); err != nil {
+		// Close the temporary file before returning the write error.
 		_ = tmp.Close()
 		return nil, err
 	}
@@ -328,7 +339,10 @@ func EditBytesInEditor(
 		return nil, fmt.Errorf("re-open edited file: %w", err)
 	}
 	f := os.NewFile(uintptr(fd), tmpPath)
-	defer f.Close()
+	defer func() {
+		// Ignore close error on read-only temporary file.
+		_ = f.Close()
+	}()
 
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
@@ -345,6 +359,14 @@ func EditBytesInEditor(
 		return nil, fmt.Errorf("edited content exceeds %d bytes", maxBytes)
 	}
 	return edited, nil
+}
+
+func writePagerFallback(stdout io.Writer, content string) {
+	if stdout == nil {
+		return
+	}
+	// Ignore terminal stdout write error during pager fallback output.
+	_, _ = fmt.Fprintln(stdout, content)
 }
 
 // ViewInPager displays sanitized text in $PAGER or `less -R` (falling back to stdout).
@@ -373,7 +395,7 @@ func ViewInPager(
 		}
 	}
 	if len(argv) == 0 {
-		fmt.Fprintln(stdout, content)
+		writePagerFallback(stdout, content)
 		return
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -381,15 +403,19 @@ func ViewInPager(
 	cmd.Stdin = bytes.NewBufferString(content)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	// ViewInPager feeds content through cmd.Stdin instead of the caller stdin.
 	_ = stdin
 
 	var resume func()
 	if suspendSignals != nil {
 		resume = suspendSignals()
 	}
-	_ = cmd.Run()
+	runErr := cmd.Run()
 	if resume != nil {
 		resume()
+	}
+	if runErr != nil {
+		writePagerFallback(stdout, content)
 	}
 }
 
@@ -409,5 +435,6 @@ func FlushTTYInput(fd int) {
 	if fd < 0 {
 		return
 	}
+	// Ignore ioctl error when fd does not refer to a TTY.
 	_ = unix.IoctlSetInt(fd, unix.TCFLSH, unix.TCIFLUSH)
 }

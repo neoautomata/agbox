@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -308,12 +309,18 @@ func TestNotifyUnixgram(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListenUnixgram failed: %v", err)
 	}
-	defer conn.Close()
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Errorf("close unixgram listener: %v", closeErr)
+		}
+	}()
 
 	if err := Notify(sockPath, "READY=1"); err != nil {
 		t.Fatalf("Notify READY=1 failed: %v", err)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline failed: %v", err)
+	}
 	buf := make([]byte, 64)
 	n, err := conn.Read(buf)
 	if err != nil {
@@ -321,6 +328,32 @@ func TestNotifyUnixgram(t *testing.T) {
 	}
 	if got := string(buf[:n]); got != "READY=1" {
 		t.Fatalf("got %q, want READY=1", got)
+	}
+
+	// Real abstract unixgram (@name) delivery succeeds on Linux.
+	absName := fmt.Sprintf("agbox-test-notify-%d-%d", os.Getpid(), time.Now().UnixNano())
+	absConn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: "\x00" + absName, Net: "unixgram"})
+	if err != nil {
+		t.Fatalf("ListenUnixgram(abstract) failed: %v", err)
+	}
+	defer func() {
+		if closeErr := absConn.Close(); closeErr != nil {
+			t.Errorf("close abstract unixgram listener: %v", closeErr)
+		}
+	}()
+	if err := Notify("@"+absName, "WATCHDOG=1"); err != nil {
+		t.Fatalf("Notify abstract unixgram failed: %v", err)
+	}
+	if err := absConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline(abstract) failed: %v", err)
+	}
+	absBuf := make([]byte, 64)
+	absN, err := absConn.Read(absBuf)
+	if err != nil {
+		t.Fatalf("Read abstract datagram failed: %v", err)
+	}
+	if got := string(absBuf[:absN]); got != "WATCHDOG=1" {
+		t.Fatalf("abstract got %q, want WATCHDOG=1", got)
 	}
 
 	// Empty state is a no-op. Missing socket paths return errors.
@@ -354,14 +387,15 @@ func TestFIFONonBlockingRejection(t *testing.T) {
 		t.Fatalf("Mkfifo(%s): %v", specFIFO, err)
 	}
 
+	errCh := make(chan string, 2)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		if _, err := ParseEnvFile(envFIFO); err == nil || !strings.Contains(err.Error(), "regular file") {
-			t.Errorf("ParseEnvFile(FIFO) = %v, want regular file error", err)
+			errCh <- fmt.Sprintf("ParseEnvFile(FIFO) = %v, want regular file error", err)
 		}
 		if _, err := LoadSpec(dataDir, "fifosvc"); err == nil || !strings.Contains(err.Error(), "non-regular") {
-			t.Errorf("LoadSpec(FIFO) = %v, want non-regular error", err)
+			errCh <- fmt.Sprintf("LoadSpec(FIFO) = %v, want non-regular error", err)
 		}
 	}()
 
@@ -369,6 +403,10 @@ func TestFIFONonBlockingRejection(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("ParseEnvFile or LoadSpec blocked on FIFO without writer")
+	}
+	close(errCh)
+	for msg := range errCh {
+		t.Error(msg)
 	}
 }
 
@@ -467,13 +505,14 @@ func TestSpecValidationAndListSpecsEdgeCases(t *testing.T) {
 		t.Fatalf("ListSpecs(missing) = (%v, %v), want empty", list, err)
 	}
 
-	// Valid cmd mode with explicit MaskMode and DefaultVCS succeeds.
+	// Valid cmd mode with explicit MaskMode, DefaultVCS, and absolute EnvFile succeeds.
 	cmdSpec := Spec{
 		Name:       "runner",
 		Mode:       config.RunModeCmd,
 		Cmd:        "sleep 60",
 		MaskMode:   config.MaskStrict,
 		DefaultVCS: config.VCSAllow,
+		EnvFile:    filepath.Join(dataDir, "runner.env"),
 	}
 	if err := SaveSpec(dataDir, cmdSpec); err != nil {
 		t.Fatalf("SaveSpec(cmdSpec) failed: %v", err)
@@ -506,16 +545,28 @@ func TestSpecValidationAndListSpecsEdgeCases(t *testing.T) {
 		spec Spec
 	}{
 		{"empty-name", Spec{Name: "", Mode: config.RunModeCmd, Cmd: "true"}},
+		{"invalid-agent", Spec{Name: "badagent", Agent: "claude", Mode: config.RunModeCmd, Cmd: "true"}},
+		{"both-agent", Spec{Name: "bothagent", Agent: "both", Mode: config.RunModeCmd, Cmd: "true"}},
+		{"serve-antigravity", Spec{Name: "serveagy", Agent: "antigravity", Mode: config.RunModeServe, Port: 4096}},
+		{"rc-opencode", Spec{Name: "rcoc", Agent: "opencode", Mode: config.RunModeRemoteControl}},
 		{"invalid-mode", Spec{Name: "badmode", Mode: config.RunModeTUI}},
 		{"empty-mode", Spec{Name: "nomode", Mode: ""}},
 		{"cmd-empty", Spec{Name: "emptycmd", Mode: config.RunModeCmd, Cmd: ""}},
 		{"cmd-whitespace", Spec{Name: "blankcmd", Mode: config.RunModeCmd, Cmd: "   \t\n "}},
+		{"cmd-with-port", Spec{Name: "cmdport", Mode: config.RunModeCmd, Cmd: "true", Port: 4096}},
+		{"rc-with-port", Spec{Name: "rcport", Mode: config.RunModeRemoteControl, Port: 4096}},
 		{"serve-port-zero", Spec{Name: "p0", Mode: config.RunModeServe, Port: 0}},
 		{"serve-port-neg", Spec{Name: "pneg", Mode: config.RunModeServe, Port: -1}},
 		{"serve-port-high", Spec{Name: "phigh", Mode: config.RunModeServe, Port: 65536}},
 		{"invalid-mask", Spec{Name: "badmask", Mode: config.RunModeCmd, Cmd: "true", MaskMode: "1"}},
 		{"invalid-vcs", Spec{Name: "badvcs", Mode: config.RunModeCmd, Cmd: "true", DefaultVCS: "bogus"}},
+		{"ro-vcs-hooks", Spec{Name: "rohooks", Mode: config.RunModeCmd, Cmd: "true", ReadOnly: true, DefaultVCS: config.VCSAllowHooks}},
+		{"mask-off-share-hub", Spec{Name: "offhub", Mode: config.RunModeCmd, Cmd: "true", MaskMode: config.MaskOff, ShareHub: true}},
+		{"persist-and-profile", Spec{Name: "persprof", Mode: config.RunModeCmd, Cmd: "true", Persist: true, Profile: "work"}},
+		{"nonet-and-netspecs", Spec{Name: "nonetspec", Mode: config.RunModeCmd, Cmd: "true", NoNet: true, NetSpecs: []string{"public"}}},
 		{"remote-and-no-remote", Spec{Name: "bothrem", Mode: config.RunModeCmd, Cmd: "true", Remote: true, NoRemote: true}},
+		{"relative-envfile", Spec{Name: "relenv", Mode: config.RunModeCmd, Cmd: "true", EnvFile: "relative/secrets.env"}},
+		{"ctrl-envfile", Spec{Name: "ctrlenv", Mode: config.RunModeCmd, Cmd: "true", EnvFile: "/tmp/bad\n.env"}},
 	}
 	for _, tc := range invalidSpecs {
 		t.Run("save-"+tc.name, func(t *testing.T) {
@@ -525,7 +576,7 @@ func TestSpecValidationAndListSpecsEdgeCases(t *testing.T) {
 		})
 	}
 
-	// LoadSpec rejects invalid name, corrupt JSON, name mismatch, invalid mode/cmd/port/mask/vcs, and oversized spec.
+	// LoadSpec rejects invalid name, corrupt JSON, name mismatch, invalid mode/cmd/port/mask/vcs, cross-field conflicts, and oversized spec.
 	if _, err := LoadSpec(dataDir, "bad/name"); err == nil {
 		t.Error("LoadSpec accepted invalid name")
 	}
@@ -540,12 +591,19 @@ func TestSpecValidationAndListSpecsEdgeCases(t *testing.T) {
 	}{
 		{"corrupt", []byte("{not-json")},
 		{"mismatch", []byte(`{"name":"other","mode":"cmd","cmd":"true"}`)},
+		{"badagent", []byte(`{"name":"badagent","agent":"bogus","mode":"cmd","cmd":"true"}`)},
 		{"badmode", []byte(`{"name":"badmode","mode":"tui"}`)},
 		{"emptycmd", []byte(`{"name":"emptycmd","mode":"cmd","cmd":""}`)},
 		{"blankcmd", []byte(`{"name":"blankcmd","mode":"cmd","cmd":"  \t "}`)},
+		{"cmdport", []byte(`{"name":"cmdport","mode":"cmd","cmd":"true","port":4096}`)},
 		{"badport", []byte(`{"name":"badport","mode":"serve","port":0}`)},
 		{"badmask", []byte(`{"name":"badmask","mode":"cmd","cmd":"true","mask_mode":"yes"}`)},
 		{"badvcs", []byte(`{"name":"badvcs","mode":"cmd","cmd":"true","default_vcs":"unknown"}`)},
+		{"rohooks", []byte(`{"name":"rohooks","mode":"cmd","cmd":"true","read_only":true,"default_vcs":"vcs-hooks"}`)},
+		{"offhub", []byte(`{"name":"offhub","mode":"cmd","cmd":"true","mask_mode":"off","share_hub":true}`)},
+		{"persprof", []byte(`{"name":"persprof","mode":"cmd","cmd":"true","persist":true,"profile":"dev"}`)},
+		{"nonet", []byte(`{"name":"nonet","mode":"cmd","cmd":"true","no_net":true,"net_specs":["public"]}`)},
+		{"relenv", []byte(`{"name":"relenv","mode":"cmd","cmd":"true","env_file":"secrets.env"}`)},
 		{"bothrem", []byte(`{"name":"bothrem","mode":"cmd","cmd":"true","remote":true,"no_remote":true}`)},
 		{"oversized", bytes.Repeat([]byte(" "), maxSpecFileBytes+1)},
 	}
@@ -555,7 +613,11 @@ func TestSpecValidationAndListSpecsEdgeCases(t *testing.T) {
 			if err := os.WriteFile(p, tc.payload, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			defer os.Remove(p)
+			defer func() {
+				if rmErr := os.Remove(p); rmErr != nil {
+					t.Errorf("remove %s: %v", p, rmErr)
+				}
+			}()
 			if _, err := LoadSpec(dataDir, tc.name); err == nil {
 				t.Errorf("LoadSpec(%s) succeeded, want error", tc.name)
 			}
@@ -581,7 +643,9 @@ func TestSpecValidationAndListSpecsEdgeCases(t *testing.T) {
 	if _, err := ListSpecs(dataDir); err == nil {
 		t.Error("ListSpecs succeeded with corrupt spec")
 	}
-	_ = os.Remove(corruptInList)
+	if err := os.Remove(corruptInList); err != nil {
+		t.Fatalf("remove %s: %v", corruptInList, err)
+	}
 
 	// ListSpecs rejects symlinked services directory.
 	symData := t.TempDir()
@@ -678,9 +742,35 @@ func TestUnitNameQuotingTemplateAndInstallSecurity(t *testing.T) {
 	if err := os.Symlink(victim, filepath.Join(systemdDir2, "user")); err != nil {
 		t.Fatal(err)
 	}
-	unitPath2, _ := TemplateUnitPath(home2, "")
+	unitPath2, err := TemplateUnitPath(home2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := InstallTemplateUnit(unitPath2, unit); err == nil {
 		t.Fatal("InstallTemplateUnit accepted symlinked systemd/user directory")
+	}
+
+	// Symlinked target file agbox@.service rejected without overwriting the symlink target.
+	home3 := t.TempDir()
+	unitPath3, err := TemplateUnitPath(home3, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(unitPath3), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	victimFile := filepath.Join(victim, "victim.txt")
+	if err := os.WriteFile(victimFile, []byte("untouched\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victimFile, unitPath3); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallTemplateUnit(unitPath3, unit); err == nil || !strings.Contains(err.Error(), "non-regular") {
+		t.Fatalf("InstallTemplateUnit(symlinked target file) = %v, want non-regular error", err)
+	}
+	if rawVictim, err := os.ReadFile(victimFile); err != nil || string(rawVictim) != "untouched\n" {
+		t.Fatalf("symlink target file modified: (%q, %v)", string(rawVictim), err)
 	}
 
 	// Relative unit path rejected.
@@ -756,10 +846,16 @@ func TestOSControllerUsernameValidationAndFakeCommands(t *testing.T) {
 		t.Fatalf("DaemonReload: %v", err)
 	}
 	if err := ctl.Enable(ctx, "agbox@web.service", true); err != nil {
-		t.Fatalf("Enable: %v", err)
+		t.Fatalf("Enable(now=true): %v", err)
+	}
+	if err := ctl.Enable(ctx, "agbox@web.service", false); err != nil {
+		t.Fatalf("Enable(now=false): %v", err)
 	}
 	if err := ctl.Disable(ctx, "agbox@web.service", true); err != nil {
-		t.Fatalf("Disable: %v", err)
+		t.Fatalf("Disable(now=true): %v", err)
+	}
+	if err := ctl.Disable(ctx, "agbox@web.service", false); err != nil {
+		t.Fatalf("Disable(now=false): %v", err)
 	}
 	if err := ctl.Start(ctx, "agbox@web.service"); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -776,7 +872,11 @@ func TestOSControllerUsernameValidationAndFakeCommands(t *testing.T) {
 	}
 	var outBuf, errBuf bytes.Buffer
 	if err := ctl.Logs(ctx, "agbox@web.service", true, 50, &outBuf, &errBuf); err != nil || !strings.Contains(outBuf.String(), "log line") {
-		t.Fatalf("Logs = (%q, %v)", outBuf.String(), err)
+		t.Fatalf("Logs(follow=true, lines=50) = (%q, %v)", outBuf.String(), err)
+	}
+	outBuf.Reset()
+	if err := ctl.Logs(ctx, "agbox@web.service", false, 0, &outBuf, &errBuf); err != nil || !strings.Contains(outBuf.String(), "log line") {
+		t.Fatalf("Logs(follow=false, lines=0) = (%q, %v)", outBuf.String(), err)
 	}
 	if enabled, err := ctl.LingerEnabled(ctx, "alice"); err != nil || !enabled {
 		t.Fatalf("LingerEnabled(alice) = (%v, %v), want (true, nil)", enabled, err)
@@ -794,18 +894,104 @@ func TestOSControllerUsernameValidationAndFakeCommands(t *testing.T) {
 	}
 	calls := string(callsBytes)
 	for _, wantCall := range []string{
-		"systemctl --user daemon-reload",
-		"systemctl --user enable --now agbox@web.service",
-		"systemctl --user disable --now agbox@web.service",
-		"systemctl --user start agbox@web.service",
-		"systemctl --user stop agbox@web.service",
-		"systemctl --user restart agbox@web.service",
-		"journalctl --user -u agbox@web.service --no-pager -n 50 -f",
-		"loginctl show-user -p Linger --value -- alice",
-		"loginctl enable-linger -- alice",
+		"systemctl --user daemon-reload\n",
+		"systemctl --user enable --now -- agbox@web.service\n",
+		"systemctl --user enable -- agbox@web.service\n",
+		"systemctl --user disable --now -- agbox@web.service\n",
+		"systemctl --user disable -- agbox@web.service\n",
+		"systemctl --user start -- agbox@web.service\n",
+		"systemctl --user stop -- agbox@web.service\n",
+		"systemctl --user restart -- agbox@web.service\n",
+		"systemctl --user show --property=ActiveState,SubState,UnitFileState -- agbox@web.service\n",
+		"journalctl --user -u agbox@web.service --no-pager -n 50 -f\n",
+		"journalctl --user -u agbox@web.service --no-pager\n",
+		"loginctl show-user -p Linger --value -- alice\n",
+		"loginctl enable-linger -- alice\n",
 	} {
 		if !strings.Contains(calls, wantCall) {
 			t.Errorf("missing expected OSController call %q in:\n%s", wantCall, calls)
+		}
+	}
+}
+
+func TestOSControllerErrorPathsAndLingerFallback(t *testing.T) {
+	ctl := OSController{}
+	ctx := context.Background()
+
+	// Exercise error paths with stderr output and with silent failure.
+	binDir := t.TempDir()
+	fakeSystemctl := `#!/bin/sh
+case "$*" in
+  *silent*) exit 1 ;;
+  *) echo "systemd bus unavailable" >&2; exit 1 ;;
+esac
+`
+	fakeJournalctl := "#!/bin/sh\necho 'journal unavailable' >&2\nexit 1\n"
+	fakeLoginctl := `#!/bin/sh
+if [ "$1" = "enable-linger" ]; then
+  case "$*" in
+    *silentuser*) exit 1 ;;
+    *) echo "polkit denied" >&2; exit 1 ;;
+  esac
+fi
+if [ "$1" = "show-user" ]; then
+  case "$*" in
+    *ambiguoususer*) echo "maybe"; exit 0 ;;
+    *) echo "logind unavailable" >&2; exit 1 ;;
+  esac
+fi
+exit 1
+`
+	for name, body := range map[string]string{
+		"systemctl":  fakeSystemctl,
+		"journalctl": fakeJournalctl,
+		"loginctl":   fakeLoginctl,
+	} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	if err := ctl.Start(ctx, "agbox@web.service"); err == nil || !strings.Contains(err.Error(), "systemd bus unavailable") {
+		t.Errorf("Start(with stderr) = %v, want stderr message", err)
+	}
+	if err := ctl.Start(ctx, "agbox@silent.service"); err == nil || strings.Contains(err.Error(), "systemd bus unavailable") {
+		t.Errorf("Start(silent) = %v, want plain exit error", err)
+	}
+	if _, err := ctl.Status(ctx, "agbox@web.service"); err == nil || !strings.Contains(err.Error(), "systemd bus unavailable") {
+		t.Errorf("Status(with stderr) = %v, want stderr message", err)
+	}
+	if _, err := ctl.Status(ctx, "agbox@silent.service"); err == nil || strings.Contains(err.Error(), "systemd bus unavailable") {
+		t.Errorf("Status(silent) = %v, want plain exit error", err)
+	}
+	var outBuf, errBuf bytes.Buffer
+	if err := ctl.Logs(ctx, "agbox@web.service", false, 10, &outBuf, &errBuf); err == nil || !strings.Contains(err.Error(), "journalctl agbox@web.service") {
+		t.Errorf("Logs(error) = %v, want journalctl error", err)
+	}
+	if err := ctl.EnableLinger(ctx, "alice"); err == nil || !strings.Contains(err.Error(), "polkit denied") {
+		t.Errorf("EnableLinger(with stderr) = %v, want stderr message", err)
+	}
+	if err := ctl.EnableLinger(ctx, "silentuser"); err == nil || strings.Contains(err.Error(), "polkit denied") {
+		t.Errorf("EnableLinger(silent) = %v, want plain exit error", err)
+	}
+
+	// LingerEnabled falls back to /var/lib/systemd/linger/<user> when loginctl fails or returns non-yes/no output.
+	missingUser := "agbox_nonexistent_linger_user_test"
+	if enabled, err := ctl.LingerEnabled(ctx, missingUser); err != nil || enabled {
+		t.Errorf("LingerEnabled(missing fallback) = (%v, %v), want (false, nil)", enabled, err)
+	}
+	if enabled, err := ctl.LingerEnabled(ctx, "ambiguoususer"); err != nil || enabled {
+		t.Errorf("LingerEnabled(ambiguous fallback) = (%v, %v), want (false, nil)", enabled, err)
+	}
+	if entries, err := os.ReadDir("/var/lib/systemd/linger"); err == nil {
+		for _, entry := range entries {
+			if validateUsername(entry.Name()) == nil {
+				if enabled, lErr := ctl.LingerEnabled(ctx, entry.Name()); lErr != nil || !enabled {
+					t.Errorf("LingerEnabled(existing linger file %q) = (%v, %v), want (true, nil)", entry.Name(), enabled, lErr)
+				}
+				break
+			}
 		}
 	}
 }

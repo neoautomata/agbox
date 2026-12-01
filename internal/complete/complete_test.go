@@ -1,7 +1,10 @@
 package complete
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -288,21 +291,29 @@ func TestBashScriptSyntaxAndShellcheck(t *testing.T) {
 		t.Fatal("BashScript missing complete registration")
 	}
 
-	if bashPath, err := exec.LookPath("bash"); err == nil {
+	t.Run("bash -n", func(t *testing.T) {
+		bashPath, err := exec.LookPath("bash")
+		if err != nil {
+			t.Skip("bash not installed")
+		}
 		cmd := exec.Command(bashPath, "-n")
 		cmd.Stdin = strings.NewReader(script)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("bash -n failed: %v\n%s", err, string(out))
 		}
-	}
+	})
 
-	if scPath, err := exec.LookPath("shellcheck"); err == nil {
+	t.Run("shellcheck", func(t *testing.T) {
+		scPath, err := exec.LookPath("shellcheck")
+		if err != nil {
+			t.Skip("shellcheck not installed")
+		}
 		cmd := exec.Command(scPath, "-s", "bash", "-")
 		cmd.Stdin = strings.NewReader(script)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("shellcheck failed: %v\n%s", err, string(out))
 		}
-	}
+	})
 }
 
 func TestCompleteService(t *testing.T) {
@@ -641,9 +652,21 @@ func TestCompleteModeCoverageAndSymmetricShareConflict(t *testing.T) {
 			wantDir:   DirectiveNoFiles,
 		},
 		{
-			name:      "version returns empty",
+			name:      "version empty positional returns empty",
 			args:      []string{"version", ""},
 			wantCands: nil,
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "version flags",
+			args:      []string{"version", "-"},
+			wantCands: basicFlags,
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "version --allow-root prefix",
+			args:      []string{"version", "--a"},
+			wantCands: []string{"--allow-root"},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
@@ -1190,6 +1213,128 @@ printf 'case4=%s|%s\n' "${COMPREPLY[0]}" "${COMPREPLY[1]}"
 	}
 }
 
+func TestBashCompletionsRuntimeDirectives(t *testing.T) {
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not installed")
+	}
+
+	tmpDir := t.TempDir()
+	envFile := filepath.Join(tmpDir, "service-secret.env")
+	policyFile := filepath.Join(tmpDir, "policy-prod.json")
+	cwdDir := filepath.Join(tmpDir, "work-dir")
+	cwdFile := filepath.Join(tmpDir, "work-file.txt")
+	if err := os.WriteFile(envFile, []byte("K=V\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyFile, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cwdDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cwdFile, []byte("not-a-dir\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a fake agbox binary that emits completion directives for each test case.
+	fakeAgbox := filepath.Join(tmpDir, "fake-agbox")
+	fakeScript := `#!/usr/bin/env bash
+case "${3:-}" in
+  skills) printf ':file\n' ;;
+  dirmode) printf ':dir\n' ;;
+  nospacemode) printf './proj:as=\n:nospace\n' ;;
+  *)
+    last="${@: -1}"
+    case "${last}" in
+      --env-file=*|--policy=*) printf ':file\n' ;;
+      --allow-cwd=*) printf ':dir\n' ;;
+      *) printf ':nofiles\n' ;;
+    esac
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeAgbox, []byte(fakeScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	testDriver := BashScript() + fmt.Sprintf(`
+FAKE_AGBOX=%q
+TMPDIR_FIX=%q
+
+# Case 1: plain file directive matches files in tmpDir.
+COMP_WORDBREAKS=" :=	"
+COMP_WORDS=("${FAKE_AGBOX}" "skills" "add" "${TMPDIR_FIX}/service-sec")
+COMP_CWORD=3
+_agbox_completions
+printf 'plain_file=%%s\n' "${COMPREPLY[*]}"
+
+# Case 2: plain dir directive matches directories only, excluding work-file.txt.
+COMP_WORDS=("${FAKE_AGBOX}" "dirmode" "${TMPDIR_FIX}/work-")
+COMP_CWORD=2
+_agbox_completions
+printf 'plain_dir=%%s\n' "${COMPREPLY[*]}"
+
+# Case 3: nospace directive returns candidate cleanly.
+COMP_WORDS=("${FAKE_AGBOX}" "nospacemode" "./proj:a")
+COMP_CWORD=2
+_agbox_completions
+printf 'nospace=%%s\n' "${COMPREPLY[*]}"
+
+# Case 4: --env-file=<path> with '=' in COMP_WORDBREAKS trims '--env-file=' after matching.
+COMP_WORDBREAKS=" :=	"
+COMP_WORDS=("${FAKE_AGBOX}" "service" "add" "--env-file=${TMPDIR_FIX}/service-sec")
+COMP_CWORD=3
+_agbox_completions
+printf 'env_trimmed=%%s\n' "${COMPREPLY[*]}"
+
+# Case 5: --policy=<path> without '=' in COMP_WORDBREAKS preserves '--policy=' prefix.
+COMP_WORDBREAKS=" 	"
+COMP_WORDS=("${FAKE_AGBOX}" "remote" "connect" "--policy=${TMPDIR_FIX}/policy-p")
+COMP_CWORD=3
+_agbox_completions
+printf 'policy_prefixed=%%s\n' "${COMPREPLY[*]}"
+
+# Case 6: --allow-cwd=<path> completes only directories and preserves prefix when '=' is not a wordbreak.
+COMP_WORDBREAKS=" 	"
+COMP_WORDS=("${FAKE_AGBOX}" "remote" "serve" "--allow-cwd=${TMPDIR_FIX}/work-")
+COMP_CWORD=3
+_agbox_completions
+printf 'cwd_prefixed=%%s\n' "${COMPREPLY[*]}"
+
+# Case 7: --allow-cwd=<path> with '=' in COMP_WORDBREAKS trims '--allow-cwd=' and matches only the directory.
+COMP_WORDBREAKS=" :=	"
+COMP_WORDS=("${FAKE_AGBOX}" "remote" "serve" "--allow-cwd=${TMPDIR_FIX}/work-")
+COMP_CWORD=3
+_agbox_completions
+printf 'cwd_trimmed=%%s\n' "${COMPREPLY[*]}"
+`, fakeAgbox, tmpDir)
+
+	cmd := exec.Command(bashPath, "-e")
+	cmd.Stdin = strings.NewReader(testDriver)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash runtime completion test failed: %v\n%s", err, string(out))
+	}
+	got := string(out)
+	for _, want := range []string{
+		"plain_file=" + envFile + "\n",
+		"plain_dir=" + cwdDir + "\n",
+		"nospace=as=\n",
+		"env_trimmed=" + envFile + "\n",
+		"policy_prefixed=--policy=" + policyFile + "\n",
+		"cwd_prefixed=--allow-cwd=" + cwdDir + "\n",
+		"cwd_trimmed=" + cwdDir + "\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("bash completion output missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, cwdFile) {
+		t.Errorf("dir completion unexpectedly matched regular file %q:\n%s", cwdFile, got)
+	}
+}
+
 func TestCompleteRemoteSubcommands(t *testing.T) {
 	p := Providers{
 		Sandboxes: func(filter SandboxFilter) []string {
@@ -1225,6 +1370,30 @@ func TestCompleteRemoteSubcommands(t *testing.T) {
 			wantDir:   DirectiveNoFiles,
 		},
 		{
+			name:      "remote serve --allow-cwd space uses dir directive",
+			args:      []string{"remote", "serve", "--allow-cwd", ""},
+			wantCands: nil,
+			wantDir:   DirectiveDir,
+		},
+		{
+			name:      "remote serve --allow-cwd= uses dir directive",
+			args:      []string{"remote", "serve", "--allow-cwd=/tmp"},
+			wantCands: nil,
+			wantDir:   DirectiveDir,
+		},
+		{
+			name:      "remote serve --listen space uses nofiles",
+			args:      []string{"remote", "serve", "--listen", ""},
+			wantCands: nil,
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "remote serve --port= uses nofiles",
+			args:      []string{"remote", "serve", "--port=8080"},
+			wantCands: nil,
+			wantDir:   DirectiveNoFiles,
+		},
+		{
 			name:      "remote connect flags",
 			args:      []string{"remote", "connect", "--o"},
 			wantCands: []string{"--output-review"},
@@ -1237,10 +1406,46 @@ func TestCompleteRemoteSubcommands(t *testing.T) {
 			wantDir:   DirectiveNoFiles,
 		},
 		{
+			name:      "remote connect --sandbox= completion",
+			args:      []string{"remote", "connect", "--sandbox=agbox-"},
+			wantCands: []string{"--sandbox=agbox-dev", "--sandbox=agbox-prod"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
 			name:      "remote connect policy file directive",
 			args:      []string{"remote", "connect", "--policy", ""},
 			wantCands: nil,
 			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "remote connect --policy= file directive",
+			args:      []string{"remote", "connect", "--policy=/tmp/p"},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "remote connect --audit-log file directive",
+			args:      []string{"remote", "connect", "--audit-log", ""},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "remote connect --audit-log= file directive",
+			args:      []string{"remote", "connect", "--audit-log=/tmp/audit"},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "remote connect --ask-timeout uses nofiles",
+			args:      []string{"remote", "connect", "--ask-timeout", ""},
+			wantCands: nil,
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "remote connect --max-output= uses nofiles",
+			args:      []string{"remote", "connect", "--max-output=1M"},
+			wantCands: nil,
+			wantDir:   DirectiveNoFiles,
 		},
 		{
 			name:      "remote policy subcommands",
@@ -1255,15 +1460,81 @@ func TestCompleteRemoteSubcommands(t *testing.T) {
 			wantDir:   DirectiveFile,
 		},
 		{
+			name:      "remote policy init --output= file directive",
+			args:      []string{"remote", "policy", "init", "--output=/tmp/p"},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
 			name:      "remote policy init short and long flags",
 			args:      []string{"remote", "policy", "init", "-"},
 			wantCands: []string{"-o", "--output", "-f", "--force", "--allow-root", "-h", "--help"},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
+			name:      "remote policy check positional file directive",
+			args:      []string{"remote", "policy", "check", ""},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "remote policy check --policy space uses file directive",
+			args:      []string{"remote", "policy", "check", "--policy", ""},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "remote policy check --policy= uses file directive",
+			args:      []string{"remote", "policy", "check", "--policy=/tmp/p"},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "remote policy check suppresses file directive after --policy flag",
+			args:      []string{"remote", "policy", "check", "--policy", "/tmp/p.json", ""},
+			wantCands: nil,
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "remote policy check suppresses file directive after --policy= flag",
+			args:      []string{"remote", "policy", "check", "--policy=/tmp/p.json", ""},
+			wantCands: nil,
+			wantDir:   DirectiveNoFiles,
+		},
+		{
 			name:      "remote policy test flags before executable",
 			args:      []string{"remote", "policy", "test", "--"},
 			wantCands: []string{"--policy", "--cwd", "--stdin", "--allow-root", "--help"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "remote policy test --policy space uses file directive",
+			args:      []string{"remote", "policy", "test", "--policy", ""},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "remote policy test --policy= uses file directive",
+			args:      []string{"remote", "policy", "test", "--policy=/tmp/p"},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "remote policy test --cwd space uses dir directive",
+			args:      []string{"remote", "policy", "test", "--cwd", ""},
+			wantCands: nil,
+			wantDir:   DirectiveDir,
+		},
+		{
+			name:      "remote policy test --cwd= uses dir directive",
+			args:      []string{"remote", "policy", "test", "--cwd=/tmp"},
+			wantCands: nil,
+			wantDir:   DirectiveDir,
+		},
+		{
+			name:      "remote policy test stops suggesting flags after double dash",
+			args:      []string{"remote", "policy", "test", "--", "-"},
+			wantCands: nil,
 			wantDir:   DirectiveNoFiles,
 		},
 		{

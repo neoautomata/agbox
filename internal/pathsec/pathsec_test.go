@@ -98,7 +98,9 @@ func TestValidateShareHappyAndBoundaryConditions(t *testing.T) {
 
 	// 3. Reject nonexistent or intermediate dangling symlink and wrap os.ErrNotExist.
 	dangling := filepath.Join(projDir, "dangling")
-	_ = os.Symlink("/nonexistent/target", dangling)
+	if err := os.Symlink("/nonexistent/target", dangling); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := ValidateShare(dangling, pol); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expected errors.Is(err, os.ErrNotExist) for dangling symlink, got %v", err)
 	}
@@ -108,19 +110,26 @@ func TestValidateShareHappyAndBoundaryConditions(t *testing.T) {
 
 	// 4. Reject colon or comma in path.
 	colonDir := filepath.Join(home, "bad:dir")
-	_ = os.MkdirAll(colonDir, 0o700)
+	if err := os.MkdirAll(colonDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := ValidateShare(colonDir, pol); err == nil || !strings.Contains(err.Error(), "':'") {
 		t.Errorf("expected colon error, got %v", err)
 	}
 	commaDir := filepath.Join(home, "bad,dir")
-	_ = os.MkdirAll(commaDir, 0o700)
-	if _, err := ValidateShare(commaDir, pol); err == nil {
+	if err := os.MkdirAll(commaDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateShare(commaDir, pol); err == nil || !strings.Contains(err.Error(), "','") {
 		t.Errorf("expected comma error, got %v", err)
 	}
 
 	// 5. Reject path outside $HOME unless AllowOutsideHome is true.
 	outsideDir := t.TempDir()
-	outsideReal, _ := filepath.EvalSymlinks(outsideDir)
+	outsideReal, err := filepath.EvalSymlinks(outsideDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := ValidateShare(outsideReal, pol); err == nil || !strings.Contains(err.Error(), "outside $HOME") {
 		t.Errorf("expected outside $HOME error, got %v", err)
 	}
@@ -130,77 +139,105 @@ func TestValidateShareHappyAndBoundaryConditions(t *testing.T) {
 		t.Errorf("expected outside path to succeed with AllowOutsideHome=true, got %v", err)
 	}
 	// Even with AllowOutsideHome=true, /etc must remain blocked.
-	if _, err := ValidateShare("/etc", polOutside); err == nil {
-		t.Errorf("expected /etc to be blocked even with AllowOutsideHome=true")
+	if _, err := ValidateShare("/etc", polOutside); err == nil || !strings.Contains(err.Error(), "sensitive path") {
+		t.Errorf("expected /etc to be blocked even with AllowOutsideHome=true, got %v", err)
 	}
 
 	// 6. Reject blocklisted paths (~/.ssh, ~/.gemini) and $HOME itself.
 	sshDir := filepath.Join(home, ".ssh")
-	_ = os.MkdirAll(sshDir, 0o700)
-	if _, err := ValidateShare(sshDir, pol); err == nil {
-		t.Errorf("expected ~/.ssh to be blocked")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateShare(sshDir, pol); err == nil || !strings.Contains(err.Error(), "sensitive path") {
+		t.Errorf("expected ~/.ssh to be blocked, got %v", err)
 	}
 	geminiDir := filepath.Join(home, ".gemini")
-	_ = os.MkdirAll(geminiDir, 0o700)
-	if _, err := ValidateShare(geminiDir, pol); err == nil {
-		t.Errorf("expected ~/.gemini to be blocked")
+	if err := os.MkdirAll(geminiDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := ValidateShare(home, pol); err == nil {
-		t.Errorf("expected $HOME itself to be blocked because it contains sensitive subpaths")
+	if _, err := ValidateShare(geminiDir, pol); err == nil || !strings.Contains(err.Error(), "sensitive path") {
+		t.Errorf("expected ~/.gemini to be blocked, got %v", err)
+	}
+	if _, err := ValidateShare(home, pol); err == nil || !strings.Contains(err.Error(), "sensitive path") {
+		t.Errorf("expected $HOME itself to be blocked because it contains sensitive subpaths, got %v", err)
 	}
 
 	// 7. Reject symlinked dotfile targets (e.g. ~/.bashrc -> ~/dotfiles/bashrc).
 	dotfilesDir := filepath.Join(home, "dotfiles")
-	_ = os.MkdirAll(dotfilesDir, 0o700)
-	realBashrc := filepath.Join(dotfilesDir, "bashrc")
-	_ = os.WriteFile(realBashrc, []byte("# rc\n"), 0o600)
-	_ = os.Symlink(realBashrc, filepath.Join(home, ".bashrc"))
-	if _, err := ValidateShare(realBashrc, pol); err == nil {
-		t.Errorf("expected symlinked ~/.bashrc target to be blocked")
+	if err := os.MkdirAll(dotfilesDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := ValidateShare(dotfilesDir, pol); err == nil {
-		t.Errorf("expected parent of symlinked ~/.bashrc target (~/dotfiles) to be blocked")
+	realBashrc := filepath.Join(dotfilesDir, "bashrc")
+	if err := os.WriteFile(realBashrc, []byte("# rc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realBashrc, filepath.Join(home, ".bashrc")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateShare(realBashrc, pol); err == nil || !strings.Contains(err.Error(), "symlinked blocklist entry") {
+		t.Errorf("expected symlinked ~/.bashrc target to be blocked, got %v", err)
+	}
+	if _, err := ValidateShare(dotfilesDir, pol); err == nil || !strings.Contains(err.Error(), "symlinked blocklist entry") {
+		t.Errorf("expected parent of symlinked ~/.bashrc target (~/dotfiles) to be blocked, got %v", err)
 	}
 
 	// 8. Reject sharing VCS directories, subdirectories inside VCS dirs, case-folded VCS names, and VCS control files.
 	gitDir := filepath.Join(projDir, ".git")
 	gitHooksDir := filepath.Join(gitDir, "hooks")
-	_ = os.MkdirAll(gitHooksDir, 0o700)
+	if err := os.MkdirAll(gitHooksDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	gitCfg := filepath.Join(gitDir, "config")
-	_ = os.WriteFile(gitCfg, []byte("[core]\n"), 0o600)
+	if err := os.WriteFile(gitCfg, []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	jjRepoDir := filepath.Join(projDir, ".jj", "repo")
-	_ = os.MkdirAll(jjRepoDir, 0o700)
+	if err := os.MkdirAll(jjRepoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	upperGitDir := filepath.Join(projDir, ".GIT")
-	_ = os.MkdirAll(upperGitDir, 0o700)
+	if err := os.MkdirAll(upperGitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	gitignoreFile := filepath.Join(projDir, ".gitignore")
-	_ = os.WriteFile(gitignoreFile, []byte("*.secret\n"), 0o600)
+	if err := os.WriteFile(gitignoreFile, []byte("*.secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	gitmodulesFile := filepath.Join(projDir, ".gitmodules")
-	_ = os.WriteFile(gitmodulesFile, []byte("[submodule]\n"), 0o600)
+	if err := os.WriteFile(gitmodulesFile, []byte("[submodule]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, blockedVCSPath := range []string{gitDir, gitHooksDir, gitCfg, jjRepoDir, upperGitDir, gitignoreFile, gitmodulesFile} {
-		if _, err := ValidateShare(blockedVCSPath, pol); err == nil {
-			t.Errorf("expected sharing VCS path %s to fail", blockedVCSPath)
+		if _, err := ValidateShare(blockedVCSPath, pol); err == nil || !strings.Contains(err.Error(), "VCS component") {
+			t.Errorf("expected sharing VCS path %s to fail with VCS component error, got %v", blockedVCSPath, err)
 		}
 	}
 	// .github directory is allowed.
 	githubDir := filepath.Join(projDir, ".github")
-	_ = os.MkdirAll(githubDir, 0o700)
+	if err := os.MkdirAll(githubDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := ValidateShare(githubDir, pol); err != nil {
 		t.Errorf("expected .github directory to be allowed, got %v", err)
 	}
 	// ~/.config/jj and ~/.jjconfig.toml must be blocked via DefaultBlocklist.
 	jjCfgDir := filepath.Join(home, ".config", "jj")
-	_ = os.MkdirAll(jjCfgDir, 0o700)
-	if _, err := ValidateShare(jjCfgDir, pol); err == nil {
-		t.Errorf("expected ~/.config/jj to be blocked")
+	if err := os.MkdirAll(jjCfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateShare(jjCfgDir, pol); err == nil || !strings.Contains(err.Error(), "sensitive path") {
+		t.Errorf("expected ~/.config/jj to be blocked, got %v", err)
 	}
 	jjToml := filepath.Join(home, ".jjconfig.toml")
-	_ = os.WriteFile(jjToml, []byte("[user]\n"), 0o600)
-	if _, err := ValidateShare(jjToml, pol); err == nil {
-		t.Errorf("expected ~/.jjconfig.toml to be blocked")
+	if err := os.WriteFile(jjToml, []byte("[user]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateShare(jjToml, pol); err == nil || !strings.Contains(err.Error(), "sensitive path") {
+		t.Errorf("expected ~/.jjconfig.toml to be blocked, got %v", err)
 	}
 	// Control characters in paths must be rejected.
-	if _, err := ValidateShare(projDir+"\x07", pol); err == nil {
-		t.Errorf("expected control character in path to be rejected")
+	if _, err := ValidateShare(projDir+"\x07", pol); err == nil || !strings.Contains(err.Error(), "control character") {
+		t.Errorf("expected control character in path to be rejected, got %v", err)
 	}
 
 	// 9. Reject writable single file with nlink > 1, and allow when ReadOnly=true.
@@ -216,26 +253,44 @@ func TestValidateShareHappyAndBoundaryConditions(t *testing.T) {
 	if _, err := ValidateShare(fileInProj, polRO); err != nil {
 		t.Errorf("expected hardlinked file to be allowed with ReadOnly=true, got %v", err)
 	}
-	_ = os.Remove(hardlinkPeer)
+	if err := os.Remove(hardlinkPeer); err != nil {
+		t.Fatal(err)
+	}
 
 	// 10. Reject non-regular files (FIFO and Unix domain socket).
 	fifoPath := filepath.Join(projDir, "my.fifo")
-	if err := syscall.Mkfifo(fifoPath, 0o600); err == nil {
-		if _, err := ValidateShare(fifoPath, pol); err == nil || !strings.Contains(err.Error(), "non-regular") {
-			t.Errorf("expected error for FIFO, got %v", err)
-		}
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
 	}
-	sockRoot, sErr := os.MkdirTemp("", "psock-")
-	if sErr == nil {
-		defer os.RemoveAll(sockRoot)
-		sockReal, _ := filepath.EvalSymlinks(sockRoot)
-		sockPath := filepath.Join(sockReal, "test.sock")
-		if ln, lErr := net.Listen("unix", sockPath); lErr == nil {
-			defer ln.Close()
-			if _, err := ValidateShare(sockPath, Policy{AllowOutsideHome: true}); err == nil || !strings.Contains(err.Error(), "non-regular") {
-				t.Errorf("expected error for Unix domain socket, got %v", err)
-			}
+	if _, err := ValidateShare(fifoPath, pol); err == nil || !strings.Contains(err.Error(), "non-regular") {
+		t.Errorf("expected non-regular file error for FIFO, got %v", err)
+	}
+
+	sockRoot, err := os.MkdirTemp("", "psock-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(sockRoot); err != nil {
+			t.Errorf("RemoveAll(%q): %v", sockRoot, err)
 		}
+	})
+	sockReal, err := filepath.EvalSymlinks(sockRoot)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", sockRoot, err)
+	}
+	sockPath := filepath.Join(sockReal, "test.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen(%q): %v", sockPath, err)
+	}
+	t.Cleanup(func() {
+		if err := ln.Close(); err != nil {
+			t.Errorf("Close(%q): %v", sockPath, err)
+		}
+	})
+	if _, err := ValidateShare(sockPath, Policy{AllowOutsideHome: true}); err == nil || !strings.Contains(err.Error(), "non-regular") {
+		t.Errorf("expected non-regular file error for Unix domain socket, got %v", err)
 	}
 }
 
@@ -364,7 +419,9 @@ func TestAllDefaultVCSNamesAndBlocklistCategories(t *testing.T) {
 			if _, err := ValidateShare(asFile, pol); err == nil {
 				t.Errorf("expected VCS file %q to be rejected", asFile)
 			}
-			_ = os.Remove(asFile)
+			if err := os.Remove(asFile); err != nil {
+				t.Fatal(err)
+			}
 
 			asDir := filepath.Join(parent, variant)
 			subDir := filepath.Join(asDir, "nested")
@@ -507,6 +564,13 @@ func TestParseShareSpecAndResolveConflicts(t *testing.T) {
 		"a:b:ro",
 		dirA + ":",
 		dirA + ":ro,",
+		dirA + ":,ro",
+		dirA + ":ro,,vcs",
+		dirA + ":vcs,ro,",
+		dirA + ":ro\x07",
+		dirA + "\x00:ro",
+		dirA + ":as=app\x1f",
+		dirA + ":as=",
 		dirA + ":ro,rw",
 		dirA + ":rw,ro",
 		dirA + ":ro,ro",
@@ -526,7 +590,7 @@ func TestParseShareSpecAndResolveConflicts(t *testing.T) {
 		}
 	}
 
-	// 3. ResolveShareSpecs with mixed permissions and alias collision avoidance.
+	// 3. ResolveShareSpecs with mixed permissions, single-file shares, and alias collision avoidance.
 	resolved, err := ResolveShareSpecs([]ShareSpec{s1, s2, s3}, ResolveOpts{
 		Policy:     pol,
 		DefaultRO:  false,
@@ -543,6 +607,27 @@ func TestParseShareSpecAndResolveConflicts(t *testing.T) {
 	}
 	if resolved[2].ReadOnly || resolved[2].VCSPolicy != config.VCSAllowHooks {
 		t.Errorf("resolved[2] = %+v, want rw + vcs-hooks", resolved[2])
+	}
+
+	// Single-file share accepts explicit :mask and clamps default VCSAllow to VCSMask.
+	fileMaskSpec, err := ParseShareSpec(fileNote + ":mask")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileMaskTargets, err := ResolveShareSpecs([]ShareSpec{fileMaskSpec}, ResolveOpts{Policy: pol})
+	if err != nil || len(fileMaskTargets) != 1 || fileMaskTargets[0].IsDir || fileMaskTargets[0].VCSPolicy != config.VCSMask {
+		t.Fatalf("ResolveShareSpecs(file:mask) = (%+v, %v), want file with mask", fileMaskTargets, err)
+	}
+	filePlainSpec, err := ParseShareSpec(fileNote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileClampedTargets, err := ResolveShareSpecs([]ShareSpec{filePlainSpec}, ResolveOpts{
+		Policy:     pol,
+		DefaultVCS: config.VCSAllow,
+	})
+	if err != nil || len(fileClampedTargets) != 1 || fileClampedTargets[0].IsDir || fileClampedTargets[0].VCSPolicy != config.VCSMask {
+		t.Fatalf("ResolveShareSpecs(file, DefaultVCS=vcs) = (%+v, %v), want clamped VCSMask", fileClampedTargets, err)
 	}
 
 	// 4. Unlocked DefaultRO=true + DefaultVCS=VCSAllowHooks allows per-share :rw override (e.g. share add --vcs-hooks sbx dir:rw).
@@ -570,32 +655,58 @@ func TestParseShareSpecAndResolveConflicts(t *testing.T) {
 	}
 
 	// 5. Global locked flag conflicts, file VCS modifier conflict, duplicate host path, nested path, duplicate alias, and space basename without alias must fail.
-	if _, err := ResolveShareSpecs([]ShareSpec{s3}, ResolveOpts{Policy: pol, DefaultRO: true, LockRO: true}); err == nil {
-		t.Error("expected LockRO + :rw conflict to fail")
+	if _, err := ResolveShareSpecs(nil, ResolveOpts{
+		Policy:     pol,
+		DefaultRO:  true,
+		LockRO:     true,
+		DefaultVCS: config.VCSAllowHooks,
+	}); err == nil || !strings.Contains(err.Error(), "cannot combine --ro and --vcs-hooks") {
+		t.Errorf("expected LockRO + DefaultRO + VCSAllowHooks conflict error, got %v", err)
 	}
-	if _, err := ResolveShareSpecs([]ShareSpec{s3}, ResolveOpts{Policy: pol, DefaultVCS: config.VCSMask, LockVCS: true}); err == nil {
-		t.Error("expected LockVCS(mask) + :vcs-hooks conflict to fail")
+	if _, err := ResolveShareSpecs([]ShareSpec{s3}, ResolveOpts{Policy: pol, DefaultRO: true, LockRO: true}); err == nil || !strings.Contains(err.Error(), "flag and modifier disagree") {
+		t.Errorf("expected LockRO + :rw conflict to fail, got %v", err)
 	}
-	fileVCS, _ := ParseShareSpec(fileNote + ":vcs")
-	if _, err := ResolveShareSpecs([]ShareSpec{fileVCS}, ResolveOpts{Policy: pol}); err == nil {
-		t.Error("expected :vcs on single-file share to fail")
+	if _, err := ResolveShareSpecs([]ShareSpec{s3}, ResolveOpts{Policy: pol, DefaultVCS: config.VCSMask, LockVCS: true}); err == nil || !strings.Contains(err.Error(), "flag (mask) and modifier (vcs-hooks) disagree") {
+		t.Errorf("expected LockVCS(mask) + :vcs-hooks conflict to fail, got %v", err)
 	}
-	dupSpec, _ := ParseShareSpec(dirA + ":ro")
-	if _, err := ResolveShareSpecs([]ShareSpec{s1, dupSpec}, ResolveOpts{Policy: pol}); err == nil {
-		t.Error("expected duplicate host path to fail")
+	fileVCS, err := ParseShareSpec(fileNote + ":vcs")
+	if err != nil {
+		t.Fatal(err)
 	}
-	nestedSpec, _ := ParseShareSpec(nestedInA + ":ro")
-	if _, err := ResolveShareSpecs([]ShareSpec{s1, nestedSpec}, ResolveOpts{Policy: pol}); err == nil {
-		t.Error("expected nested host paths to fail")
+	if _, err := ResolveShareSpecs([]ShareSpec{fileVCS}, ResolveOpts{Policy: pol}); err == nil || !strings.Contains(err.Error(), "applies only to directory shares") {
+		t.Errorf("expected :vcs on single-file share to fail, got %v", err)
 	}
-	alias1, _ := ParseShareSpec(dirA + ":as=same")
-	alias2, _ := ParseShareSpec(dirB + ":as=same")
-	if _, err := ResolveShareSpecs([]ShareSpec{alias1, alias2}, ResolveOpts{Policy: pol}); err == nil {
-		t.Error("expected duplicate explicit alias to fail")
+	dupSpec, err := ParseShareSpec(dirA + ":ro")
+	if err != nil {
+		t.Fatal(err)
 	}
-	spaceSpec, _ := ParseShareSpec(spaceDir)
-	if _, err := ResolveShareSpecs([]ShareSpec{spaceSpec}, ResolveOpts{Policy: pol}); err == nil {
-		t.Error("expected space basename without as=<alias> to fail in ResolveShareSpecs")
+	if _, err := ResolveShareSpecs([]ShareSpec{s1, dupSpec}, ResolveOpts{Policy: pol}); err == nil || !strings.Contains(err.Error(), "duplicate share path") {
+		t.Errorf("expected duplicate host path to fail, got %v", err)
+	}
+	nestedSpec, err := ParseShareSpec(nestedInA + ":ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveShareSpecs([]ShareSpec{s1, nestedSpec}, ResolveOpts{Policy: pol}); err == nil || !strings.Contains(err.Error(), "overlapping share paths") {
+		t.Errorf("expected nested host paths to fail, got %v", err)
+	}
+	alias1, err := ParseShareSpec(dirA + ":as=same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias2, err := ParseShareSpec(dirB + ":as=same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveShareSpecs([]ShareSpec{alias1, alias2}, ResolveOpts{Policy: pol}); err == nil || !strings.Contains(err.Error(), "duplicate guest share name") {
+		t.Errorf("expected duplicate explicit alias to fail, got %v", err)
+	}
+	spaceSpec, err := ParseShareSpec(spaceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveShareSpecs([]ShareSpec{spaceSpec}, ResolveOpts{Policy: pol}); err == nil || !strings.Contains(err.Error(), "invalid guest share name") {
+		t.Errorf("expected space basename without as=<alias> to fail in ResolveShareSpecs, got %v", err)
 	}
 }
 
@@ -650,53 +761,6 @@ func TestValidateGuestAlias(t *testing.T) {
 				t.Errorf("ValidateGuestAlias(%q) succeeded, want error", tc.alias)
 			}
 		})
-	}
-}
-
-func TestResolveShareSpecsConflictPermutations(t *testing.T) {
-	pol := Policy{HomeReal: "/home/user", AllowOutsideHome: true}
-
-	// LockRO + DefaultRO true with DefaultVCS VCSAllowHooks fails immediately.
-	_, err := ResolveShareSpecs(nil, ResolveOpts{
-		Policy:     pol,
-		DefaultRO:  true,
-		LockRO:     true,
-		DefaultVCS: config.VCSAllowHooks,
-	})
-	if err == nil || !strings.Contains(err.Error(), "cannot combine --ro and --vcs-hooks") {
-		t.Fatalf("expected LockRO + DefaultRO + VCSAllowHooks conflict error, got %v", err)
-	}
-
-	// LockRO true rejects disagreeing access modifier.
-	specRW := ShareSpec{RawPath: "/home/user", ReadOnly: false, HasAccessOpt: true}
-	_, err = ResolveShareSpecs([]ShareSpec{specRW}, ResolveOpts{
-		Policy:    pol,
-		DefaultRO: true,
-		LockRO:    true,
-	})
-	if err == nil || !strings.Contains(err.Error(), "flag and modifier disagree") {
-		t.Errorf("expected LockRO conflict error, got %v", err)
-	}
-
-	// LockVCS true rejects disagreeing VCS modifier.
-	specVCS := ShareSpec{RawPath: "/home/user", VCSPolicy: config.VCSAllow, HasVCSOpt: true}
-	_, err = ResolveShareSpecs([]ShareSpec{specVCS}, ResolveOpts{
-		Policy:     pol,
-		DefaultVCS: config.VCSMask,
-		LockVCS:    true,
-	})
-	if err == nil || !strings.Contains(err.Error(), "flag (mask) and modifier (vcs) disagree") {
-		t.Errorf("expected LockVCS conflict error, got %v", err)
-	}
-
-	// Read-only share cannot enable vcs-hooks.
-	specHooks := ShareSpec{RawPath: "/home/user", VCSPolicy: config.VCSAllowHooks, HasVCSOpt: true}
-	_, err = ResolveShareSpecs([]ShareSpec{specHooks}, ResolveOpts{
-		Policy:    pol,
-		DefaultRO: true,
-	})
-	if err == nil || !strings.Contains(err.Error(), "read-only share cannot enable vcs-hooks") {
-		t.Errorf("expected ro + vcs-hooks conflict error, got %v", err)
 	}
 }
 
@@ -863,8 +927,12 @@ func TestValidateShareDanglingAndPartialSymlinkBlocklistEntries(t *testing.T) {
 	// Case 3: dangling relative symlink loop in blocklist terminates cleanly.
 	loopA := filepath.Join(home, ".zshrc")
 	loopB := filepath.Join(home, ".zprofile")
-	_ = os.Symlink(".zprofile", loopA)
-	_ = os.Symlink(".zshrc", loopB)
+	if err := os.Symlink(".zprofile", loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".zshrc", loopB); err != nil {
+		t.Fatal(err)
+	}
 	cleanProj := filepath.Join(home, "clean-proj")
 	if err := os.MkdirAll(cleanProj, 0o700); err != nil {
 		t.Fatal(err)
@@ -907,24 +975,6 @@ func TestCheckDisjointHostPathsEdges(t *testing.T) {
 		{HostPath: "/home/u/proj-2"},
 	}); err != nil {
 		t.Errorf("expected sibling prefixes to be disjoint, got %v", err)
-	}
-}
-
-func TestParseShareSpecMalformedModifierEdges(t *testing.T) {
-	cases := []string{
-		"/home/u/proj:ro,",
-		"/home/u/proj:,ro",
-		"/home/u/proj:ro,,vcs",
-		"/home/u/proj:ro\x07",
-		"/home/u/proj\x00:ro",
-		"/home/u/proj:as=app\x1f",
-		"/home/u/proj:as=",
-		"/home/u/proj:vcs,ro,",
-	}
-	for _, raw := range cases {
-		if _, err := ParseShareSpec(raw); err == nil {
-			t.Errorf("ParseShareSpec(%q) succeeded, want error", raw)
-		}
 	}
 }
 

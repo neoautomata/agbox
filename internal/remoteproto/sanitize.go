@@ -18,6 +18,16 @@ const (
 	MaxRedactPatternBytes = 1024
 )
 
+func writeBuilderf(b *strings.Builder, format string, args ...any) {
+	// strings.Builder.Write never returns an error.
+	_, _ = fmt.Fprintf(b, format, args...)
+}
+
+func writeBufferf(b *bytes.Buffer, format string, args ...any) {
+	// bytes.Buffer.Write never returns an error.
+	_, _ = fmt.Fprintf(b, format, args...)
+}
+
 // SanitizeLine renders untrusted text safely for an operator terminal.
 // It permits only printable ASCII (0x20-0x7E) and escapes all C0, DEL, C1,
 // BiDi/format runes, invalid UTF-8 bytes, and non-ASCII characters.
@@ -40,21 +50,21 @@ func SanitizeLine(s string) string {
 			case '\t':
 				b.WriteString(`\t`)
 			default:
-				fmt.Fprintf(&b, `\x%02x`, c)
+				writeBuilderf(&b, `\x%02x`, c)
 			}
 			i++
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size == 1 {
-			fmt.Fprintf(&b, `\x%02x`, s[i])
+			writeBuilderf(&b, `\x%02x`, s[i])
 			i++
 			continue
 		}
 		if r <= 0xFFFF {
-			fmt.Fprintf(&b, `\u%04x`, r)
+			writeBuilderf(&b, `\u%04x`, r)
 		} else {
-			fmt.Fprintf(&b, `\U%08x`, r)
+			writeBuilderf(&b, `\U%08x`, r)
 		}
 		i += size
 	}
@@ -63,8 +73,21 @@ func SanitizeLine(s string) string {
 
 // SanitizeMultiline renders untrusted multiline text with a fixed line prefix and caps.
 func SanitizeMultiline(s, linePrefix string, maxLines, maxBytes int) string {
+	truncatedBytes := 0
 	if maxBytes > 0 && len(s) > maxBytes {
-		s = s[:maxBytes]
+		cut := maxBytes
+		// Walk back at most 3 bytes to avoid splitting a valid multi-byte UTF-8 rune.
+		for back := 1; back < utf8.UTFMax && cut-back >= 0; back++ {
+			if utf8.RuneStart(s[cut-back]) {
+				_, size := utf8.DecodeRuneInString(s[cut-back:])
+				if cut-back+size > cut {
+					cut -= back
+				}
+				break
+			}
+		}
+		truncatedBytes = len(s) - cut
+		s = s[:cut]
 	}
 	rawLines := strings.Split(s, "\n")
 	truncatedLines := 0
@@ -81,7 +104,10 @@ func SanitizeMultiline(s, linePrefix string, maxLines, maxBytes int) string {
 		b.WriteString(SanitizeLine(line))
 	}
 	if truncatedLines > 0 {
-		fmt.Fprintf(&b, "\n%s... (%d more line(s))", linePrefix, truncatedLines)
+		writeBuilderf(&b, "\n%s... (%d more line(s))", linePrefix, truncatedLines)
+	}
+	if truncatedBytes > 0 {
+		writeBuilderf(&b, "\n%s... (%d more byte(s) truncated)", linePrefix, truncatedBytes)
 	}
 	return b.String()
 }
@@ -103,19 +129,19 @@ func EscapeJSONControls(raw []byte) []byte {
 		}
 		r, size := utf8.DecodeRune(raw[i:])
 		if r == utf8.RuneError && size == 1 {
-			fmt.Fprintf(&b, `\u%04x`, raw[i])
+			writeBufferf(&b, `\u%04x`, raw[i])
 			i++
 			continue
 		}
 		if (r >= 0x80 && r <= 0x9F) || unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Cs, r) || unicode.Is(unicode.Co, r) {
 			if r <= 0xFFFF {
-				fmt.Fprintf(&b, `\u%04x`, r)
+				writeBufferf(&b, `\u%04x`, r)
 			} else {
 				// JSON uses UTF-16 surrogate pairs for runes above U+FFFF.
 				rPrime := r - 0x10000
 				hi := 0xD800 + (rPrime >> 10)
 				lo := 0xDC00 + (rPrime & 0x3FF)
-				fmt.Fprintf(&b, `\u%04x\u%04x`, hi, lo)
+				writeBufferf(&b, `\u%04x\u%04x`, hi, lo)
 			}
 		} else {
 			b.Write(raw[i : i+size])
@@ -171,26 +197,32 @@ type redactRule struct {
 	replacement []byte
 }
 
+const secretAssignKeyPrefix = `["']?(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret)["']?\s*[:=]\s*`
+
 var builtinRedactSpecs = []struct {
 	pattern     string
 	replacement string
 }{
-	// Complete or truncated PEM private key blocks.
-	{`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)`, `[REDACTED:PRIVATE_KEY]`},
+	// Complete or truncated PEM and PGP private key blocks.
+	{`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)`, `[REDACTED:PRIVATE_KEY]`},
 	// AWS access and temporary session keys.
 	{`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`, `[REDACTED:AWS_KEY]`},
 	// GitHub, GitLab, Slack, OpenAI, Anthropic, and Google tokens.
-	{`\b(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})\b`, `[REDACTED:TOKEN]`},
+	{`\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})\b`, `[REDACTED:TOKEN]`},
 	// JWT tokens (three base64url segments starting with eyJ).
 	{`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`, `[REDACTED:JWT]`},
-	// Authorization headers (Bearer or Basic).
-	{`(?i)(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"']+`, `${1}[REDACTED:AUTH]`},
-	// Cookie and Set-Cookie headers.
-	{`(?i)((?:Set-)?Cookie\s*:\s*)[^\r\n]+`, `${1}[REDACTED:COOKIE]`},
-	// URL credentials (scheme://user:pass@host).
-	{`([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+(@)`, `${1}[REDACTED:PASS]${2}`},
-	// JSON, YAML, or KEY=VALUE secret assignments.
-	{`(?i)((?:["']?(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret)["']?\s*[:=]\s*["']?))([^\s"',}\[\]]{4,})`, `${1}[REDACTED:SECRET]`},
+	// Authorization headers (Bearer or Basic), skipping already-redacted placeholders.
+	{`(?i)(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"'\[][^\s"']*`, `${1}[REDACTED:AUTH]`},
+	// Cookie and Set-Cookie headers, skipping already-redacted placeholders.
+	{`(?i)((?:Set-)?Cookie\s*:\s*)[^\s\r\n\[][^\r\n]*`, `${1}[REDACTED:COOKIE]`},
+	// URL credentials (scheme://user:pass@host), skipping already-redacted placeholders.
+	{`([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:)[^/\s@\[][^/\s@]*(@)`, `${1}[REDACTED:PASS]${2}`},
+	// Double-quoted secret assignments, including values that contain spaces.
+	{`(?i)(` + secretAssignKeyPrefix + `")[^"\r\n\[][^"\r\n]{3,}("|\r|\n|\z)`, `${1}[REDACTED:SECRET]${2}`},
+	// Single-quoted secret assignments, including values that contain spaces.
+	{`(?i)(` + secretAssignKeyPrefix + `')[^'\r\n\[][^'\r\n]{3,}('|\r|\n|\z)`, `${1}[REDACTED:SECRET]${2}`},
+	// Unquoted JSON, YAML, or KEY=VALUE secret assignments.
+	{`(?i)(` + secretAssignKeyPrefix + `)[^\s"',}\[\]][^\s"',}\]]{3,}`, `${1}[REDACTED:SECRET]`},
 }
 
 // Redactor applies baseline and custom regular-expression secret masking.
@@ -199,21 +231,24 @@ type Redactor struct {
 	rules   []redactRule
 }
 
-// NewRedactor compiles built-in secret patterns and optional extra regex patterns.
-func NewRedactor(enabled bool, extraPatterns []string) (*Redactor, error) {
-	if !enabled {
-		return &Redactor{enabled: false}, nil
-	}
+// NewRedactor compiles optional built-in secret patterns and extra regex patterns.
+func NewRedactor(enableBuiltin bool, extraPatterns []string) (*Redactor, error) {
 	if len(extraPatterns) > MaxExtraRedactPatterns {
 		return nil, fmt.Errorf("too many redaction patterns: %d exceeds limit %d", len(extraPatterns), MaxExtraRedactPatterns)
 	}
-	rules := make([]redactRule, 0, len(builtinRedactSpecs)+len(extraPatterns))
-	for _, sp := range builtinRedactSpecs {
-		re, err := regexp.Compile(sp.pattern)
-		if err != nil {
-			return nil, fmt.Errorf("compile built-in redaction pattern: %w", err)
+	capRules := len(extraPatterns)
+	if enableBuiltin {
+		capRules += len(builtinRedactSpecs)
+	}
+	rules := make([]redactRule, 0, capRules)
+	if enableBuiltin {
+		for _, sp := range builtinRedactSpecs {
+			re, err := regexp.Compile(sp.pattern)
+			if err != nil {
+				return nil, fmt.Errorf("compile built-in redaction pattern: %w", err)
+			}
+			rules = append(rules, redactRule{re: re, replacement: []byte(sp.replacement)})
 		}
-		rules = append(rules, redactRule{re: re, replacement: []byte(sp.replacement)})
 	}
 	for i, pat := range extraPatterns {
 		if pat == "" {
@@ -228,7 +263,7 @@ func NewRedactor(enabled bool, extraPatterns []string) (*Redactor, error) {
 		}
 		rules = append(rules, redactRule{re: re, replacement: []byte(`[REDACTED:CUSTOM]`)})
 	}
-	return &Redactor{enabled: true, rules: rules}, nil
+	return &Redactor{enabled: len(rules) > 0, rules: rules}, nil
 }
 
 // RedactBytes masks secret patterns in data and returns the redacted bytes and match count.

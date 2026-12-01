@@ -118,7 +118,7 @@ func (a *appRuntime) listSandboxShares(sandbox string, running bool, runFilterDi
 			return fmt.Errorf("query workspace hub for %s: %w", sandbox, err)
 		}
 		if len(live) == 0 {
-			fmt.Fprintf(a.Stdout, "No shares mounted in %s (/workspace hub is empty).\n", sandbox)
+			a.outf("No shares mounted in %s (/workspace hub is empty).\n", sandbox)
 			return nil
 		}
 		for _, sh := range live {
@@ -131,14 +131,14 @@ func (a *appRuntime) listSandboxShares(sandbox string, running bool, runFilterDi
 			if vcsPol == "" {
 				vcsPol = config.VCSMask
 			}
-			fmt.Fprintf(a.Stdout, "/workspace/%s\tmode=%s\tvcs=%s\ttype=%s\topen_writable=%d\thost=%s\n",
+			a.outf("/workspace/%s\tmode=%s\tvcs=%s\ttype=%s\topen_writable=%d\thost=%s\n",
 				sh.GuestName, mode, vcsPol, kind, sh.OpenWritableFDs, sh.HostPath)
 		}
 		return nil
 	}
 
 	if len(meta.Shares) == 0 {
-		fmt.Fprintf(a.Stdout, "No shares configured on %s.\n", sandbox)
+		a.outf("No shares configured on %s.\n", sandbox)
 		return nil
 	}
 	for _, sh := range meta.Shares {
@@ -148,7 +148,7 @@ func (a *appRuntime) listSandboxShares(sandbox string, running bool, runFilterDi
 			kind = "file"
 		}
 		vcsPol := sh.EffectiveVCSPolicy()
-		fmt.Fprintf(a.Stdout, "/workspace/%s\tmode=%s\tvcs=%s\ttype=%s\thost=%s\n",
+		a.outf("/workspace/%s\tmode=%s\tvcs=%s\ttype=%s\thost=%s\n",
 			sh.GuestName, mode, vcsPol, kind, sh.HostPath)
 	}
 	return nil

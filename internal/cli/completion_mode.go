@@ -66,6 +66,7 @@ func (a *appRuntime) runHiddenComplete(args []string) int {
 		args = args[1:]
 	}
 	res := complete.Complete(args, a.completionProviders())
+	// Ignore stdout write errors because hidden completion runs best-effort in shell hooks.
 	_, _ = io.WriteString(a.Stdout, complete.FormatResult(res))
 	return 0
 }

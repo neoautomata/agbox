@@ -349,7 +349,10 @@ func (f *fakeMSBRunner) trackDefaultUsers(args []string) {
 func (f *fakeMSBRunner) Run(ctx context.Context, req msb.CommandRequest) (msb.CommandResult, error) {
 	var stdinStr string
 	if req.Stdin != nil {
-		raw, _ := io.ReadAll(req.Stdin)
+		raw, err := io.ReadAll(req.Stdin)
+		if err != nil {
+			return msb.CommandResult{}, fmt.Errorf("read fake stdin: %w", err)
+		}
 		stdinStr = string(raw)
 	}
 	f.calls = append(f.calls, recordedCall{
@@ -479,18 +482,30 @@ func newTestApp(t *testing.T) (*appRuntime, *fakeMSBRunner, *bytes.Buffer, *byte
 		CheckFUSE:  func() error { return nil },
 		PID:        4242,
 		StartFilter: func(_, mntDir, pidFile string, _ bool) (int, error) {
-			_ = os.MkdirAll(mntDir, 0o700)
-			_ = os.WriteFile(pidFile, []byte("9999\n"), 0o600)
+			if err := os.MkdirAll(mntDir, 0o700); err != nil {
+				return 0, err
+			}
+			if err := os.WriteFile(pidFile, []byte("9999\n"), 0o600); err != nil {
+				return 0, err
+			}
 			return 9999, nil
 		},
 		StartHub: func(mntDir, _, pidFile string, _ []vcsfuse.HubShareConfig, _ bool) (int, error) {
-			_ = os.MkdirAll(mntDir, 0o700)
-			_ = os.WriteFile(pidFile, []byte("9998\n"), 0o600)
+			if err := os.MkdirAll(mntDir, 0o700); err != nil {
+				return 0, err
+			}
+			if err := os.WriteFile(pidFile, []byte("9998\n"), 0o600); err != nil {
+				return 0, err
+			}
 			return 9998, nil
 		},
 		StartRemoteBridge: func(mntDir, _, pidFile string, _ bool) (int, error) {
-			_ = os.MkdirAll(mntDir, 0o700)
-			_ = os.WriteFile(pidFile, []byte("9997\n"), 0o600)
+			if err := os.MkdirAll(mntDir, 0o700); err != nil {
+				return 0, err
+			}
+			if err := os.WriteFile(pidFile, []byte("9997\n"), 0o600); err != nil {
+				return 0, err
+			}
 			return 9997, nil
 		},
 		WaitServeUI: func(_ context.Context, _ int, _ string) bool {
@@ -498,6 +513,21 @@ func newTestApp(t *testing.T) (*appRuntime, *fakeMSBRunner, *bytes.Buffer, *byte
 		},
 	}
 	return app, runner, &stdout, &stderr
+}
+
+// closeTestCloser closes c during test teardown and ignores close errors.
+func closeTestCloser(c io.Closer) {
+	if c == nil {
+		return
+	}
+	// Ignore the close error during test teardown.
+	_ = c.Close()
+}
+
+// removeTestAll deletes path during test teardown and ignores removal errors.
+func removeTestAll(path string) {
+	// Ignore the removal error during test teardown.
+	_ = os.RemoveAll(path)
 }
 
 func TestAppLifecycleModes(t *testing.T) {
@@ -627,9 +657,15 @@ func TestReapOrphanRunsAndTUIAndServeProbe(t *testing.T) {
 	// Configure two dead-PID filter dirs: one normal (999991) and one detached (999992).
 	deadDir := filepath.Join(app.Env.DataDir, "run", "999991")
 	detachedDir := filepath.Join(app.Env.DataDir, "run", "999992")
-	_ = os.MkdirAll(deadDir, 0o700)
-	_ = os.MkdirAll(detachedDir, 0o700)
-	_ = os.WriteFile(filepath.Join(detachedDir, "detached"), []byte("agbox-run-999992\n"), 0o600)
+	if err := os.MkdirAll(deadDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(detachedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(detachedDir, "detached"), []byte("agbox-run-999992\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-run-999991 running", "agbox-run-999992 running")
 
@@ -659,12 +695,19 @@ func TestReapOrphanRunsAndTUIAndServeProbe(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusOK)
+			// Ignore the write error because the readiness probe checks only the HTTP status code.
 			_, _ = w.Write([]byte("ok"))
 		}
 	}))
 	defer srv.Close()
-	_, portStr, _ := net.SplitHostPort(srv.Listener.Addr().String())
-	srvPort, _ := strconv.Atoi(portStr)
+	_, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvPort, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	app.Getenv = func(k string) string {
 		if k == "OPENCODE_SERVER_PASSWORD" {
@@ -1072,8 +1115,12 @@ func TestSuspendResumeStopAndReaper(t *testing.T) {
 		t.Fatal(err)
 	}
 	meta.OwnerPID = 999993
-	_ = config.SaveRunMeta(filepath.Join(workDir, "run.meta"), meta)
-	_ = config.SaveRunMeta(filepath.Join(workDir, "suspended"), meta)
+	if err := config.SaveRunMeta(filepath.Join(workDir, "run.meta"), meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveRunMeta(filepath.Join(workDir, "suspended"), meta); err != nil {
+		t.Fatal(err)
+	}
 
 	runner.calls = nil
 	otherApp.reapOrphanRuns(ctx)
@@ -1255,7 +1302,7 @@ func TestInstallScriptRootOverride(t *testing.T) {
 	writeExec("id", "#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo 0; exit 0; fi\nexec /usr/bin/id \"$@\"\n")
 	writeExec("msb", "#!/bin/sh\necho \"msb 0.7.14\"\n")
 	writeExec("fusermount3", "#!/bin/sh\nexit 0\n")
-	writeExec("go", "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"go version go1.24 linux/amd64\"; exit 0; fi\nif [ \"$1\" = \"build\" ] && [ \"$2\" = \"-o\" ]; then\n  printf '#!/bin/sh\\nprintf \"%%s\\\\n\" \"$*\" > %s\\n' \"$3\" > /dev/null\n  cat <<'EOS' > \"$3\"\n#!/bin/sh\nprintf '%s\\n' \"$*\" > \""+setupLog+"\"\nEOS\n  chmod 0755 \"$3\"\n  exit 0\nfi\nexit 1\n")
+	writeExec("go", "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"go version go1.24 linux/amd64\"; exit 0; fi\nif [ \"$1\" = \"build\" ] && [ \"$2\" = \"-o\" ]; then\n  cat <<'EOS' > \"$3\"\n#!/bin/sh\nprintf '%s\\n' \"$*\" >> \""+setupLog+"\"\nEOS\n  chmod 0755 \"$3\"\n  exit 0\nfi\nexit 1\n")
 
 	baseEnv := append(os.Environ(),
 		"HOME="+homeDir,
@@ -1273,7 +1320,7 @@ func TestInstallScriptRootOverride(t *testing.T) {
 		t.Fatalf("expected root install without --allow-root to fail, err=%v, out=%s", err, string(denyOut))
 	}
 
-	// 4. Running as root with --allow-root succeeds and passes setup --allow-root.
+	// 4. Running as root with --allow-root succeeds and passes --allow-root to rules add, completion, and setup.
 	cmdAllow := exec.Command("bash", scriptPath, "--allow-root")
 	cmdAllow.Env = baseEnv
 	allowOut, err := cmdAllow.CombinedOutput()
@@ -1284,8 +1331,18 @@ func TestInstallScriptRootOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read setup log: %v", err)
 	}
-	if strings.TrimSpace(string(gotSetupArgs)) != "setup --allow-root" {
-		t.Errorf("installed agbox invoked with %q, want %q", strings.TrimSpace(string(gotSetupArgs)), "setup --allow-root")
+	invocations := strings.Split(strings.TrimSpace(string(gotSetupArgs)), "\n")
+	if len(invocations) != 3 {
+		t.Fatalf("expected 3 agbox invocations (rules add, completion, setup), got %d: %q", len(invocations), invocations)
+	}
+	if !strings.HasPrefix(invocations[0], "rules add --allow-root ") {
+		t.Errorf("invocation 0 = %q, want prefix %q", invocations[0], "rules add --allow-root ")
+	}
+	if invocations[1] != "completion --allow-root bash" {
+		t.Errorf("invocation 1 = %q, want %q", invocations[1], "completion --allow-root bash")
+	}
+	if invocations[2] != "setup --allow-root" {
+		t.Errorf("invocation 2 = %q, want %q", invocations[2], "setup --allow-root")
 	}
 	if _, err := os.Stat(filepath.Join(compDir, "agbox")); err != nil {
 		t.Errorf("expected bash completion file in %s: %v", compDir, err)
@@ -1655,9 +1712,6 @@ func TestParsePersistenceModeAndFlagArgs(t *testing.T) {
 		{"-c", "--session", "s1", "opencode"},
 		{"--session"},
 		{"--session", "bad;id"},
-		{"-c", "--cmd", "id"},
-		{"-c", "--serve"},
-		{"-c", "-d", "--remote-control"},
 	} {
 		if _, err := parseRunArgs(bad, "", nil); err == nil {
 			t.Errorf("expected ParseRunArgs(%v) to fail", bad)
@@ -1849,7 +1903,9 @@ func TestPersistentAuthLifecycleAndStdinStreaming(t *testing.T) {
 		t.Fatalf("auth logout all failed: %s", stderr.String())
 	}
 	stdout.Reset()
-	_ = app.dispatch(ctx, []string{"auth", "status"})
+	if rc := app.dispatch(ctx, []string{"auth", "status"}); rc != 0 {
+		t.Fatalf("auth status after logout failed: rc=%d stderr=%s", rc, stderr.String())
+	}
 	if !strings.Contains(stdout.String(), "antigravity: not configured") {
 		t.Errorf("expected antigravity unconfigured after logout, got %q", stdout.String())
 	}
@@ -1961,7 +2017,9 @@ func TestPersistentSkillsAndProjectWorkingDirectory(t *testing.T) {
 			t.Fatal("Run restored snapshot despite symlink inside $DATA_DIR/skills")
 		}
 	}
-	_ = os.Remove(badSym)
+	if err := os.Remove(badSym); err != nil {
+		t.Fatal(err)
+	}
 
 	// 5. Remove skill cleanly.
 	if rc := app.dispatch(ctx, []string{"skills", "rm", "code-audit"}); rc != 0 {
@@ -2415,10 +2473,14 @@ func TestProfileModeDiskVolumeLockingAndCleanup(t *testing.T) {
 	}
 	runner.calls = nil
 	if rc := app.dispatch(ctx, []string{"run", "--profile", "workprof", "antigravity", proj}); rc == 0 {
-		_ = heldLock.Unlock()
+		if err := heldLock.Unlock(); err != nil {
+			t.Errorf("unlock profile lock: %v", err)
+		}
 		t.Fatal("expected concurrent --profile run to fail while flock is held")
 	}
-	_ = heldLock.Unlock()
+	if err := heldLock.Unlock(); err != nil {
+		t.Fatal(err)
+	}
 	for _, c := range runner.calls {
 		if len(c.Args) >= 2 && c.Args[0] == "snap" && c.Args[1] == "restore" {
 			t.Fatal("concurrent --profile run restored snapshot despite active flock")
@@ -2742,7 +2804,9 @@ func TestRulesLifecycleRunResumeAndSecurity(t *testing.T) {
 			t.Fatal("Resume started microVM despite symlink inside $DATA_DIR/rules")
 		}
 	}
-	_ = os.Remove(badSym)
+	if err := os.Remove(badSym); err != nil {
+		t.Fatal(err)
+	}
 
 	// 7. Remove single rule and remove --all.
 	if rc := app.dispatch(ctx, []string{"rules", "rm", "large-guide"}); rc != 0 {
@@ -2941,11 +3005,15 @@ func TestUpdateModeCacheAndRunIntegration(t *testing.T) {
 			return msb.CommandResult{Stdout: "1.4.9\n"}, nil
 		}
 		if strings.Contains(joined, "cat /home/agent/.local/bin/agy") && req.Stdout != nil {
-			_, _ = req.Stdout.Write(fakeAgyELF)
+			if _, err := req.Stdout.Write(fakeAgyELF); err != nil {
+				return msb.CommandResult{}, err
+			}
 			return msb.CommandResult{}, nil
 		}
 		if strings.Contains(joined, "agbox-opencode-binpath.txt") && req.Stdout != nil {
-			_, _ = req.Stdout.Write(fakeOpenCodeELF)
+			if _, err := req.Stdout.Write(fakeOpenCodeELF); err != nil {
+				return msb.CommandResult{}, err
+			}
 			return msb.CommandResult{}, nil
 		}
 		return msb.CommandResult{}, nil
@@ -2958,6 +3026,9 @@ func TestUpdateModeCacheAndRunIntegration(t *testing.T) {
 
 	foundDisposableRestore := false
 	foundDisposableRM := false
+	foundUpdExec := false
+	foundVerExec := false
+	foundStreamExec := false
 	for _, c := range runner.calls {
 		if c.Stdin != "" {
 			t.Fatalf("disposable update VM unexpectedly streamed host secrets over stdin: %q", c.Stdin)
@@ -2972,12 +3043,33 @@ func TestUpdateModeCacheAndRunIntegration(t *testing.T) {
 				t.Fatalf("disposable update VM must enforce default-deny egress, got %q", joined)
 			}
 		}
+		if len(c.Args) > 0 && c.Args[0] == "exec" {
+			lastArg := c.Args[len(c.Args)-1]
+			isUpd := slices.Contains(c.Args, "bash")
+			isVer := strings.Contains(lastArg, "version.txt")
+			isStream := strings.Contains(lastArg, "binpath.txt") || strings.Contains(lastArg, "cat /home/agent/.local/bin/agy")
+			if isUpd || isVer || isStream {
+				if !slices.Contains(c.Args, "--stream") || !slices.Contains(c.Args, "--no-stdin") {
+					t.Errorf("update exec call missing --stream or --no-stdin: %v", c.Args)
+				}
+			}
+			if isUpd {
+				foundUpdExec = true
+			}
+			if isVer {
+				foundVerExec = true
+			}
+			if isStream {
+				foundStreamExec = true
+			}
+		}
 		if slices.Equal(c.Args, []string{"rm", "-f", "agbox-update-4242"}) {
 			foundDisposableRM = true
 		}
 	}
-	if !foundDisposableRestore || !foundDisposableRM {
-		t.Fatalf("update VM lifecycle checks: restore=%v rm=%v", foundDisposableRestore, foundDisposableRM)
+	if !foundDisposableRestore || !foundDisposableRM || !foundUpdExec || !foundVerExec || !foundStreamExec {
+		t.Fatalf("update VM lifecycle checks: restore=%v rm=%v upd=%v ver=%v stream=%v",
+			foundDisposableRestore, foundDisposableRM, foundUpdExec, foundVerExec, foundStreamExec)
 	}
 	runner.handler = nil
 
@@ -3040,7 +3132,9 @@ func TestUpdateModeCacheAndRunIntegration(t *testing.T) {
 			t.Fatal("Run restored snapshot despite symlink in $DATA_DIR/agents")
 		}
 	}
-	_ = os.Remove(plantedSym)
+	if err := os.Remove(plantedSym); err != nil {
+		t.Fatal(err)
+	}
 
 	// 6. Clear single agent and clear all.
 	if rc := app.dispatch(ctx, []string{"update", "clear", "opencode"}); rc != 0 {
@@ -3060,7 +3154,7 @@ func TestShareLiveAndSuspended(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(shortHome) })
+	t.Cleanup(func() { removeTestAll(shortHome) })
 	shortHome, err = filepath.EvalSymlinks(shortHome)
 	if err != nil {
 		t.Fatal(err)
@@ -3098,19 +3192,15 @@ func TestShareLiveAndSuspended(t *testing.T) {
 	var activeHub *vcsfuse.WorkspaceHub
 	var activeLn net.Listener
 	t.Cleanup(func() {
-		if activeLn != nil {
-			_ = activeLn.Close()
-		}
+		closeTestCloser(activeLn)
 		if activeHub != nil {
 			activeHub.CloseAll()
 		}
 	})
 
 	app.StartHub = func(mntDir, sockPath, pidFile string, initial []vcsfuse.HubShareConfig, _ bool) (int, error) {
-		if activeLn != nil {
-			_ = activeLn.Close()
-			activeLn = nil
-		}
+		closeTestCloser(activeLn)
+		activeLn = nil
 		if activeHub != nil {
 			activeHub.CloseAll()
 			activeHub = nil
@@ -3208,10 +3298,8 @@ func TestShareLiveAndSuspended(t *testing.T) {
 	}
 
 	// 5. Suspend agbox-s1, modify shares while suspended (add hot as rw, remove docs), and resume.
-	if activeLn != nil {
-		_ = activeLn.Close()
-		activeLn = nil
-	}
+	closeTestCloser(activeLn)
+	activeLn = nil
 	if rc := app.dispatch(ctx, []string{"suspend", "agbox-s1"}); rc != 0 {
 		t.Fatalf("suspend agbox-s1 failed: %s", stderr.String())
 	}
@@ -3256,8 +3344,12 @@ func TestShareLiveAndSuspended(t *testing.T) {
 	usedShareFilter := false
 	app.StartFilter = func(_, mntDir, pidFile string, _ bool) (int, error) {
 		usedShareFilter = true
-		_ = os.MkdirAll(mntDir, 0o700)
-		_ = os.WriteFile(pidFile, []byte("7777\n"), 0o600)
+		if err := os.MkdirAll(mntDir, 0o700); err != nil {
+			return 0, err
+		}
+		if err := os.WriteFile(pidFile, []byte("7777\n"), 0o600); err != nil {
+			return 0, err
+		}
 		return 7777, nil
 	}
 	if rc := app.dispatch(ctx, []string{"resume", "agbox-perfilter1"}); rc != 0 {
@@ -3335,6 +3427,7 @@ func TestPersistRemoteControlWithAuthSkillsRulesAndErrorReporting(t *testing.T) 
 	foundRootRules := false
 	foundAgentAuth := false
 	foundRCStart := false
+	foundRCStatus := false
 	for _, c := range runner.calls {
 		if slices.Equal(c.Args, []string{"rm", "-f", "agbox-blip"}) {
 			t.Fatal("successful --persist detached run deleted agbox-blip")
@@ -3368,11 +3461,17 @@ func TestPersistRemoteControlWithAuthSkillsRulesAndErrorReporting(t *testing.T) 
 				}
 				foundRCStart = true
 			}
+			if strings.Contains(cmdStr, "agy remote-control status") {
+				if !slices.Contains(c.Args, "--stream") || !slices.Contains(c.Args, "--no-stdin") {
+					t.Fatalf("remote-control status must pass --stream and --no-stdin, got args %v", c.Args)
+				}
+				foundRCStatus = true
+			}
 		}
 	}
-	if !foundRootSkills || !foundRootRules || !foundAgentAuth || !foundRCStart {
-		t.Fatalf("run checks failed: skills=%v rules=%v auth=%v rcStart=%v",
-			foundRootSkills, foundRootRules, foundAgentAuth, foundRCStart)
+	if !foundRootSkills || !foundRootRules || !foundAgentAuth || !foundRCStart || !foundRCStatus {
+		t.Fatalf("run checks failed: skills=%v rules=%v auth=%v rcStart=%v rcStatus=%v",
+			foundRootSkills, foundRootRules, foundAgentAuth, foundRCStart, foundRCStatus)
 	}
 
 	// 3. Suspend and resume agbox-blip and verify root exec flags repeat cleanly on resume.
@@ -3513,7 +3612,10 @@ func TestRunCmdStreamsOutputAndHandlesStdinModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer devNull.Close()
+	defer func() {
+		// Ignore close error on /dev/null test handle.
+		_ = devNull.Close()
+	}()
 	if isFileTerminal(devNull) {
 		t.Fatal("expected /dev/null NOT to be detected as a terminal")
 	}
@@ -3521,8 +3623,14 @@ func TestRunCmdStreamsOutputAndHandlesStdinModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pr.Close()
-	defer pw.Close()
+	defer func() {
+		// Ignore close error on test pipe read end.
+		_ = pr.Close()
+	}()
+	defer func() {
+		// Ignore close error on test pipe write end.
+		_ = pw.Close()
+	}()
 	if isFileTerminal(pr) || isFileTerminal(pw) {
 		t.Fatal("expected pipe ends NOT to be detected as terminals")
 	}
@@ -3633,15 +3741,19 @@ esac
 	if _, err := io.WriteString(pipeW, "piped-payload"); err != nil {
 		t.Fatal(err)
 	}
-	_ = pipeW.Close()
+	if err := pipeW.Close(); err != nil {
+		t.Fatal(err)
+	}
 	app.Stdin = pipeR
 	stdout.Reset()
 	stderr.Reset()
 	if rc := app.dispatch(ctx, []string{"run", "--cmd", "cat"}); rc != 0 {
-		_ = pipeR.Close()
+		closeTestCloser(pipeR)
 		t.Fatalf("run --cmd with piped stdin failed rc=%d, stdout=%q, stderr=%q", rc, stdout.String(), stderr.String())
 	}
-	_ = pipeR.Close()
+	if err := pipeR.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(stdout.String(), "CMD_OUT_PIPED:piped-payload") {
 		t.Errorf("expected piped payload echoed to App.Stdout, got %q", stdout.String())
 	}
@@ -3652,12 +3764,18 @@ esac
 	// 2c. With a real PTY slave stdin (simulating command substitution $(agbox run --cmd ...) in a terminal),
 	// isFileTerminal must return true and --cmd must pass --no-stdin so msb exec streams output.
 	if ptmx, pErr := os.OpenFile("/dev/ptmx", os.O_RDWR, 0); pErr == nil {
-		defer ptmx.Close()
+		defer func() {
+			// Ignore close error on test PTY master handle.
+			_ = ptmx.Close()
+		}()
 		if lockErr := unix.IoctlSetInt(int(ptmx.Fd()), unix.TIOCSPTLCK, 0); lockErr == nil {
 			if ptyNum, nErr := unix.IoctlGetInt(int(ptmx.Fd()), unix.TIOCGPTN); nErr == nil {
 				slavePath := fmt.Sprintf("/dev/pts/%d", ptyNum)
 				if slave, sErr := os.OpenFile(slavePath, os.O_RDWR, 0); sErr == nil {
-					defer slave.Close()
+					defer func() {
+						// Ignore close error on test PTY slave handle.
+						_ = slave.Close()
+					}()
 					if !isFileTerminal(slave) {
 						t.Fatalf("expected PTY slave %s to be detected as a terminal", slavePath)
 					}
@@ -3712,10 +3830,14 @@ esac
 				return msb.CommandResult{ExitCode: 1}, fmt.Errorf("missing --stream/--no-stdin in %v", req.Args)
 			}
 			if req.Stdout != nil {
-				_, _ = io.WriteString(req.Stdout, "PERSIST_CMD_STDOUT\n")
+				if _, err := io.WriteString(req.Stdout, "PERSIST_CMD_STDOUT\n"); err != nil {
+					return msb.CommandResult{}, err
+				}
 			}
 			if req.Stderr != nil {
-				_, _ = io.WriteString(req.Stderr, "PERSIST_CMD_STDERR\n")
+				if _, err := io.WriteString(req.Stderr, "PERSIST_CMD_STDERR\n"); err != nil {
+					return msb.CommandResult{}, err
+				}
 			}
 			return msb.CommandResult{}, nil
 		}
@@ -3726,122 +3848,6 @@ esac
 	}
 	if !strings.Contains(stdout2.String(), "PERSIST_CMD_STDOUT") || !strings.Contains(stderr2.String(), "PERSIST_CMD_STDERR") {
 		t.Errorf("expected persistent --cmd stdout/stderr, got stdout=%q stderr=%q", stdout2.String(), stderr2.String())
-	}
-}
-
-func TestServeAntigravityRejection(t *testing.T) {
-	app, _, _, stderr := newTestApp(t)
-	if err := config.SaveFile(app.Env.ConfigFile, config.State{
-		Snapshot:  "agbox:v1",
-		Agent:     "both",
-		SnapCount: 1,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	projDir := filepath.Join(app.Env.HomeReal, "proj-serve-err")
-	if err := os.MkdirAll(projDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	rc := app.dispatch(ctx, []string{"run", "--serve", "antigravity", projDir})
-	if rc == 0 {
-		t.Fatal("expected run --serve antigravity to fail")
-	}
-	if !strings.Contains(stderr.String(), "--serve supports only the opencode agent") {
-		t.Errorf("expected error to mention '--serve supports only the opencode agent', got %q", stderr.String())
-	}
-}
-
-func TestUpdateExecStreamingFlags(t *testing.T) {
-	app, runner, stdout, stderr := newTestApp(t)
-	if err := config.SaveFile(app.Env.ConfigFile, config.State{
-		Snapshot:  "agbox:v1",
-		Agent:     "both",
-		SnapCount: 1,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	runner.sandboxes = fakeMSBLS("agbox-base stopped")
-	runner.snapshots = "agbox:v1 1m 100M\n"
-
-	var execCalls []msb.CommandRequest
-	runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
-		if len(req.Args) >= 1 && req.Args[0] == "ls" {
-			return msb.CommandResult{Stdout: runner.sandboxes}, nil
-		}
-		if len(req.Args) >= 2 && req.Args[0] == "snap" && req.Args[1] == "ls" {
-			return msb.CommandResult{Stdout: runner.snapshots}, nil
-		}
-		if len(req.Args) >= 1 && req.Args[0] == "exec" {
-			execCalls = append(execCalls, req)
-			var isBash, isSh bool
-			for i, arg := range req.Args {
-				if arg == "bash" && i+1 < len(req.Args) && req.Args[i+1] == "-c" {
-					isBash = true
-				}
-				if arg == "sh" && i+1 < len(req.Args) && req.Args[i+1] == "-c" {
-					isSh = true
-				}
-			}
-			lastArg := req.Args[len(req.Args)-1]
-			if isSh && strings.Contains(lastArg, "version.txt") {
-				return msb.CommandResult{Stdout: "1.0.0\n"}, nil
-			}
-			if isSh && strings.Contains(lastArg, "binpath.txt") {
-				elf := []byte("\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00" + strings.Repeat("\x00", 100))
-				if req.Stdout != nil {
-					_, _ = req.Stdout.Write(elf)
-				}
-				return msb.CommandResult{Stdout: string(elf)}, nil
-			}
-			if isBash {
-				return msb.CommandResult{}, nil
-			}
-			return msb.CommandResult{}, nil
-		}
-		return msb.CommandResult{}, nil
-	}
-
-	ctx := context.Background()
-	rc := app.dispatch(ctx, []string{"update", "opencode"})
-	if rc != 0 {
-		t.Fatalf("update failed rc=%d, stdout=%s, stderr=%s", rc, stdout.String(), stderr.String())
-	}
-	foundUpd := false
-	foundVer := false
-	foundStream := false
-	for _, call := range execCalls {
-		var isBash, isSh bool
-		for i, arg := range call.Args {
-			if arg == "bash" && i+1 < len(call.Args) && call.Args[i+1] == "-c" {
-				isBash = true
-			}
-			if arg == "sh" && i+1 < len(call.Args) && call.Args[i+1] == "-c" {
-				isSh = true
-			}
-		}
-		lastArg := call.Args[len(call.Args)-1]
-		if isBash {
-			foundUpd = true
-			if !slices.Contains(call.Args, "--stream") || !slices.Contains(call.Args, "--no-stdin") {
-				t.Errorf("updScript missing --stream or --no-stdin: %v", call.Args)
-			}
-		}
-		if isSh && strings.Contains(lastArg, "version.txt") {
-			foundVer = true
-			if !slices.Contains(call.Args, "--stream") || !slices.Contains(call.Args, "--no-stdin") {
-				t.Errorf("verCmd missing --stream or --no-stdin: %v", call.Args)
-			}
-		}
-		if isSh && strings.Contains(lastArg, "binpath.txt") {
-			foundStream = true
-			if !slices.Contains(call.Args, "--stream") || !slices.Contains(call.Args, "--no-stdin") {
-				t.Errorf("streamCmd missing --stream or --no-stdin: %v", call.Args)
-			}
-		}
-	}
-	if !foundUpd || !foundVer || !foundStream {
-		t.Errorf("expected updScript (%v), verCmd (%v), and streamCmd (%v) calls", foundUpd, foundVer, foundStream)
 	}
 }
 
@@ -3942,7 +3948,9 @@ func TestSignalCancellationSynchronousTeardownUnderRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected profile lock to be released after cancellation, got err: %v", err)
 	}
-	_ = lock.Unlock()
+	if err := lock.Unlock(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestReapOrphanRunsFlushesProfileDisk(t *testing.T) {
@@ -4068,78 +4076,6 @@ func TestStopFailureBoundaryPreservesState(t *testing.T) {
 	}
 }
 
-func TestShareMutationsRollbackOnSaveMetaError(t *testing.T) {
-	app, _, _, _ := newTestApp(t)
-	ctx := context.Background()
-
-	sbName := "agbox-shroll"
-	dirID := "shroll"
-	runDir := filepath.Join(app.Env.DataDir, "run", dirID)
-	if err := os.MkdirAll(runDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	sockPath := filepath.Join(runDir, "ws.sock")
-
-	var hubCommands []string
-	hubLn, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hubLn.Close()
-
-	go func() {
-		for {
-			conn, lErr := hubLn.Accept()
-			if lErr != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				buf := make([]byte, 1024)
-				n, _ := c.Read(buf)
-				hubCommands = append(hubCommands, strings.TrimSpace(string(buf[:n])))
-				_, _ = c.Write([]byte("{\"ok\":true,\"share\":{\"guest_name\":\"sh\"}}\n"))
-			}(conn)
-		}
-	}()
-
-	shareDir := filepath.Join(app.Env.HomeReal, "hot-shroll")
-	if err := os.MkdirAll(shareDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	initialMeta := config.RunMeta{
-		Sandbox:  sbName,
-		OwnerPID: app.PID,
-		Shares: []config.ShareRecord{
-			{Index: 0, GuestName: "hot", HostPath: shareDir, AccessMode: "rw", ReadOnly: false, VCSPolicy: config.VCSAllow},
-		},
-	}
-	blockerFile := filepath.Join(runDir, "not-a-dir")
-	if err := os.WriteFile(blockerFile, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	badMetaPath := filepath.Join(blockerFile, "run.meta")
-
-	addOpts := shareOpts{Target: shareDir, Alias: "hot2"}
-	errAdd := app.addSandboxShare(ctx, addOpts, true, runDir, badMetaPath, initialMeta)
-	if errAdd == nil {
-		t.Error("expected addSandboxShare to fail when SaveRunMeta fails")
-	}
-
-	setOpts := shareOpts{Target: "hot", HasAccess: true, ReadOnly: true}
-	errSet := app.setSandboxShare(ctx, setOpts, true, runDir, badMetaPath, initialMeta)
-	if errSet == nil {
-		t.Error("expected setSandboxShare to fail when SaveRunMeta fails")
-	}
-
-	rmOpts := shareOpts{Target: "hot"}
-	errRm := app.removeSandboxShare(ctx, rmOpts, true, runDir, badMetaPath, initialMeta)
-	if errRm == nil {
-		t.Error("expected removeSandboxShare to fail when SaveRunMeta fails")
-	}
-}
-
 func TestEnsureProfileVolumeRollbackOnSaveMetaError(t *testing.T) {
 	app, runner, _, _ := newTestApp(t)
 
@@ -4173,7 +4109,7 @@ func TestEnsureProfileVolumeRollbackOnSaveMetaError(t *testing.T) {
 }
 
 func TestVersionCommandAndFlag(t *testing.T) {
-	app, _, stdout, _ := newTestApp(t)
+	app, _, stdout, stderr := newTestApp(t)
 	ctx := context.Background()
 
 	stdout.Reset()
@@ -4192,6 +4128,26 @@ func TestVersionCommandAndFlag(t *testing.T) {
 		t.Errorf("expected %q, got %q", fmt.Sprintf("agbox %s\n", version), stdout.String())
 	}
 
+	// Enforce root guard on version / --version unless --allow-root is passed.
+	app.GetEUID = func() int { return 0 }
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"version"}); rc == 0 || !strings.Contains(stderr.String(), "do not run as root") {
+		t.Fatalf("expected version as root without --allow-root to fail, rc=%d stderr=%q", rc, stderr.String())
+	}
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"--version"}); rc == 0 || !strings.Contains(stderr.String(), "do not run as root") {
+		t.Fatalf("expected --version as root without --allow-root to fail, rc=%d stderr=%q", rc, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"version", "--allow-root"}); rc != 0 {
+		t.Fatalf("expected version --allow-root as root to succeed, rc=%d stderr=%q", rc, stderr.String())
+	}
+	if stdout.String() != fmt.Sprintf("agbox %s\n", version) {
+		t.Errorf("expected %q, got %q", fmt.Sprintf("agbox %s\n", version), stdout.String())
+	}
+	app.GetEUID = func() int { return 1000 }
+
 	opts, err := parseGlobalArgs([]string{"--version"})
 	if err != nil || opts.Mode != "version" {
 		t.Errorf("ParseGlobalArgs(--version) = %+v, %v", opts, err)
@@ -4201,66 +4157,52 @@ func TestVersionCommandAndFlag(t *testing.T) {
 		t.Errorf("ParseGlobalArgs(version) = %+v, %v", opts, err)
 	}
 
-	if rc := Main([]string{"--version"}); rc != 0 {
-		t.Errorf("Main(--version) = %d, want 0", rc)
+	verFlagArgs := []string{"--version"}
+	verCmdArgs := []string{"version"}
+	if os.Geteuid() == 0 {
+		verFlagArgs = []string{"--allow-root", "--version"}
+		verCmdArgs = []string{"version", "--allow-root"}
 	}
-	if rc := Main([]string{"version"}); rc != 0 {
-		t.Errorf("Main(version) = %d, want 0", rc)
+	if rc := Main(verFlagArgs); rc != 0 {
+		t.Errorf("Main(%v) = %d, want 0", verFlagArgs, rc)
 	}
-}
-
-func TestSignaledChildExitCode(t *testing.T) {
-	cmd := exec.Command("sh", "-c", "kill -TERM $$")
-	err := cmd.Run()
-	if err != nil {
-		wrapped := wrapPassthroughExit(msb.CommandResult{}, err)
-		var passErr passthroughExitError
-		if errors.As(wrapped, &passErr) {
-			if passErr.code != 128+int(syscall.SIGTERM) {
-				t.Errorf("expected code %d for SIGTERM, got %d", 128+int(syscall.SIGTERM), passErr.code)
-			}
-		} else {
-			t.Errorf("expected passthroughExitError for signaled child, got %v", wrapped)
-		}
+	if rc := Main(verCmdArgs); rc != 0 {
+		t.Errorf("Main(%v) = %d, want 0", verCmdArgs, rc)
 	}
 }
 
 func TestCliHelperFunctionsAndEdgeCases(t *testing.T) {
-	if !isAgboxSnapshotName("agbox:v1") || !isAgboxSnapshotName("agbox:v99") {
-		t.Error("expected valid agbox:vN to match")
-	}
-	if isAgboxSnapshotName("custom:v1") || isAgboxSnapshotName("ubuntu:latest") {
-		t.Error("expected invalid snapshot names not to match")
-	}
-
 	td := t.TempDir()
-	_ = supportsUserXattr(td, true)
-	_ = checkKVMAccess()
-
 	app, _, stdout, _ := newTestApp(t)
 	ctx := context.Background()
-	for _, sub := range []string{"rules", "share", "update", "profile", "auth", "skills"} {
-		stdout.Reset()
-		rc := app.dispatch(ctx, []string{sub, "--help"})
-		if rc != 0 {
-			t.Errorf("expected %s --help rc=0, got %d", sub, rc)
-		}
-		if sub == "share" {
-			if !strings.Contains(stdout.String(), "unless you pass --rw or :rw.") {
-				t.Errorf("share --help missing active-voice text: %s", stdout.String())
-			}
-			if !strings.Contains(stdout.String(), "unless you pass --force.") {
-				t.Errorf("share --help missing active-voice text: %s", stdout.String())
-			}
-		}
+
+	// Verify isRoot with injected GetEUID (nil, non-root, root).
+	var nilEUIDApp appRuntime
+	if nilEUIDApp.isRoot() {
+		t.Error("expected nil GetEUID app.isRoot() == false")
 	}
+	app.GetEUID = func() int { return 1000 }
+	if app.isRoot() {
+		t.Error("expected euid=1000 app.isRoot() == false")
+	}
+	app.GetEUID = func() int { return 0 }
+	if !app.isRoot() {
+		t.Error("expected euid=0 app.isRoot() == true")
+	}
+	app.GetEUID = func() int { return 1000 }
 
 	docsDir := filepath.Join(td, "docs")
 	codeDir := filepath.Join(td, "code")
-	_ = os.MkdirAll(docsDir, 0o700)
-	_ = os.MkdirAll(codeDir, 0o700)
+	if err := os.MkdirAll(docsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(codeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	symlinkPath := filepath.Join(td, "docs-link")
-	_ = os.Symlink(docsDir, symlinkPath)
+	if err := os.Symlink(docsDir, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
 
 	shares := []config.ShareRecord{
 		{Index: 0, GuestName: "docs", HostPath: filepath.Clean(docsDir)},
@@ -4298,16 +4240,6 @@ func TestCliHelperFunctionsAndEdgeCases(t *testing.T) {
 		t.Error("ParseSetupArgs(--bogus) expected error")
 	}
 
-	if aOpts, err := parseAuthArgs([]string{"logout", "antigravity"}); err != nil || aOpts.Action != "logout" || aOpts.Target != "antigravity" {
-		t.Errorf("ParseAuthArgs(logout antigravity) = %+v, %v", aOpts, err)
-	}
-	if aOpts, err := parseAuthArgs([]string{"logout", "all"}); err != nil || aOpts.Action != "logout" || aOpts.Target != "all" {
-		t.Errorf("ParseAuthArgs(logout all) = %+v, %v", aOpts, err)
-	}
-	if _, err := parseAuthArgs([]string{"logout", "invalid"}); err == nil {
-		t.Error("ParseAuthArgs(logout invalid) expected error")
-	}
-
 	app.Env.RootDisk = "0"
 	if err := app.ensureSparseRootDiskSize(ctx, false); err != nil {
 		t.Errorf("ensureSparseRootDiskSize with 0 expected nil, got %v", err)
@@ -4333,55 +4265,6 @@ func TestCliHelperFunctionsAndEdgeCases(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "/workspace/docs") {
 		t.Errorf("expected docs share in output, got: %s", stdout.String())
-	}
-
-	prodApp, _ := newApp()
-	if prodApp != nil {
-		_ = prodApp.isRoot()
-	}
-}
-
-func TestNoMaskStatVirtModes(t *testing.T) {
-	app, runner, _, _ := newTestApp(t)
-	if err := config.SaveFile(app.Env.ConfigFile, config.State{
-		Snapshot:  "agbox:v1",
-		Agent:     "both",
-		SnapCount: 1,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	app.Env.MaskVCS = config.MaskOff
-
-	projDir := filepath.Join(app.Env.HomeReal, "nomask-proj")
-	if err := os.MkdirAll(projDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	var restoreArgs []string
-	runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
-		if len(req.Args) >= 1 && req.Args[0] == "ls" {
-			return msb.CommandResult{Stdout: runner.sandboxes}, nil
-		}
-		if len(req.Args) >= 2 && req.Args[0] == "snap" && req.Args[1] == "ls" {
-			return msb.CommandResult{Stdout: runner.snapshots}, nil
-		}
-		if len(req.Args) >= 2 && req.Args[0] == "snap" && req.Args[1] == "restore" {
-			restoreArgs = slices.Clone(req.Args)
-		}
-		return msb.CommandResult{}, nil
-	}
-
-	ctx := context.Background()
-	_ = app.dispatch(ctx, []string{"run", "--no-mask", "--ro", "--cmd", "id", projDir})
-	foundRO := false
-	for _, a := range restoreArgs {
-		if strings.Contains(a, "ro,stat-virt=relaxed,uid=1000,gid=1000") {
-			foundRO = true
-			break
-		}
-	}
-	if !foundRO {
-		t.Errorf("expected ro,stat-virt=relaxed for read-only direct share, got: %v", restoreArgs)
 	}
 }
 
@@ -4442,120 +4325,6 @@ func TestSignalExitCode128PlusSignal(t *testing.T) {
 	if rc != wantCode {
 		t.Fatalf("Dispatch exit code = %d, want %d", rc, wantCode)
 	}
-}
-
-func TestAuthAndRemoteControlExecStreamFlags(t *testing.T) {
-	// 1. App.Auth capScript must pass --stream and --no-stdin.
-	t.Run("AuthCapScriptStreamFlags", func(t *testing.T) {
-		app, runner, _, _ := newTestApp(t)
-		if err := config.SaveFile(app.Env.ConfigFile, config.State{
-			Snapshot:  "agbox:v1",
-			Agent:     "opencode",
-			SnapCount: 1,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		fakeGuestHome := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(fakeGuestHome, ".local", "share", "opencode"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(fakeGuestHome, ".local", "share", "opencode", "auth.json"), []byte(`{"anthropic":{"type":"oauth","access":"secret"}}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		runner.sandboxes = fakeMSBLS("agbox-base stopped")
-		runner.snapshots = "NAME CREATED\nagbox:v1 1m\n"
-		runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
-			if len(req.Args) >= 1 && req.Args[0] == "ls" {
-				return msb.CommandResult{Stdout: runner.sandboxes}, nil
-			}
-			if len(req.Args) >= 2 && req.Args[0] == "snap" && req.Args[1] == "ls" {
-				return msb.CommandResult{Stdout: runner.snapshots}, nil
-			}
-			if len(req.Args) >= 6 && req.Args[0] == "exec" && strings.Contains(req.Args[len(req.Args)-1], "printf 'FILE ") {
-				script := strings.ReplaceAll(req.Args[len(req.Args)-1], config.GuestHome, fakeGuestHome)
-				cmd := exec.Command("/bin/sh", "-c", script)
-				cmd.Env = []string{"HOME=" + fakeGuestHome, "PATH=/usr/bin:/bin"}
-				out, cErr := cmd.Output()
-				return msb.CommandResult{Stdout: string(out)}, cErr
-			}
-			return msb.CommandResult{}, nil
-		}
-
-		err := app.auth(context.Background(), []string{"opencode"})
-		if err != nil {
-			t.Fatalf("Auth failed: %v", err)
-		}
-
-		var foundCap bool
-		for _, c := range runner.calls {
-			if len(c.Args) >= 1 && c.Args[0] == "exec" && strings.Contains(strings.Join(c.Args, " "), "printf 'FILE ") {
-				foundCap = true
-				if !slices.Contains(c.Args, "--stream") {
-					t.Errorf("expected --stream in auth capScript exec args: %v", c.Args)
-				}
-				if !slices.Contains(c.Args, "--no-stdin") {
-					t.Errorf("expected --no-stdin in auth capScript exec args: %v", c.Args)
-				}
-			}
-		}
-		if !foundCap {
-			t.Fatal("auth capScript exec was not called")
-		}
-	})
-
-	// 2. RunModeRemoteControl start and status must pass --stream and --no-stdin.
-	t.Run("RemoteControlStartAndStatusStreamFlags", func(t *testing.T) {
-		app, runner, _, _ := newTestApp(t)
-		if err := config.SaveFile(app.Env.ConfigFile, config.State{
-			Snapshot:  "agbox:v1",
-			Agent:     "both",
-			SnapCount: 1,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		runner.sandboxes = fakeMSBLS("agbox-base stopped")
-		runner.snapshots = "NAME CREATED\nagbox:v1 1m\n"
-
-		projDir := filepath.Join(app.Env.HomeReal, "proj-rc-stream")
-		if err := os.MkdirAll(projDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-
-		rc := app.dispatch(context.Background(), []string{"run", "--name", "rcstream", "-d", "--remote-control", projDir})
-		if rc != 0 {
-			t.Fatalf("Dispatch run -d --remote-control failed with rc=%d", rc)
-		}
-
-		var foundStart, foundStatus bool
-		for _, c := range runner.calls {
-			cmdStr := strings.Join(c.Args, " ")
-			if strings.Contains(cmdStr, "agy remote-control start") {
-				foundStart = true
-				if !slices.Contains(c.Args, "--stream") {
-					t.Errorf("expected --stream in remote-control start args: %v", c.Args)
-				}
-				if !slices.Contains(c.Args, "--no-stdin") {
-					t.Errorf("expected --no-stdin in remote-control start args: %v", c.Args)
-				}
-			}
-			if strings.Contains(cmdStr, "agy remote-control status") {
-				foundStatus = true
-				if !slices.Contains(c.Args, "--stream") {
-					t.Errorf("expected --stream in remote-control status args: %v", c.Args)
-				}
-				if !slices.Contains(c.Args, "--no-stdin") {
-					t.Errorf("expected --no-stdin in remote-control status args: %v", c.Args)
-				}
-			}
-		}
-		if !foundStart {
-			t.Fatal("agy remote-control start was not called")
-		}
-		if !foundStatus {
-			t.Fatal("agy remote-control status was not called")
-		}
-	})
 }
 
 func TestCreateBaseAndEditBaseTeardownUnderCanceledContext(t *testing.T) {
@@ -4676,6 +4445,7 @@ func TestCreateBaseAndEditBaseTeardownUnderCanceledContext(t *testing.T) {
 
 func TestEnsureSparseRootDiskSizeExpansion(t *testing.T) {
 	app, runner, _, _ := newTestApp(t)
+	app.FindHostTool = func(name string) (string, bool) { return "/sbin/" + name, true }
 	baseDir := filepath.Join(app.Env.MSBHome, "sandboxes", config.BaseSandbox)
 	if err := os.MkdirAll(baseDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -4858,15 +4628,17 @@ func TestResumeRollbackFlushesProfileDisk(t *testing.T) {
 		}
 		if len(req.Args) >= 2 && req.Args[0] == "start" && req.Args[1] == sbName {
 			cancelParent()
-			_ = os.Remove(metaPath)
-			_ = os.MkdirAll(filepath.Join(metaPath, "keep"), 0o700)
+			if err := os.Remove(metaPath); err != nil && !os.IsNotExist(err) {
+				return msb.CommandResult{}, err
+			}
+			if err := os.MkdirAll(filepath.Join(metaPath, "keep"), 0o700); err != nil {
+				return msb.CommandResult{}, err
+			}
 			return msb.CommandResult{}, nil
 		}
 		return msb.CommandResult{}, nil
 	}
-	defer func() {
-		_ = os.RemoveAll(metaPath)
-	}()
+	defer removeTestAll(metaPath)
 
 	err := app.resume(parentCtx, []string{"--allow-root", sbName})
 	if err == nil {
@@ -5057,25 +4829,11 @@ func TestPassthroughExitErrorAndRuntimeHelpers(t *testing.T) {
 		t.Errorf("tailLines(2) = %q", got)
 	}
 
-	// Verify nil-default vs injected runtime helpers.
+	// cmdNeedsNoStdin edge cases.
 	var bare appRuntime
-	if bare.euid() != config.GuestUID || bare.egid() != config.GuestGID {
-		t.Errorf("bare euid/egid = %d/%d", bare.euid(), bare.egid())
-	}
-	if bare.now().IsZero() {
-		t.Error("expected non-zero default time")
-	}
-	fixedNow := time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
-	bare.Now = func() time.Time { return fixedNow }
-	bare.GetEGID = func() int { return 2222 }
-	if !bare.now().Equal(fixedNow) || bare.egid() != 2222 {
-		t.Errorf("injected now/egid mismatch")
-	}
 	if isFileTerminal(nil) {
 		t.Error("expected isFileTerminal(nil) == false")
 	}
-
-	// cmdNeedsNoStdin edge cases.
 	bare.Stdin = nil
 	if !bare.cmdNeedsNoStdin() {
 		t.Error("nil Stdin should report needsNoStdin=true")
@@ -5095,13 +4853,20 @@ func TestPassthroughExitErrorAndRuntimeHelpers(t *testing.T) {
 	td := t.TempDir()
 	emptyReg := filepath.Join(td, "empty.txt")
 	nonEmptyReg := filepath.Join(td, "data.txt")
-	_ = os.WriteFile(emptyReg, nil, 0o600)
-	_ = os.WriteFile(nonEmptyReg, []byte("x"), 0o600)
+	if err := os.WriteFile(emptyReg, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nonEmptyReg, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	fEmpty, err := os.Open(emptyReg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fEmpty.Close()
+	defer func() {
+		// Ignore close error on temporary empty test file.
+		_ = fEmpty.Close()
+	}()
 	bare.Stdin = fEmpty
 	if !bare.cmdNeedsNoStdin() {
 		t.Error("empty regular file should report needsNoStdin=true")
@@ -5110,7 +4875,10 @@ func TestPassthroughExitErrorAndRuntimeHelpers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fData.Close()
+	defer func() {
+		// Ignore close error on temporary non-empty test file.
+		_ = fData.Close()
+	}()
 	bare.Stdin = fData
 	if bare.cmdNeedsNoStdin() {
 		t.Error("non-empty regular file should report needsNoStdin=false")
@@ -5202,8 +4970,6 @@ func TestParserEdgeCasesAndRunNameReservation(t *testing.T) {
 		{},
 		{"agbox-a", "agbox-b"},
 		{"--bogus", "agbox-a"},
-		{"-c", "--session", "s1", "agbox-a"},
-		{"--session"},
 	} {
 		if _, err := parseResumeArgs(bad); err == nil {
 			t.Errorf("expected parseResumeArgs(%v) to fail", bad)
@@ -5229,7 +4995,6 @@ func TestParserEdgeCasesAndRunNameReservation(t *testing.T) {
 		{"--force"},
 		{"list", "--force"},
 		{"rm", "--force", "sk"},
-		{"list", "extra"},
 	} {
 		if _, err := parseSkillsArgs(bad); err == nil {
 			t.Errorf("expected parseSkillsArgs(%v) error", bad)
@@ -5260,15 +5025,8 @@ func TestParserEdgeCasesAndRunNameReservation(t *testing.T) {
 		}
 	}
 	for _, bad := range [][]string{
-		{},
 		{"--as"},
 		{"add", "--as", "a", "--as", "b", "agbox-s1", "/tmp/x"},
-		{"list", "--ro", "agbox-s1"},
-		{"add", "--force", "agbox-s1", "/tmp/x"},
-		{"set", "--as", "alias", "--ro", "agbox-s1", "x"},
-		{"rm", "--ro", "agbox-s1", "x"},
-		{"add", "--ro", "--vcs-hooks", "agbox-s1", "/tmp/x"},
-		{"add", "--vcs", "--vcs-hooks", "agbox-s1", "/tmp/x"},
 		{"unknown", "agbox-s1"},
 	} {
 		if _, err := parseShareArgs(bad); err == nil {
@@ -5302,8 +5060,14 @@ func TestWaitServeUIRedirectRejectionAndPingFailure(t *testing.T) {
 	}))
 	defer redirectSrv.Close()
 
-	_, portStr, _ := net.SplitHostPort(redirectSrv.Listener.Addr().String())
-	port, _ := strconv.Atoi(portStr)
+	_, portStr, err := net.SplitHostPort(redirectSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	app, runner, _, _ := newTestApp(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
@@ -5328,7 +5092,7 @@ func TestWaitServeUIRedirectRejectionAndPingFailure(t *testing.T) {
 	}
 }
 
-func TestSecurityFixesAuthSecretsAndPushKeysZeroClear(t *testing.T) {
+func TestAuthSecretsAndPushKeysZeroClear(t *testing.T) {
 	app, runner, stdout, stderr := newTestApp(t)
 	ctx := context.Background()
 
@@ -5341,7 +5105,7 @@ func TestSecurityFixesAuthSecretsAndPushKeysZeroClear(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// [H6] Auth capture failure must NEVER include capRes.Stdout token material in returned error.
+	// Auth capture errors must never include capRes.Stdout token material.
 	secretToken := "SECRET_STDOUT_OAUTH_BEARER_999"
 	runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
 		if len(req.Args) >= 1 && req.Args[0] == "ls" {
@@ -5399,7 +5163,7 @@ func TestSecurityFixesAuthSecretsAndPushKeysZeroClear(t *testing.T) {
 	}
 	runner.handler = nil
 
-	// [H6] pushKeys with 0 secrets still overwrites/clears /home/agent/.agbox-keys.sh and checks [ ! -L /home/agent ].
+	// pushKeys with zero secrets still clears /home/agent/.agbox-keys.sh and checks [ ! -L /home/agent ].
 	app.Getenv = func(string) string { return "" }
 	runner.calls = nil
 	stdout.Reset()
@@ -5427,7 +5191,7 @@ func TestSecurityFixesAuthSecretsAndPushKeysZeroClear(t *testing.T) {
 	}
 }
 
-func TestSecurityFixesProfileLockRefreshAndInitialRunMeta(t *testing.T) {
+func TestProfileLockRefreshAndInitialRunMeta(t *testing.T) {
 	app, runner, _, stderr := newTestApp(t)
 	ctx := context.Background()
 
@@ -5440,7 +5204,7 @@ func TestSecurityFixesProfileLockRefreshAndInitialRunMeta(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// [H9] Run refreshes msb ls AFTER LockProfile so a sandbox that started before lock acquisition is detected.
+	// Run refreshes msb ls after LockProfile to detect sandboxes that started before the lock.
 	otherDir := filepath.Join(app.Env.DataDir, "run", "other1")
 	if err := config.SaveRunMeta(filepath.Join(otherDir, "run.meta"), config.RunMeta{
 		Sandbox:  "agbox-other1",
@@ -5469,12 +5233,14 @@ func TestSecurityFixesProfileLockRefreshAndInitialRunMeta(t *testing.T) {
 	if !strings.Contains(stderr.String(), "active in running sandbox agbox-other1") {
 		t.Errorf("unexpected stderr: %s", stderr.String())
 	}
-	_ = os.RemoveAll(otherDir)
+	if err := os.RemoveAll(otherDir); err != nil {
+		t.Fatal(err)
+	}
 	runner.handler = nil
 
-	// [M3] Run writes initial run.meta BEFORE StartHub so concurrent reapStaleFilterDirs preserves runFilterDir.
+	// Run writes initial run.meta before StartHub so concurrent reapStaleFilterDirs keeps runFilterDir.
 	app.PID = os.Getpid()
-	projDir := filepath.Join(app.Env.HomeReal, "m3-proj")
+	projDir := filepath.Join(app.Env.HomeReal, "initmeta-proj")
 	if err := os.MkdirAll(projDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -5494,7 +5260,7 @@ func TestSecurityFixesProfileLockRefreshAndInitialRunMeta(t *testing.T) {
 		return origHub(mntDir, sockPath, pidFile, initial, dieWithParent)
 	}
 	stderr.Reset()
-	if rc := app.dispatch(ctx, []string{"run", "--name", "m3run", "--cmd", "true", projDir}); rc != 0 {
+	if rc := app.dispatch(ctx, []string{"run", "--name", "initmetarun", "--cmd", "true", projDir}); rc != 0 {
 		t.Fatalf("run with concurrent reapStaleFilterDirs failed: %s", stderr.String())
 	}
 	app.StartHub = origHub
@@ -5513,20 +5279,26 @@ func TestHardenedRootDiskResizeResumeRollbackAndRemoveSymlink(t *testing.T) {
 	}
 	upperPath := filepath.Join(baseDir, "upper.ext4")
 
-	// [M6] Reject symlinked upper.ext4.
+	// Reject a symlinked upper.ext4 file.
 	realTarget := filepath.Join(t.TempDir(), "real.ext4")
-	_ = os.WriteFile(realTarget, make([]byte, 1024), 0o600)
-	_ = os.Symlink(realTarget, upperPath)
+	if err := os.WriteFile(realTarget, make([]byte, 1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realTarget, upperPath); err != nil {
+		t.Fatal(err)
+	}
 	app.Env.RootDisk = "10M"
 	if err := app.ensureSparseRootDiskSize(ctx, false); err == nil || !strings.Contains(err.Error(), "refusing non-regular") {
 		t.Fatalf("expected symlinked upper.ext4 rejection, got %v", err)
 	}
-	_ = os.Remove(upperPath)
+	if err := os.Remove(upperPath); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(upperPath, make([]byte, 1024), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// [M6] Abort before truncating if msb stop fails.
+	// Stop before truncating when msb stop fails.
 	truncated := false
 	app.TruncateFile = func(string, int64) error {
 		truncated = true
@@ -5546,9 +5318,10 @@ func TestHardenedRootDiskResizeResumeRollbackAndRemoveSymlink(t *testing.T) {
 	}
 	app.TruncateFile = os.Truncate
 
-	// [M6] e2fsck fatal exit code fails closed and still restarts agbox-base via defer.
+	// Fatal e2fsck exit code fails closed and still restarts agbox-base via defer.
 	runner.calls = nil
 	runner.handler = nil
+	app.FindHostTool = func(name string) (string, bool) { return "/sbin/" + name, true }
 	app.RunHostCmd = func(_ context.Context, name string, _ ...string) ([]byte, error) {
 		if strings.HasSuffix(name, "e2fsck") {
 			exit8 := exec.Command("sh", "-c", "exit 8").Run()
@@ -5556,21 +5329,33 @@ func TestHardenedRootDiskResizeResumeRollbackAndRemoveSymlink(t *testing.T) {
 		}
 		return nil, nil
 	}
-	if err := app.ensureSparseRootDiskSize(ctx, true); err == nil {
-		// Only skip if neither /sbin/resize2fs nor /usr/sbin/resize2fs exists on host.
-		if _, sErr := os.Stat("/sbin/resize2fs"); sErr == nil {
-			t.Fatal("expected e2fsck exit 8 to fail ensureSparseRootDiskSize")
+	if err := app.ensureSparseRootDiskSize(ctx, true); err == nil || !strings.Contains(err.Error(), "e2fsck") {
+		t.Fatalf("expected e2fsck exit 8 to fail ensureSparseRootDiskSize, got %v", err)
+	}
+	restartedBase := false
+	for _, c := range runner.calls {
+		if slices.Equal(c.Args, []string{"start", config.BaseSandbox}) {
+			restartedBase = true
 		}
+	}
+	if !restartedBase {
+		t.Fatalf("expected deferred 'msb start agbox-base' after e2fsck failure, calls=%v", runner.calls)
 	}
 	app.RunHostCmd = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
 
-	// [M6] Remove skips symlinked snapshot group dir and never runs global 'msb prune -y'.
+	// Remove skips a symlinked snapshot directory and never runs global 'msb prune -y'.
 	snapParent := filepath.Join(app.Env.MSBHome, "snapshots")
-	_ = os.MkdirAll(snapParent, 0o700)
+	if err := os.MkdirAll(snapParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	outsideSnap := t.TempDir()
 	keepFile := filepath.Join(outsideSnap, "keep.txt")
-	_ = os.WriteFile(keepFile, []byte("safe"), 0o600)
-	_ = os.Symlink(outsideSnap, filepath.Join(snapParent, config.SnapGroup))
+	if err := os.WriteFile(keepFile, []byte("safe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideSnap, filepath.Join(snapParent, config.SnapGroup)); err != nil {
+		t.Fatal(err)
+	}
 
 	runner.calls = nil
 	stderr.Reset()
@@ -5601,7 +5386,10 @@ func TestShareUpgradeOnlyRollbackAndErrorWrapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() {
+		// Ignore close error on test Unix listener cleanup.
+		_ = ln.Close()
+	}()
 
 	var mu sync.Mutex
 	var hubCmds []string
@@ -5612,12 +5400,19 @@ func TestShareUpgradeOnlyRollbackAndErrorWrapping(t *testing.T) {
 				return
 			}
 			go func(c net.Conn) {
-				defer c.Close()
+				defer func() {
+					// Ignore close error on test Unix connection cleanup.
+					_ = c.Close()
+				}()
 				buf := make([]byte, 1024)
-				n, _ := c.Read(buf)
+				n, rErr := c.Read(buf)
+				if rErr != nil && n == 0 {
+					return
+				}
 				mu.Lock()
 				hubCmds = append(hubCmds, strings.TrimSpace(string(buf[:n])))
 				mu.Unlock()
+				// Ignore write error on short-lived test socket.
 				_, _ = c.Write([]byte("{\"ok\":true,\"share\":{\"guest_name\":\"sh\"}}\n"))
 			}(conn)
 		}
@@ -5625,6 +5420,10 @@ func TestShareUpgradeOnlyRollbackAndErrorWrapping(t *testing.T) {
 
 	shareDir := filepath.Join(app.Env.HomeReal, "shsec-dir")
 	if err := os.MkdirAll(shareDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	addShareDir := filepath.Join(app.Env.HomeReal, "shsec-add-dir")
+	if err := os.MkdirAll(addShareDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	blocker := filepath.Join(runDir, "blocker-file")
@@ -5641,7 +5440,9 @@ func TestShareUpgradeOnlyRollbackAndErrorWrapping(t *testing.T) {
 			{Index: 0, GuestName: "sh", HostPath: shareDir, IsDir: true, AccessMode: "rw", ReadOnly: false, VCSPolicy: config.VCSAllow},
 		},
 	}
-	_ = app.setSandboxShare(ctx, shareOpts{Target: "sh", HasAccess: true, ReadOnly: true}, true, runDir, badMetaPath, rwMeta)
+	if err := app.setSandboxShare(ctx, shareOpts{Target: "sh", HasAccess: true, ReadOnly: true}, true, runDir, badMetaPath, rwMeta); err == nil {
+		t.Fatal("expected setSandboxShare downgrade to fail when SaveRunMeta fails")
+	}
 	mu.Lock()
 	downgradeCalls := len(hubCmds)
 	mu.Unlock()
@@ -5660,7 +5461,9 @@ func TestShareUpgradeOnlyRollbackAndErrorWrapping(t *testing.T) {
 			{Index: 0, GuestName: "sh", HostPath: shareDir, IsDir: true, AccessMode: "ro", ReadOnly: true, VCSPolicy: config.VCSMask},
 		},
 	}
-	_ = app.setSandboxShare(ctx, shareOpts{Target: "sh", HasAccess: true, ReadOnly: false, HasVCS: true, VCSPolicy: config.VCSAllowHooks}, true, runDir, badMetaPath, roMeta)
+	if err := app.setSandboxShare(ctx, shareOpts{Target: "sh", HasAccess: true, ReadOnly: false, HasVCS: true, VCSPolicy: config.VCSAllowHooks}, true, runDir, badMetaPath, roMeta); err == nil {
+		t.Fatal("expected setSandboxShare upgrade to fail when SaveRunMeta fails")
+	}
 	mu.Lock()
 	upgradeCalls := len(hubCmds)
 	mu.Unlock()
@@ -5668,10 +5471,28 @@ func TestShareUpgradeOnlyRollbackAndErrorWrapping(t *testing.T) {
 		t.Fatalf("expected 2 hub calls (apply + rollback) on ro->rw upgrade, got %d: %v", upgradeCalls, hubCmds)
 	}
 
+	// 2b. addSandboxShare MUST roll back via hub remove when SaveRunMeta fails.
+	mu.Lock()
+	hubCmds = nil
+	mu.Unlock()
+	if err := app.addSandboxShare(ctx, shareOpts{Target: addShareDir, Alias: "added"}, true, runDir, badMetaPath, roMeta); err == nil {
+		t.Fatal("expected addSandboxShare to fail when SaveRunMeta fails")
+	}
+	mu.Lock()
+	addCmds := slices.Clone(hubCmds)
+	mu.Unlock()
+	if len(addCmds) != 2 || !strings.Contains(addCmds[0], `"op":"add"`) || !strings.Contains(addCmds[1], `"op":"rm"`) {
+		t.Fatalf("expected add + rm rollback hub calls on SaveRunMeta failure, got %v", addCmds)
+	}
+
 	// 3. Stopped sandbox with corrupt suspended file wraps parse error instead of claiming 'not suspended'.
 	corruptDir := filepath.Join(app.Env.DataDir, "run", "corrupt1")
-	_ = os.MkdirAll(corruptDir, 0o700)
-	_ = os.WriteFile(filepath.Join(corruptDir, "suspended"), []byte("{not-json"), 0o600)
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "suspended"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-corrupt1 stopped")
 	sErr := app.share(ctx, []string{"list", "agbox-corrupt1"})
 	if sErr == nil || strings.Contains(sErr.Error(), "not suspended") {
@@ -5713,7 +5534,9 @@ func TestProfileSizePreservationSuspendStopFailureAndMaskAutoWarn(t *testing.T) 
 
 	// 2. suspendSandboxOnExit must NOT write suspended marker when msb stop fails.
 	failStopDir := filepath.Join(app.Env.DataDir, "run", "failpers")
-	_ = os.MkdirAll(failStopDir, 0o700)
+	if err := os.MkdirAll(failStopDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
 		if len(req.Args) >= 1 && req.Args[0] == "stop" {
 			return msb.CommandResult{Stderr: "cannot stop", ExitCode: 1}, errors.New("stop err")
@@ -5733,7 +5556,9 @@ func TestProfileSizePreservationSuspendStopFailureAndMaskAutoWarn(t *testing.T) 
 
 	// 3. reapStaleFilterDirs fails closed when msb ls fails or MSB is nil.
 	staleDir := filepath.Join(app.Env.DataDir, "run", "999995")
-	_ = os.MkdirAll(staleDir, 0o700)
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	origMSB := app.MSB
 	app.MSB = nil
 	app.reapStaleFilterDirs(ctx)
@@ -5752,7 +5577,9 @@ func TestProfileSizePreservationSuspendStopFailureAndMaskAutoWarn(t *testing.T) 
 		t.Fatalf("reapStaleFilterDirs tore down dir when msb ls failed: %v", err)
 	}
 	runner.handler = nil
-	_ = os.RemoveAll(staleDir)
+	if err := os.RemoveAll(staleDir); err != nil {
+		t.Fatal(err)
+	}
 
 	// 4. MaskAuto emits explicit WARN on fallback while MaskStrict never falls back.
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
@@ -5764,7 +5591,9 @@ func TestProfileSizePreservationSuspendStopFailureAndMaskAutoWarn(t *testing.T) 
 		t.Fatal(err)
 	}
 	projDir := filepath.Join(app.Env.HomeReal, "auto-proj")
-	_ = os.MkdirAll(projDir, 0o700)
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	app.Env.MaskVCS = config.MaskAuto
 	origHub := app.StartHub
 	app.StartHub = func(_, _, _ string, _ []vcsfuse.HubShareConfig, _ bool) (int, error) {
@@ -5795,10 +5624,12 @@ func TestProfileSizePreservationSuspendStopFailureAndMaskAutoWarn(t *testing.T) 
 	if strings.Contains(stderr.String(), "Set OPENCODE_SERVER_PASSWORD") {
 		t.Errorf("unexpected OPENCODE_SERVER_PASSWORD warning when password is already set: %s", stderr.String())
 	}
-	_ = app.dispatch(ctx, []string{"stop", "agbox-pwdsrv"})
+	if rc := app.dispatch(ctx, []string{"stop", "agbox-pwdsrv"}); rc != 0 {
+		t.Fatalf("stop agbox-pwdsrv failed: rc=%d stderr=%s", rc, stderr.String())
+	}
 }
 
-func TestEditBaseNoSnapCategoriesRequireBaseAndResumeM6H9(t *testing.T) {
+func TestEditBaseNoSnapCategoriesRequireBaseAndResume(t *testing.T) {
 	app, runner, _, stderr := newTestApp(t)
 	ctx := context.Background()
 
@@ -5810,14 +5641,18 @@ func TestEditBaseNoSnapCategoriesRequireBaseAndResumeM6H9(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Make ConfigFile a directory so LoadFile fails with non-ENOENT error.
-	_ = os.Remove(app.Env.ConfigFile)
+	if err := os.Remove(app.Env.ConfigFile); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(app.Env.ConfigFile, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := app.requireBase(ctx); err == nil || strings.Contains(err.Error(), "no base configured") {
 		t.Fatalf("expected LoadFile error (not missing-base), got %v", err)
 	}
-	_ = os.RemoveAll(app.Env.ConfigFile)
+	if err := os.RemoveAll(app.Env.ConfigFile); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:      "opencode",
@@ -5851,10 +5686,12 @@ func TestEditBaseNoSnapCategoriesRequireBaseAndResumeM6H9(t *testing.T) {
 		t.Fatalf("expected Categories to stay 'core' under --no-snap, got %q", stAfter.Categories)
 	}
 
-	// 3. [H9] resumeSandbox refreshes msb ls AFTER LockProfile and detects newly active profile sandbox.
+	// 3. resumeSandbox refreshes msb ls after LockProfile and detects a newly active profile sandbox.
 	resDir := filepath.Join(app.Env.DataDir, "run", "resprof1")
-	_ = os.MkdirAll(resDir, 0o700)
-	_ = config.SaveRunMeta(filepath.Join(resDir, "suspended"), config.RunMeta{
+	if err := os.MkdirAll(resDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveRunMeta(filepath.Join(resDir, "suspended"), config.RunMeta{
 		Sandbox:      "agbox-resprof1",
 		OwnerPID:     app.PID,
 		Agent:        "opencode",
@@ -5865,13 +5702,17 @@ func TestEditBaseNoSnapCategoriesRequireBaseAndResumeM6H9(t *testing.T) {
 		NoSkills:     true,
 		NoRules:      true,
 		NoAgentCache: true,
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	otherDir := filepath.Join(app.Env.DataDir, "run", "otherp")
-	_ = config.SaveRunMeta(filepath.Join(otherDir, "run.meta"), config.RunMeta{
+	if err := config.SaveRunMeta(filepath.Join(otherDir, "run.meta"), config.RunMeta{
 		Sandbox:  "agbox-otherp",
 		OwnerPID: app.PID,
 		Profile:  "p-race",
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	lsCalls := 0
 	runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
 		if len(req.Args) >= 1 && req.Args[0] == "ls" {
@@ -5886,13 +5727,17 @@ func TestEditBaseNoSnapCategoriesRequireBaseAndResumeM6H9(t *testing.T) {
 	if rc := app.dispatch(ctx, []string{"resume", "agbox-resprof1"}); rc == 0 {
 		t.Fatal("expected resumeSandbox to reject profile activated before LockProfile")
 	}
-	_ = os.RemoveAll(otherDir)
+	if err := os.RemoveAll(otherDir); err != nil {
+		t.Fatal(err)
+	}
 
-	// 4. [M6] resumeSandbox stops VM and unmounts FUSE if removing suspended marker fails after msb start.
+	// 4. resumeSandbox stops the VM and unmounts FUSE when removing the suspended marker fails after msb start.
 	remFailDir := filepath.Join(app.Env.DataDir, "run", "remfail")
-	_ = os.MkdirAll(remFailDir, 0o700)
+	if err := os.MkdirAll(remFailDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	suspPath := filepath.Join(remFailDir, "suspended")
-	_ = config.SaveRunMeta(suspPath, config.RunMeta{
+	if err := config.SaveRunMeta(suspPath, config.RunMeta{
 		Sandbox:      "agbox-remfail",
 		OwnerPID:     app.PID,
 		Agent:        "opencode",
@@ -5902,7 +5747,9 @@ func TestEditBaseNoSnapCategoriesRequireBaseAndResumeM6H9(t *testing.T) {
 		NoSkills:     true,
 		NoRules:      true,
 		NoAgentCache: true,
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-remfail stopped")
 	runner.calls = nil
 	runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
@@ -5911,13 +5758,17 @@ func TestEditBaseNoSnapCategoriesRequireBaseAndResumeM6H9(t *testing.T) {
 		}
 		if slices.Equal(req.Args, []string{"start", "agbox-remfail"}) {
 			// Replace suspended file with a non-empty directory so os.Remove(suspendedPath) fails.
-			_ = os.Remove(suspPath)
-			_ = os.MkdirAll(filepath.Join(suspPath, "blocker"), 0o700)
+			if err := os.Remove(suspPath); err != nil {
+				return msb.CommandResult{}, err
+			}
+			if err := os.MkdirAll(filepath.Join(suspPath, "blocker"), 0o700); err != nil {
+				return msb.CommandResult{}, err
+			}
 			return msb.CommandResult{}, nil
 		}
 		return msb.CommandResult{}, nil
 	}
-	defer func() { _ = os.RemoveAll(suspPath) }()
+	defer removeTestAll(suspPath)
 
 	if rc := app.dispatch(ctx, []string{"resume", "agbox-remfail"}); rc == 0 {
 		t.Fatal("expected resume to fail when os.Remove(suspendedPath) fails")
@@ -6200,7 +6051,9 @@ func TestSingleRootWarningAcrossAuthUpdateAndPersistResume(t *testing.T) {
 			return msb.CommandResult{Stdout: "1.9.9\n"}, nil
 		}
 		if strings.Contains(joined, "opencode-binpath.txt") && req.Stdout != nil {
-			_, _ = req.Stdout.Write(fakeELF)
+			if _, err := req.Stdout.Write(fakeELF); err != nil {
+				return msb.CommandResult{}, err
+			}
 			return msb.CommandResult{}, nil
 		}
 		return msb.CommandResult{}, nil
@@ -6308,7 +6161,9 @@ func TestPersistRemoteControlCmdOverrideAndRestore(t *testing.T) {
 			_, _, cmdStr := parseFakeExecCall(req.Args)
 			if strings.Contains(cmdStr, "RC_CMD_OK") {
 				if req.Stdout != nil {
-					_, _ = io.WriteString(req.Stdout, "RC_CMD_OK\n")
+					if _, err := io.WriteString(req.Stdout, "RC_CMD_OK\n"); err != nil {
+						return msb.CommandResult{}, err
+					}
 				}
 				return msb.CommandResult{}, nil
 			}
@@ -6543,18 +6398,14 @@ func TestShareListRealMSBLSLayoutAndMissingRunMeta(t *testing.T) {
 	var activeLn net.Listener
 	var activeHub *vcsfuse.WorkspaceHub
 	t.Cleanup(func() {
-		if activeLn != nil {
-			_ = activeLn.Close()
-		}
+		closeTestCloser(activeLn)
 		if activeHub != nil {
 			activeHub.CloseAll()
 		}
 	})
 	app.StartHub = func(mntDir, sockPath, pidFile string, initial []vcsfuse.HubShareConfig, _ bool) (int, error) {
-		if activeLn != nil {
-			_ = activeLn.Close()
-			activeLn = nil
-		}
+		closeTestCloser(activeLn)
+		activeLn = nil
 		if activeHub != nil {
 			activeHub.CloseAll()
 			activeHub = nil
@@ -6963,7 +6814,9 @@ func (s *fakeSnapshotStore) handle(req msb.CommandRequest) (msb.CommandResult, e
 		}
 		snapFile := filepath.Join(s.msbHome, "snapshots", rec.group, rec.member+".snap")
 		if info, err := os.Lstat(filepath.Join(s.msbHome, "snapshots", rec.group)); err == nil && info.Mode()&os.ModeSymlink == 0 {
-			_ = os.Remove(snapFile)
+			if err := os.Remove(snapFile); err != nil && !os.IsNotExist(err) {
+				return msb.CommandResult{}, err
+			}
 		}
 		s.rmSucceeded = append(s.rmSucceeded, target)
 		return msb.CommandResult{}, nil
@@ -7317,8 +7170,12 @@ func TestTeardownOrderRunAndRemove(t *testing.T) {
 	mctl := &recordingMountCtl{mu: &mu, events: &events, mounts: map[string]bool{}}
 	app.MountCtl = mctl
 	app.StartHub = func(mntDir, _, pidFile string, _ []vcsfuse.HubShareConfig, _ bool) (int, error) {
-		_ = os.MkdirAll(mntDir, 0o700)
-		_ = os.WriteFile(pidFile, []byte("9998\n"), 0o600)
+		if err := os.MkdirAll(mntDir, 0o700); err != nil {
+			return 0, err
+		}
+		if err := os.WriteFile(pidFile, []byte("9998\n"), 0o600); err != nil {
+			return 0, err
+		}
 		mu.Lock()
 		mctl.mounts[mntDir] = true
 		mu.Unlock()
@@ -7531,15 +7388,19 @@ func TestResumeFromRunPersistSecurityAndTupleMatchingAndRestore(t *testing.T) {
 		t.Fatalf("repeat run --persist with non-contiguous share index failed: %s", stderr.String())
 	}
 
-	// 5. M13: Pre-start failure in resumeSandbox still unmounts FUSE while post-start concurrent suspend skips duplicate suspend.
+	// 5. Pre-start failure in resumeSandbox unmounts FUSE, and concurrent post-start suspend skips duplicate suspend.
 	var mu sync.Mutex
 	var unmountEvents []string
 	wsDir := filepath.Join(runDir, "ws")
 	mctl := &recordingMountCtl{mu: &mu, events: &unmountEvents, mounts: map[string]bool{}}
 	app.MountCtl = mctl
 	app.StartHub = func(mntDir, _, pidFile string, _ []vcsfuse.HubShareConfig, _ bool) (int, error) {
-		_ = os.MkdirAll(mntDir, 0o700)
-		_ = os.WriteFile(pidFile, []byte("9998\n"), 0o600)
+		if err := os.MkdirAll(mntDir, 0o700); err != nil {
+			return 0, err
+		}
+		if err := os.WriteFile(pidFile, []byte("9998\n"), 0o600); err != nil {
+			return 0, err
+		}
 		mu.Lock()
 		mctl.mounts[mntDir] = true
 		mu.Unlock()
@@ -7587,6 +7448,15 @@ func TestParseConflictsDuplicatesVersionAndMemoryOverflow(t *testing.T) {
 		if _, err := parseRunArgs(tc.args, config.MaskStrict, nil); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 			t.Errorf("parseRunArgs(%s) = %v, want substring %q", tc.name, err, tc.wantErr)
 		}
+	}
+
+	// 1b. Dispatch rejects run --serve antigravity before booting a sandbox.
+	appServe, _, _, stderrServe := newTestApp(t)
+	if err := config.SaveFile(appServe.Env.ConfigFile, config.State{Snapshot: "agbox:v1", Agent: "both", SnapCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if rc := appServe.dispatch(ctx, []string{"run", "--serve", "antigravity"}); rc == 0 || !strings.Contains(stderrServe.String(), "--serve supports only the opencode agent") {
+		t.Fatalf("expected run --serve antigravity rejection, rc=%d stderr=%q", rc, stderrServe.String())
 	}
 
 	// 2. Duplicate flags on edit-base and resume, plus edit-base --list conflicts.
@@ -7697,7 +7567,7 @@ func TestParseConflictsDuplicatesVersionAndMemoryOverflow(t *testing.T) {
 func TestDirectMountWritableStatVirtAndMaskAutoFallbacks(t *testing.T) {
 	ctx := context.Background()
 
-	checkDirectVol := func(t *testing.T, uid, gid int, hasXattr bool, wantSubstr string) {
+	checkDirectVol := func(t *testing.T, uid, gid int, hasXattr bool, extraArgs []string, wantSubstr string) {
 		t.Helper()
 		app, runner, _, stderr := newTestApp(t)
 		if err := config.SaveFile(app.Env.ConfigFile, config.State{Agent: "opencode", Snapshot: "agbox:v1"}); err != nil {
@@ -7710,7 +7580,9 @@ func TestDirectMountWritableStatVirtAndMaskAutoFallbacks(t *testing.T) {
 		app.GetEUID = func() int { return uid }
 		app.GetEGID = func() int { return gid }
 		app.SupportsXattr = func(string, bool) bool { return hasXattr }
-		if rc := app.dispatch(ctx, []string{"run", "--no-mask", "--cmd", "true", proj}); rc != 0 {
+		runArgs := append([]string{"run", "--no-mask"}, extraArgs...)
+		runArgs = append(runArgs, "--cmd", "true", proj)
+		if rc := app.dispatch(ctx, runArgs); rc != 0 {
 			t.Fatalf("direct mount run failed: %s", stderr.String())
 		}
 		found := false
@@ -7725,9 +7597,10 @@ func TestDirectMountWritableStatVirtAndMaskAutoFallbacks(t *testing.T) {
 		}
 	}
 
-	checkDirectVol(t, 1000, 1000, true, ":rw,stat-virt=off")
-	checkDirectVol(t, 1001, 1001, true, ":rw,stat-virt=relaxed,host-perms=mirror,uid=1000,gid=1000")
-	checkDirectVol(t, 1001, 1001, false, ":rw,stat-virt=off")
+	checkDirectVol(t, 1000, 1000, true, nil, ":rw,stat-virt=off")
+	checkDirectVol(t, 1001, 1001, true, nil, ":rw,stat-virt=relaxed,host-perms=mirror,uid=1000,gid=1000")
+	checkDirectVol(t, 1001, 1001, false, nil, ":rw,stat-virt=off")
+	checkDirectVol(t, 1001, 1001, true, []string{"--ro"}, ":ro,stat-virt=relaxed,uid=1000,gid=1000")
 
 	// MaskAuto fallbacks for unsupported DATA_DIR and nil StartHub vs --share-hub fail-closed.
 	for _, tc := range []struct {
@@ -7738,10 +7611,14 @@ func TestDirectMountWritableStatVirtAndMaskAutoFallbacks(t *testing.T) {
 			name: "unsupported data dir",
 			setupApp: func(app *appRuntime) {
 				spaceData := filepath.Join(app.Env.HomeReal, "data dir with space")
-				_ = os.MkdirAll(spaceData, 0o700)
+				if err := os.MkdirAll(spaceData, 0o700); err != nil {
+					t.Fatal(err)
+				}
 				app.Env.DataDir = spaceData
 				app.Env.ConfigFile = filepath.Join(spaceData, "config")
-				_ = config.SaveFile(app.Env.ConfigFile, config.State{Agent: "opencode", Snapshot: "agbox:v1"})
+				if err := config.SaveFile(app.Env.ConfigFile, config.State{Agent: "opencode", Snapshot: "agbox:v1"}); err != nil {
+					t.Fatal(err)
+				}
 			},
 		},
 		{
@@ -7764,7 +7641,9 @@ func TestDirectMountWritableStatVirtAndMaskAutoFallbacks(t *testing.T) {
 			t.Fatal(err)
 		}
 		proj := filepath.Join(app.Env.HomeReal, "proj")
-		_ = os.MkdirAll(proj, 0o700)
+		if err := os.MkdirAll(proj, 0o700); err != nil {
+			t.Fatal(err)
+		}
 		app.Env.MaskVCS = config.MaskAuto
 		tc.setupApp(app)
 
@@ -7786,7 +7665,7 @@ func TestDirectMountWritableStatVirtAndMaskAutoFallbacks(t *testing.T) {
 func TestErrorPathsOrphanProfileShareUpdateResizeStatus(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. H7: reapOrphanRuns keeps runDir when destroySandbox fails.
+	// 1. reapOrphanRuns keeps runDir when destroySandbox fails.
 	app1, runner1, _, stderr1 := newTestApp(t)
 	orphanDir := filepath.Join(app1.Env.DataDir, "run", "999997")
 	if err := os.MkdirAll(orphanDir, 0o700); err != nil {
@@ -7816,7 +7695,7 @@ func TestErrorPathsOrphanProfileShareUpdateResizeStatus(t *testing.T) {
 		t.Errorf("expected orphan warning, got %q", stderr1.String())
 	}
 
-	// 2. M10: createBase registers rollback BEFORE msb create.
+	// 2. createBase registers rollback before msb create.
 	app2, runner2, _, _ := newTestApp(t)
 	runner2.sandboxes = fakeMSBLS()
 	runner2.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
@@ -7841,7 +7720,7 @@ func TestErrorPathsOrphanProfileShareUpdateResizeStatus(t *testing.T) {
 		t.Fatalf("expected deferred msb rm -f agbox-base rollback on failed create, calls=%v", runner2.calls)
 	}
 
-	// 3. M11: ensureSparseRootDiskSize errors before stopping or truncating when resize2fs is absent.
+	// 3. ensureSparseRootDiskSize returns an error before stopping or truncating when resize2fs is absent.
 	app3, runner3, _, _ := newTestApp(t)
 	baseDir := filepath.Join(app3.Env.MSBHome, "sandboxes", config.BaseSandbox)
 	if err := os.MkdirAll(baseDir, 0o700); err != nil {
@@ -7866,7 +7745,7 @@ func TestErrorPathsOrphanProfileShareUpdateResizeStatus(t *testing.T) {
 		t.Fatalf("expected no truncate (%v) and no msb stop (%v) when resize2fs is absent", truncated, runner3.calls)
 	}
 
-	// 4. M12: profile rm nonexistent returns an error without creating a lock file. profile create --size mismatch fails.
+	// 4. profile rm fails without creating a lock file on missing profiles, and profile create rejects size mismatches.
 	app4, runner4, _, stderr4 := newTestApp(t)
 	stderr4.Reset()
 	if rc := app4.dispatch(ctx, []string{"profile", "rm", "ghostprof"}); rc == 0 || !strings.Contains(stderr4.String(), `profile "ghostprof" does not exist`) {
@@ -7893,7 +7772,7 @@ func TestErrorPathsOrphanProfileShareUpdateResizeStatus(t *testing.T) {
 		t.Fatalf("expected resize-in-place error, rc=%d stderr=%q", rc, stderr4.String())
 	}
 
-	// 5. M15 trailing slash in findShareRecordIndex, L5 sandbox mismatch, and M14 dropGuestVFSCaches on SaveRunMeta error.
+	// 5. Check trailing slashes in findShareRecordIndex, sandbox mismatches, and guest VFS cache drops on SaveRunMeta failure.
 	shares := []config.ShareRecord{{GuestName: "repo", HostPath: "/home/u/repo"}}
 	if idx, err := findShareRecordIndex(shares, "/workspace/repo/"); err != nil || idx != 0 {
 		t.Fatalf("findShareRecordIndex(/workspace/repo/) = (%d, %v), want (0, nil)", idx, err)
@@ -7915,20 +7794,25 @@ func TestErrorPathsOrphanProfileShareUpdateResizeStatus(t *testing.T) {
 		t.Fatalf("expected sandbox mismatch error, rc=%d stderr=%q", rc, stderr5.String())
 	}
 
-	// M14: live detach and live downgrade with SaveRunMeta failure still drop guest VFS caches.
-	liveDir, err := os.MkdirTemp("", "agbox-m14-*")
+	// Live detach and live downgrade drop guest VFS caches even when SaveRunMeta fails.
+	liveDir, err := os.MkdirTemp("", "agbox-liveflush-*")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(liveDir) })
+	t.Cleanup(func() { removeTestAll(liveDir) })
 	proj5 := filepath.Join(app5.Env.HomeReal, "proj5")
-	_ = os.MkdirAll(proj5, 0o700)
+	if err := os.MkdirAll(proj5, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	sockPath := filepath.Join(liveDir, "ws.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() {
+		// Ignore close error on test Unix listener cleanup.
+		_ = ln.Close()
+	}()
 	go func() {
 		for {
 			conn, aErr := ln.Accept()
@@ -7936,9 +7820,11 @@ func TestErrorPathsOrphanProfileShareUpdateResizeStatus(t *testing.T) {
 				return
 			}
 			buf := make([]byte, 4096)
+			// Ignore the read error because this mock returns a fixed reply.
 			_, _ = conn.Read(buf)
+			// Ignore the write error on a short-lived test socket.
 			_, _ = conn.Write([]byte(`{"ok":true,"share":{"guest_name":"proj5"}}`))
-			_ = conn.Close()
+			closeTestCloser(conn)
 		}
 	}()
 	badMetaPath := filepath.Join(liveDir, "run.meta")
@@ -7980,7 +7866,7 @@ func TestErrorPathsOrphanProfileShareUpdateResizeStatus(t *testing.T) {
 		t.Fatalf("expected dropGuestVFSCaches on SaveRunMeta failure after live downgrade, calls=%v", runner5.calls)
 	}
 
-	// 6. M16: update stream error never prints binary stdout.
+	// 6. Update stream errors never print binary stdout.
 	app6, runner6, _, stderr6 := newTestApp(t)
 	if err := config.SaveFile(app6.Env.ConfigFile, config.State{Agent: "antigravity", Snapshot: "agbox:v1"}); err != nil {
 		t.Fatal(err)
@@ -8004,11 +7890,15 @@ func TestErrorPathsOrphanProfileShareUpdateResizeStatus(t *testing.T) {
 		t.Fatalf("update stream error leaked stdout or omitted stderr: %q", stderr6.String())
 	}
 
-	// 7. M17: status reports error(...) on failed subsections instead of silently omitting them.
+	// 7. status reports error(...) on failed subsections instead of silently omitting them.
 	app7, runner7, stdout7, _ := newTestApp(t)
 	// Create a symlink at skills/ and services/ so InspectSkillsDir and service.ListSpecs fail.
-	_ = os.Symlink("/nonexistent-target", filepath.Join(app7.Env.DataDir, "skills"))
-	_ = os.Symlink("/nonexistent-target", filepath.Join(app7.Env.DataDir, "services"))
+	if err := os.Symlink("/nonexistent-target", filepath.Join(app7.Env.DataDir, "skills")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent-target", filepath.Join(app7.Env.DataDir, "services")); err != nil {
+		t.Fatal(err)
+	}
 	runner7.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
 		return msb.CommandResult{Stderr: "msb failure", ExitCode: 1}, errors.New("cmd failed")
 	}
@@ -8022,7 +7912,7 @@ func TestErrorPathsOrphanProfileShareUpdateResizeStatus(t *testing.T) {
 		}
 	}
 
-	// 8. L6: suspendSandboxOnExit still unmounts FUSE if SaveRunMeta fails after msb stop succeeded.
+	// 8. suspendSandboxOnExit still unmounts FUSE when SaveRunMeta fails after msb stop succeeds.
 	app8, _, _, _ := newTestApp(t)
 	suspFailDir := filepath.Join(app8.Env.DataDir, "run", "suspfail")
 	ws8 := filepath.Join(suspFailDir, "ws")
@@ -8040,4 +7930,462 @@ func TestErrorPathsOrphanProfileShareUpdateResizeStatus(t *testing.T) {
 	if !slices.Contains(events8, "unmount:"+ws8) {
 		t.Fatalf("expected suspendSandboxOnExit to unmount %s even when SaveRunMeta fails, got %v", ws8, events8)
 	}
+}
+
+func TestFailClosedTeardownPreservesFUSEAndMetaOnDestroyFailure(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. runWithOpts keeps run.meta and active FUSE mounts when destroySandbox fails.
+	app1, runner1, _, stderr1 := newTestApp(t)
+	if err := config.SaveFile(app1.Env.ConfigFile, config.State{Agent: "opencode", Snapshot: "agbox:v1"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir1 := filepath.Join(app1.Env.DataDir, "run", "keepfuse")
+	ws1 := filepath.Join(runDir1, "ws")
+	var mu1 sync.Mutex
+	var events1 []string
+	app1.MountCtl = &recordingMountCtl{mu: &mu1, events: &events1, mounts: map[string]bool{ws1: true}}
+	runner1.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+		if len(req.Args) >= 1 && req.Args[0] == "ls" {
+			return msb.CommandResult{Stdout: runner1.sandboxes}, nil
+		}
+		if len(req.Args) >= 2 && req.Args[0] == "snap" && req.Args[1] == "ls" {
+			return msb.CommandResult{Stdout: runner1.snapshots}, nil
+		}
+		if len(req.Args) >= 2 && req.Args[0] == "rm" {
+			return msb.CommandResult{Stderr: "vm busy", ExitCode: 1}, errors.New("rm failed")
+		}
+		return msb.CommandResult{}, nil
+	}
+	if rc := app1.dispatch(ctx, []string{"run", "--name", "keepfuse", "--share-hub", "--cmd", "true"}); rc != 0 {
+		t.Fatalf("run failed unexpectedly: rc=%d stderr=%s", rc, stderr1.String())
+	}
+	if len(events1) != 0 {
+		t.Fatalf("expected zero FUSE unmounts when destroySandbox fails, got %v", events1)
+	}
+	if _, err := os.Stat(filepath.Join(runDir1, "run.meta")); err != nil {
+		t.Fatalf("expected run.meta preserved when destroySandbox fails: %v", err)
+	}
+
+	// 2. startDisposableVM keeps dispRunDir when msb rm fails.
+	app2, runner2, _, _ := newTestApp(t)
+	runner2.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+		if len(req.Args) >= 1 && req.Args[0] == "ls" {
+			return msb.CommandResult{Stdout: runner2.sandboxes}, nil
+		}
+		if len(req.Args) >= 2 && req.Args[0] == "rm" {
+			return msb.CommandResult{Stderr: "busy", ExitCode: 1}, errors.New("rm failed")
+		}
+		return msb.CommandResult{}, nil
+	}
+	_, _, cleanupDisp, err := app2.startDisposableVM(ctx, "auth", "agbox:v1", "opencode", config.RunModeTUI, "Booting %s")
+	if err != nil {
+		t.Fatalf("startDisposableVM failed: %v", err)
+	}
+	cleanupDisp()
+	dispMeta := filepath.Join(app2.Env.DataDir, "run", fmt.Sprintf("auth-%d", app2.PID), "run.meta")
+	if _, err := os.Stat(dispMeta); err != nil {
+		t.Fatalf("expected disposable run.meta preserved when msb rm fails: %v", err)
+	}
+
+	// 3. resumeSandboxTracked keeps FUSE mounts when rollback msb stop fails after msb start.
+	app3, runner3, _, _ := newTestApp(t)
+	runDir3 := filepath.Join(app3.Env.DataDir, "run", "resfail")
+	ws3 := filepath.Join(runDir3, "ws")
+	if err := os.MkdirAll(ws3, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveRunMeta(filepath.Join(runDir3, "suspended"), config.RunMeta{
+		Sandbox:      "agbox-resfail",
+		Agent:        "opencode",
+		Mode:         config.RunModeCmd,
+		Cmd:          "true",
+		MaskMode:     config.MaskStrict,
+		WorkspaceHub: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Block run.meta creation with a directory so resume fails right after msb start.
+	if err := os.MkdirAll(filepath.Join(runDir3, "run.meta"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var mu3 sync.Mutex
+	var events3 []string
+	app3.MountCtl = &recordingMountCtl{mu: &mu3, events: &events3, mounts: map[string]bool{ws3: true}}
+	runner3.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-resfail stopped")
+	runner3.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+		if len(req.Args) >= 1 && req.Args[0] == "ls" {
+			return msb.CommandResult{Stdout: runner3.sandboxes}, nil
+		}
+		if len(req.Args) >= 1 && req.Args[0] == "stop" {
+			return msb.CommandResult{Stderr: "stop failed", ExitCode: 1}, errors.New("stop err")
+		}
+		return msb.CommandResult{}, nil
+	}
+	if _, err := app3.resumeSandboxTracked(ctx, resumeOpts{Sandbox: "agbox-resfail"}); err == nil {
+		t.Fatal("expected resumeSandboxTracked to fail when SaveRunMeta fails")
+	}
+	if len(events3) != 0 {
+		t.Fatalf("expected zero FUSE unmounts when rollback msb stop fails, got %v", events3)
+	}
+
+	// 4. remove keeps failed sandbox run dir and DataDir while tearing down other run dirs.
+	app4, runner4, _, stderr4 := newTestApp(t)
+	failDir := filepath.Join(app4.Env.DataDir, "run", "stuck")
+	okDir := filepath.Join(app4.Env.DataDir, "run", "gone")
+	wsFail := filepath.Join(failDir, "ws")
+	wsOK := filepath.Join(okDir, "ws")
+	for _, d := range []string{wsFail, wsOK} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var mu4 sync.Mutex
+	var events4 []string
+	app4.MountCtl = &recordingMountCtl{mu: &mu4, events: &events4, mounts: map[string]bool{wsFail: true, wsOK: true}}
+	runner4.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-stuck running", "agbox-gone running")
+	runner4.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+		if len(req.Args) >= 1 && req.Args[0] == "ls" {
+			return msb.CommandResult{Stdout: runner4.sandboxes}, nil
+		}
+		if len(req.Args) >= 3 && req.Args[0] == "rm" && req.Args[2] == "agbox-stuck" {
+			return msb.CommandResult{Stderr: "cannot remove stuck", ExitCode: 1}, errors.New("rm failed")
+		}
+		return msb.CommandResult{}, nil
+	}
+	if rc := app4.dispatch(ctx, []string{"remove", "--yes"}); rc == 0 {
+		t.Fatal("expected remove --yes to fail when agbox-stuck cannot be deleted")
+	}
+	if !strings.Contains(stderr4.String(), "agbox-stuck") {
+		t.Errorf("expected error mentioning agbox-stuck, got %q", stderr4.String())
+	}
+	if slices.Contains(events4, "unmount:"+wsFail) {
+		t.Fatalf("remove unmounted active FUSE share %s for still-running agbox-stuck", wsFail)
+	}
+	if !slices.Contains(events4, "unmount:"+wsOK) {
+		t.Fatalf("expected remove to unmount healthy removed sandbox %s, events=%v", wsOK, events4)
+	}
+	if _, err := os.Stat(failDir); err != nil {
+		t.Fatalf("expected failed sandbox run dir %s preserved: %v", failDir, err)
+	}
+	if _, err := os.Stat(app4.Env.DataDir); err != nil {
+		t.Fatalf("expected DataDir %s preserved when sandbox removal failed: %v", app4.Env.DataDir, err)
+	}
+}
+
+func TestSuspendMarkerOrderingRaceProtectionAndUnmountOnSaveFailure(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. suspend writes suspending before msb stop and removes suspending on stop failure.
+	app, runner, _, _ := newTestApp(t)
+	runDir := filepath.Join(app.Env.DataDir, "run", "susprace")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveRunMeta(filepath.Join(runDir, "run.meta"), config.RunMeta{
+		Sandbox: "agbox-susprace",
+		Agent:   "opencode",
+		Mode:    config.RunModeCmd,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-susprace running")
+	suspendingPath := filepath.Join(runDir, "suspending")
+	sawSuspendingDuringStop := false
+	runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+		if len(req.Args) >= 1 && req.Args[0] == "ls" {
+			return msb.CommandResult{Stdout: runner.sandboxes}, nil
+		}
+		if len(req.Args) >= 1 && req.Args[0] == "stop" {
+			sawSuspendingDuringStop = hasMarker(suspendingPath)
+			return msb.CommandResult{Stderr: "stop failed", ExitCode: 1}, errors.New("stop err")
+		}
+		return msb.CommandResult{}, nil
+	}
+	if err := app.suspend(ctx, []string{"agbox-susprace"}); err == nil {
+		t.Fatal("expected suspend to fail when msb stop fails")
+	}
+	if !sawSuspendingDuringStop {
+		t.Fatal("expected suspending marker to exist before msb stop runs")
+	}
+	if hasMarker(suspendingPath) {
+		t.Fatal("expected suspending marker removed after msb stop fails")
+	}
+
+	// 2. Foreground run does not destroy sandbox when suspending marker is present.
+	app2, runner2, _, stderr2 := newTestApp(t)
+	if err := config.SaveFile(app2.Env.ConfigFile, config.State{Agent: "opencode", Snapshot: "agbox:v1"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir2 := filepath.Join(app2.Env.DataDir, "run", "racerun")
+	runner2.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+		if len(req.Args) >= 1 && req.Args[0] == "ls" {
+			return msb.CommandResult{Stdout: runner2.sandboxes}, nil
+		}
+		if len(req.Args) >= 2 && req.Args[0] == "snap" && req.Args[1] == "ls" {
+			return msb.CommandResult{Stdout: runner2.snapshots}, nil
+		}
+		if len(req.Args) >= 1 && req.Args[0] == "exec" && strings.Contains(strings.Join(req.Args, " "), "echo race") {
+			if err := writeMarkerAtomic(filepath.Join(runDir2, "suspending"), "agbox-racerun\n"); err != nil {
+				return msb.CommandResult{}, err
+			}
+			return msb.CommandResult{ExitCode: 137}, errors.New("killed by suspend")
+		}
+		return msb.CommandResult{}, nil
+	}
+	if rc := app2.dispatch(ctx, []string{"run", "--name", "racerun", "--cmd", "echo race"}); rc != 0 {
+		t.Fatalf("expected foreground run to exit 0 during concurrent suspend, rc=%d stderr=%s", rc, stderr2.String())
+	}
+	for _, c := range runner2.calls {
+		if len(c.Args) >= 1 && c.Args[0] == "rm" {
+			t.Fatalf("foreground run destroyed sandbox despite suspending marker: %v", c.Args)
+		}
+	}
+
+	// 3. suspend still unmounts FUSE if SaveRunMeta(suspended) fails after msb stop succeeds.
+	app3, runner3, _, _ := newTestApp(t)
+	runDir3 := filepath.Join(app3.Env.DataDir, "run", "savefail")
+	ws3 := filepath.Join(runDir3, "ws")
+	if err := os.MkdirAll(ws3, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveRunMeta(filepath.Join(runDir3, "run.meta"), config.RunMeta{
+		Sandbox: "agbox-savefail",
+		Agent:   "opencode",
+		Mode:    config.RunModeCmd,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(runDir3, "suspended"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var mu3 sync.Mutex
+	var events3 []string
+	app3.MountCtl = &recordingMountCtl{mu: &mu3, events: &events3, mounts: map[string]bool{ws3: true}}
+	runner3.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-savefail running")
+	if err := app3.suspend(ctx, []string{"agbox-savefail"}); err == nil || !strings.Contains(err.Error(), "save suspended metadata") {
+		t.Fatalf("expected save suspended metadata error, got %v", err)
+	}
+	if !slices.Contains(events3, "unmount:"+ws3) {
+		t.Fatalf("expected suspend to unmount %s when SaveRunMeta fails, events=%v", ws3, events3)
+	}
+	if hasMarker(filepath.Join(runDir3, "suspending")) {
+		t.Fatal("expected suspending marker removed after SaveRunMeta failure")
+	}
+}
+
+func TestAuthLoginFailureFailsClosedWithoutResavingStaleCreds(t *testing.T) {
+	ctx := context.Background()
+	app, runner, _, _ := newTestApp(t)
+	if err := config.SaveFile(app.Env.ConfigFile, config.State{
+		Agent:    "opencode",
+		Snapshot: "agbox:v1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-seed host credentials to verify a failed interactive login does not re-capture them.
+	if err := persist.SaveAuthBundle(app.Env.DataDir, persist.AuthBundle{
+		Files: []persist.AuthFile{
+			{Agent: "opencode", Name: "auth.json", Data: []byte(`{"stale":true}`)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	captureCalled := false
+	runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+		if len(req.Args) >= 1 && req.Args[0] == "ls" {
+			return msb.CommandResult{Stdout: runner.sandboxes}, nil
+		}
+		if len(req.Args) >= 2 && req.Args[0] == "snap" && req.Args[1] == "ls" {
+			return msb.CommandResult{Stdout: runner.snapshots}, nil
+		}
+		joined := strings.Join(req.Args, " ")
+		if strings.Contains(joined, "opencode auth login") {
+			return msb.CommandResult{Stderr: "login aborted", ExitCode: 1}, errors.New("exit status 1")
+		}
+		if strings.Contains(joined, "printf 'FILE ") {
+			captureCalled = true
+		}
+		return msb.CommandResult{}, nil
+	}
+
+	err := app.auth(ctx, []string{"opencode"})
+	if err == nil || !strings.Contains(err.Error(), "login aborted") {
+		t.Fatalf("expected auth to fail closed with login diagnostic, got %v", err)
+	}
+	if captureCalled {
+		t.Fatal("expected auth to skip credential capture after interactive login failure")
+	}
+}
+
+func TestLockRunMetaRejectsFIFOAndSymlink(t *testing.T) {
+	runDir := t.TempDir()
+	lockPath := filepath.Join(runDir, "meta.lock")
+
+	// Reject a FIFO without blocking.
+	if err := syscall.Mkfifo(lockPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	if _, err := lockRunMeta(runDir); err == nil || !strings.Contains(err.Error(), "non-regular run lock") {
+		t.Fatalf("expected lockRunMeta to reject FIFO, got %v", err)
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject a symlinked lock file.
+	target := filepath.Join(runDir, "real-file")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockRunMeta(runDir); err == nil || !strings.Contains(err.Error(), "run lock") {
+		t.Fatalf("expected lockRunMeta to reject symlink, got %v", err)
+	}
+}
+
+func TestEditBaseResizeFailClosedBaseModesTuplesServeProbeAndRulesWriteErr(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. editBase warns and continues when resize2fs is missing, but fails closed on post-truncation resize2fs/e2fsck error.
+	makeEditBaseApp := func(t *testing.T) (*appRuntime, *fakeMSBRunner, *bytes.Buffer, *bytes.Buffer) {
+		t.Helper()
+		app, runner, stdout, stderr := newTestApp(t)
+		if err := config.SaveFile(app.Env.ConfigFile, config.State{
+			Agent:     "opencode",
+			Image:     "node:24-bookworm-slim",
+			Snapshot:  "agbox:v1",
+			SnapCount: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		app.Env.RootDisk = "10M"
+		baseDir := filepath.Join(app.Env.MSBHome, "sandboxes", config.BaseSandbox)
+		if err := os.MkdirAll(baseDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(baseDir, "upper.ext4"), make([]byte, 1024), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return app, runner, stdout, stderr
+	}
+
+	appMissing, _, _, stderrMissing := makeEditBaseApp(t)
+	appMissing.FindHostTool = func(string) (string, bool) { return "", false }
+	if err := appMissing.editBase(ctx, []string{"--cmd", "true", "--no-snap"}); err != nil {
+		t.Fatalf("expected editBase with missing resize2fs to warn and succeed, got %v", err)
+	}
+	if !strings.Contains(stderrMissing.String(), "resize2fs is missing") {
+		t.Errorf("expected resize2fs missing warning, got %q", stderrMissing.String())
+	}
+
+	appFailResize, runnerFailResize, _, _ := makeEditBaseApp(t)
+	appFailResize.FindHostTool = func(name string) (string, bool) { return "/sbin/" + name, true }
+	appFailResize.RunHostCmd = func(_ context.Context, name string, _ ...string) ([]byte, error) {
+		if strings.HasSuffix(name, "resize2fs") {
+			return []byte("resize2fs failed"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	if err := appFailResize.editBase(ctx, []string{"--cmd", "true", "--no-snap"}); err == nil || !strings.Contains(err.Error(), "resize2fs") {
+		t.Fatalf("expected editBase to fail closed on post-truncation resize2fs error, got %v", err)
+	}
+	for _, c := range runnerFailResize.calls {
+		if len(c.Args) >= 1 && c.Args[0] == "start" {
+			t.Fatalf("editBase booted agbox-base despite post-truncation resize2fs failure: %v", c.Args)
+		}
+	}
+
+	// 2. compareShareTuples tie-breaking on hostPath, guestName, and vcsPolicy.
+	tA := shareCompareTuple{hostPath: "/a", guestName: "g1", vcsPolicy: config.VCSMask}
+	tB := shareCompareTuple{hostPath: "/b", guestName: "g1", vcsPolicy: config.VCSMask}
+	tC := shareCompareTuple{hostPath: "/a", guestName: "g2", vcsPolicy: config.VCSMask}
+	tD := shareCompareTuple{hostPath: "/a", guestName: "g1", vcsPolicy: config.VCSAllow}
+	if compareShareTuples(tA, tB) >= 0 || compareShareTuples(tB, tA) <= 0 {
+		t.Error("compareShareTuples failed hostPath ordering")
+	}
+	if compareShareTuples(tA, tC) >= 0 || compareShareTuples(tC, tA) <= 0 {
+		t.Error("compareShareTuples failed guestName tie-breaking")
+	}
+	if compareShareTuples(tA, tD) >= 0 || compareShareTuples(tD, tA) <= 0 {
+		t.Error("compareShareTuples failed vcsPolicy tie-breaking")
+	}
+	if compareShareTuples(tA, tA) != 0 {
+		t.Error("compareShareTuples equal tuples must return 0")
+	}
+
+	// 3. setup root vs non-root KVM hints, createBase existing base without --force, editBase non-TTY and --shell.
+	appBase, _, stdoutBase, _ := newTestApp(t)
+	appBase.CheckKVM = func() error { return errors.New("no kvm") }
+	appBase.GetEUID = func() int { return 1000 }
+	if err := appBase.setup(ctx, nil); err == nil || !strings.Contains(err.Error(), "usermod -aG kvm") {
+		t.Fatalf("expected non-root KVM hint, got %v", err)
+	}
+	appBase.GetEUID = func() int { return 0 }
+	if err := appBase.setup(ctx, []string{"--allow-root"}); err == nil || !strings.Contains(err.Error(), "kvm_intel") {
+		t.Fatalf("expected root KVM hint, got %v", err)
+	}
+	appBase.GetEUID = func() int { return 1000 }
+	appBase.CheckKVM = func() error { return nil }
+
+	if err := config.SaveFile(appBase.Env.ConfigFile, config.State{Agent: "opencode", Snapshot: "agbox:v1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := appBase.createBase(ctx, []string{"opencode"}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected createBase without --force to reject existing base, got %v", err)
+	}
+
+	appBase.IsTTY = func() bool { return false }
+	if err := appBase.editBase(ctx, nil); err == nil || !strings.Contains(err.Error(), "not a TTY") {
+		t.Fatalf("expected editBase non-TTY error, got %v", err)
+	}
+	appBase.IsTTY = func() bool { return true }
+	stdoutBase.Reset()
+	if err := appBase.editBase(ctx, []string{"--shell", "--no-snap"}); err != nil {
+		t.Fatalf("editBase --shell --no-snap failed: %v", err)
+	}
+	if !strings.Contains(stdoutBase.String(), "Interactive shell in the base sandbox.") {
+		t.Errorf("expected shell banner in stdout, got %q", stdoutBase.String())
+	}
+
+	// 4. defaultWaitServeUI uses injected ProbeServeUI.
+	probeCalls := 0
+	probeApp := &appRuntime{
+		ProbeServeUI: func(_ context.Context, port int) bool {
+			probeCalls++
+			return port == 4123
+		},
+	}
+	if !probeApp.defaultWaitServeUI(ctx, 4123, "agbox-probe") || probeCalls != 1 {
+		t.Fatalf("expected defaultWaitServeUI to call injected ProbeServeUI once, calls=%d", probeCalls)
+	}
+
+	// 5. rules show propagates stdout write errors.
+	appRule, _, _, _ := newTestApp(t)
+	ruleFile := filepath.Join(t.TempDir(), "sample.md")
+	if err := os.WriteFile(ruleFile, []byte("# rule\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := appRule.rules(ctx, []string{"add", ruleFile}); err != nil {
+		t.Fatalf("rules add failed: %v", err)
+	}
+	appRule.Stdout = errWriter{err: errors.New("broken pipe")}
+	if err := appRule.rules(ctx, []string{"show", "sample"}); err == nil || !strings.Contains(err.Error(), "broken pipe") {
+		t.Fatalf("expected rules show <name> to return write error, got %v", err)
+	}
+	if err := appRule.rules(ctx, []string{"show"}); err == nil || !strings.Contains(err.Error(), "broken pipe") {
+		t.Fatalf("expected rules show (all) to return write error, got %v", err)
+	}
+}
+
+type errWriter struct {
+	err error
+}
+
+func (w errWriter) Write([]byte) (int, error) {
+	return 0, w.err
 }

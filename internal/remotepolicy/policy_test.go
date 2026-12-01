@@ -1,9 +1,12 @@
 package remotepolicy
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -169,19 +172,25 @@ func TestReloaderFailClosedAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rel, _, err := newReloaderWith(polPath, false, os.Geteuid(), func(time.Duration) {})
+	rel, _, err := newReloaderWith(polPath, os.Geteuid(), func(time.Duration) {})
 	if err != nil {
 		t.Fatalf("newReloaderWith failed: %v", err)
 	}
-	if _, denyAll, _ := rel.Current(); denyAll {
-		t.Fatal("expected valid initial policy")
+	if pol, denyAll, err := rel.Current(); denyAll || err != nil || pol == nil {
+		t.Fatalf("expected valid initial policy, got pol=%v denyAll=%v err=%v", pol, denyAll, err)
+	}
+
+	// Unchanged file takes the hash fast-path with Changed=false.
+	res := rel.CheckReload()
+	if res.Changed || res.DenyAll || res.Err != nil || res.HashHex == "" {
+		t.Fatalf("expected unchanged fast-path reload, got %+v", res)
 	}
 
 	// Corrupt policy -> DENY-ALL.
 	if err := os.WriteFile(polPath, []byte(`{"version":1, bad json`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res := rel.CheckReload()
+	res = rel.CheckReload()
 	if !res.DenyAll || !res.Changed {
 		t.Fatalf("expected fail-closed DENY-ALL on syntax error, got %+v", res)
 	}
@@ -224,12 +233,13 @@ func TestReloaderFailClosedAndRecovery(t *testing.T) {
 
 	// Transient parse error recovers during the 50 ms retry sleep.
 	retried := false
+	var retryWriteErr error
 	if err := os.WriteFile(polPath, StarterPolicyJSON(), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	relRetry, _, err := newReloaderWith(polPath, false, os.Geteuid(), func(d time.Duration) {
+	relRetry, _, err := newReloaderWith(polPath, os.Geteuid(), func(d time.Duration) {
 		retried = d == 50*time.Millisecond
-		_ = os.WriteFile(polPath, StarterPolicyJSON(), 0o600)
+		retryWriteErr = os.WriteFile(polPath, StarterPolicyJSON(), 0o600)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -238,27 +248,49 @@ func TestReloaderFailClosedAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	res = relRetry.CheckReload()
+	if retryWriteErr != nil {
+		t.Fatalf("retry callback write failed: %v", retryWriteErr)
+	}
 	if !retried || res.DenyAll {
 		t.Fatalf("expected 50 ms retry to recover transient partial save, retried=%v res=%+v", retried, res)
 	}
+
+	// File removed during 50 ms retry sleep switches Reloader to DENY-ALL.
+	var retryRemoveErr error
+	relRetryFail, _, err := newReloaderWith(polPath, os.Geteuid(), func(time.Duration) {
+		retryRemoveErr = os.Remove(polPath)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(polPath, []byte(`{"version":1,`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res = relRetryFail.CheckReload()
+	if retryRemoveErr != nil {
+		t.Fatalf("retry callback remove failed: %v", retryRemoveErr)
+	}
+	if !res.DenyAll || res.Err == nil {
+		t.Fatalf("expected DENY-ALL when file disappears during retry, got %+v", res)
+	}
 }
 
-func TestSecurityFixesC1H3H5M11M12M15AndModes(t *testing.T) {
-	// C1: bare allow pattern must match only bare executable, never /tmp/uname or /usr/bin/uname.
+func TestPolicyPrecedenceCWDScopeAndGuardrails(t *testing.T) {
+	// Bare allow pattern must match only bare executable, never /tmp/uname or /usr/bin/uname.
 	starter, _, err := Parse(StarterPolicyJSON())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d := Evaluate(starter, EvalInput{Executable: "/tmp/uname", Args: []string{"-a"}}, nil); d.Action == ActionAllow {
-		t.Fatalf("C1: bare allow rule must reject /tmp/uname, got %+v", d)
+		t.Fatalf("bare allow rule must reject /tmp/uname, got %+v", d)
 	}
 	if d := Evaluate(starter, EvalInput{Executable: "/usr/bin/uname", Args: []string{"-a"}}, nil); d.Action == ActionAllow {
-		t.Fatalf("C1: bare allow rule must reject /usr/bin/uname, got %+v", d)
+		t.Fatalf("bare allow rule must reject /usr/bin/uname, got %+v", d)
 	}
 
-	// H3: ActionAllow checks effectiveCWD against cwd_deny, fails closed when both CWD and DefaultCWD are empty,
+	// ActionAllow checks effectiveCWD against cwd_deny, fails closed when both CWD and DefaultCWD are empty,
 	// and rejects empty req.CWD when cwd_allow is configured.
-	h3Pol, _, err := Parse([]byte(`{
+	cwdPol, _, err := Parse([]byte(`{
 		"version": 1,
 		"default_action": "deny",
 		"rules": [
@@ -279,23 +311,23 @@ func TestSecurityFixesC1H3H5M11M12M15AndModes(t *testing.T) {
 		]
 	}`))
 	if err != nil {
-		t.Fatalf("Parse h3Pol failed: %v", err)
+		t.Fatalf("Parse cwdPol failed: %v", err)
 	}
-	if d := Evaluate(h3Pol, EvalInput{Executable: "ls", CWD: "", DefaultCWD: "/srv/secret/sub"}, nil); d.Action != ActionDeny {
-		t.Fatalf("H3: expected deny when DefaultCWD hits cwd_deny, got %+v", d)
+	if d := Evaluate(cwdPol, EvalInput{Executable: "ls", CWD: "", DefaultCWD: "/srv/secret/sub"}, nil); d.Action != ActionDeny {
+		t.Fatalf("expected deny when DefaultCWD hits cwd_deny, got %+v", d)
 	}
-	if d := Evaluate(h3Pol, EvalInput{Executable: "ls", CWD: "", DefaultCWD: ""}, nil); d.Action != ActionDeny {
-		t.Fatalf("H3: expected fail-closed deny when effectiveCWD is empty with cwd_deny, got %+v", d)
+	if d := Evaluate(cwdPol, EvalInput{Executable: "ls", CWD: "", DefaultCWD: ""}, nil); d.Action != ActionDeny {
+		t.Fatalf("expected fail-closed deny when effectiveCWD is empty with cwd_deny, got %+v", d)
 	}
-	if d := Evaluate(h3Pol, EvalInput{Executable: "ls", CWD: "", DefaultCWD: "/srv/public"}, nil); d.Action != ActionAllow {
-		t.Fatalf("H3: expected allow when DefaultCWD is outside cwd_deny, got %+v", d)
+	if d := Evaluate(cwdPol, EvalInput{Executable: "ls", CWD: "", DefaultCWD: "/srv/public"}, nil); d.Action != ActionAllow {
+		t.Fatalf("expected allow when DefaultCWD is outside cwd_deny, got %+v", d)
 	}
-	if d := Evaluate(h3Pol, EvalInput{Executable: "stat", CWD: "", DefaultCWD: "/srv/app"}, nil); d.Action != ActionDeny {
-		t.Fatalf("H3: expected empty req.CWD rejected for allow rule with cwd_allow, got %+v", d)
+	if d := Evaluate(cwdPol, EvalInput{Executable: "stat", CWD: "", DefaultCWD: "/srv/app"}, nil); d.Action != ActionDeny {
+		t.Fatalf("expected empty req.CWD rejected for allow rule with cwd_allow, got %+v", d)
 	}
 
-	// H5: /usr/bin/rm denies /bin/rm, python3 denies python3.12 and python3m, bash denies bash-static.
-	h5Pol, _, err := Parse([]byte(`{
+	// Deny rules match basenames and interpreter families (/usr/bin/rm denies /bin/rm, python3 denies python3.12).
+	familyPol, _, err := Parse([]byte(`{
 		"version": 1,
 		"rules": [
 			{"id": "deny-rm", "action": "deny", "executables": ["/usr/bin/rm"]},
@@ -304,25 +336,25 @@ func TestSecurityFixesC1H3H5M11M12M15AndModes(t *testing.T) {
 		]
 	}`))
 	if err != nil {
-		t.Fatalf("Parse h5Pol failed: %v", err)
+		t.Fatalf("Parse familyPol failed: %v", err)
 	}
 	for _, exe := range []string{"/bin/rm", "rm", "python3.12", "/usr/bin/python3m", "python3.13t", "python3.12-dbg", "/bin/bash-static"} {
-		if d := Evaluate(h5Pol, EvalInput{Executable: exe}, nil); d.Action != ActionDeny {
-			t.Errorf("H5: expected deny for %q, got %+v", exe, d)
+		if d := Evaluate(familyPol, EvalInput{Executable: exe}, nil); d.Action != ActionDeny {
+			t.Errorf("expected deny for %q, got %+v", exe, d)
 		}
 	}
 	for _, interp := range []string{"python3m", "python3.13t", "python3.12d", "python3.12-dbg", "bash-static", "busybox-static", "nodejs"} {
 		if !IsInterpreterOrWrapper(interp) {
-			t.Errorf("H5: expected IsInterpreterOrWrapper(%q) == true", interp)
+			t.Errorf("expected IsInterpreterOrWrapper(%q) == true", interp)
 		}
 	}
 	for _, safe := range []string{"python-config", "bashbug", "uname"} {
 		if IsInterpreterOrWrapper(safe) {
-			t.Errorf("H5: expected IsInterpreterOrWrapper(%q) == false", safe)
+			t.Errorf("expected IsInterpreterOrWrapper(%q) == false", safe)
 		}
 	}
 
-	// M11: sessionGrantMatches permits req.MaxOutputBytes == 0 and clamps Decision.MaxOutputBytes.
+	// sessionGrantMatches permits req.MaxOutputBytes == 0 and clamps Decision.MaxOutputBytes.
 	grants := []SessionGrant{{
 		Executable:        "kubectl",
 		Args:              []string{"get", "pods"},
@@ -332,14 +364,14 @@ func TestSecurityFixesC1H3H5M11M12M15AndModes(t *testing.T) {
 	}}
 	d := Evaluate(DefaultPolicy(), EvalInput{Executable: "kubectl", Args: []string{"get", "pods"}, CWD: "/srv/app"}, grants)
 	if d.Action != ActionAllow || !d.SessionMatched || d.MaxOutputBytes != 8192 {
-		t.Fatalf("M11: expected session match with clamped MaxOutputBytes=8192, got %+v", d)
+		t.Fatalf("expected session match with clamped MaxOutputBytes=8192, got %+v", d)
 	}
 	d = Evaluate(DefaultPolicy(), EvalInput{Executable: "kubectl", Args: []string{"get", "pods"}, CWD: "/srv/app", MaxOutputBytes: 16384}, grants)
 	if d.Action == ActionAllow {
-		t.Fatalf("M11: expected explicit MaxOutputBytes > grant to not match, got %+v", d)
+		t.Fatalf("expected explicit MaxOutputBytes > grant to not match, got %+v", d)
 	}
 
-	// M12: readCheckedPolicyFile rejects foreign owner UID for non-root even when allowRoot=true.
+	// readCheckedPolicyFile rejects foreign owner UID.
 	polFile := filepath.Join(t.TempDir(), "pol.json")
 	if err := os.WriteFile(polFile, StarterPolicyJSON(), 0o600); err != nil {
 		t.Fatal(err)
@@ -348,11 +380,11 @@ func TestSecurityFixesC1H3H5M11M12M15AndModes(t *testing.T) {
 	if fakeEUID == 0 {
 		fakeEUID = 1000
 	}
-	if _, err := readCheckedPolicyFile(polFile, true, fakeEUID); err == nil || !strings.Contains(err.Error(), "owner UID") {
-		t.Fatalf("M12: expected owner UID rejection for non-root caller even with allowRoot=true, got %v", err)
+	if _, err := readCheckedPolicyFile(polFile, fakeEUID); err == nil || !strings.Contains(err.Error(), "owner UID") {
+		t.Fatalf("expected owner UID rejection for mismatched caller UID, got %v", err)
 	}
 
-	// M15: empty exact: [] cannot combine with prefix, arg_patterns, or allow_any_args.
+	// Empty exact: [] cannot combine with prefix, arg_patterns, or allow_any_args.
 	for _, badArgs := range []string{
 		`{"exact":[],"prefix":["status"]}`,
 		`{"exact":[],"arg_patterns":["a"]}`,
@@ -360,21 +392,56 @@ func TestSecurityFixesC1H3H5M11M12M15AndModes(t *testing.T) {
 	} {
 		raw := `{"version":1,"rules":[{"id":"r1","action":"allow","executables":["ls"],"args":` + badArgs + `}]}`
 		if _, _, err := Parse([]byte(raw)); err == nil {
-			t.Errorf("M15: expected error for conflicting empty exact with %s", badArgs)
+			t.Errorf("expected error for conflicting empty exact with %s", badArgs)
 		}
 	}
 
-	// L7: relative executable error uses active voice wording.
-	if err := ValidateExecutable("./foo"); err == nil || !strings.Contains(err.Error(), "omit relative paths") {
-		t.Fatalf("L7: expected 'omit relative paths' error, got %v", err)
+	// ValidateExecutable and ValidateCWD reject unsafe paths and accept clean inputs.
+	exeCases := []struct {
+		in      string
+		wantErr bool
+	}{
+		{"uname", false},
+		{"/usr/bin/uname", false},
+		{"g++", false},
+		{"", true},
+		{".", true},
+		{"..", true},
+		{"/", true},
+		{"./foo", true},
+		{"dir/foo", true},
+		{`dir\foo`, true},
+		{"/usr/bin/../bin/ls", true},
+		{"/usr/bin/", true},
+		{"ls -a", true},
+		{"ls\x00", true},
+		{"ls\x7f", true},
+		{"bad$exe", true},
 	}
-
-	// L5: bare '.' executable rejected by ValidateExecutable and Evaluate.
-	if err := ValidateExecutable("."); err == nil {
-		t.Fatal("L5: expected ValidateExecutable(\".\") to fail")
+	for _, tc := range exeCases {
+		if err := ValidateExecutable(tc.in); (err != nil) != tc.wantErr {
+			t.Errorf("ValidateExecutable(%q) err=%v, wantErr=%v", tc.in, err, tc.wantErr)
+		}
+	}
+	cwdCases := []struct {
+		in      string
+		wantErr bool
+	}{
+		{"", false},
+		{"/", false},
+		{"/srv/app", false},
+		{"relative/dir", true},
+		{"/srv/../etc", true},
+		{"/srv/app\x00", true},
+		{"/srv/app\x7f", true},
+	}
+	for _, tc := range cwdCases {
+		if err := ValidateCWD(tc.in); (err != nil) != tc.wantErr {
+			t.Errorf("ValidateCWD(%q) err=%v, wantErr=%v", tc.in, err, tc.wantErr)
+		}
 	}
 	if d := Evaluate(DefaultPolicy(), EvalInput{Executable: "."}, nil); d.Action != ActionDeny {
-		t.Fatalf("L5: expected deny for executable '.', got %+v", d)
+		t.Fatalf("expected deny for executable '.', got %+v", d)
 	}
 
 	// Duplicate rule IDs rejected.
@@ -411,5 +478,376 @@ func TestSecurityFixesC1H3H5M11M12M15AndModes(t *testing.T) {
 	}
 	if d := Evaluate(modePol, EvalInput{Executable: "whoami"}, nil); d.Action != ActionDeny {
 		t.Fatalf("expected default_action=deny for unmatched executable, got %+v", d)
+	}
+}
+
+func TestAskRuleCWDScopesEnforcedOnAutoAllowAndSessionGrants(t *testing.T) {
+	pol, _, err := Parse([]byte(`{
+		"version": 1,
+		"default_action": "ask",
+		"rules": [
+			{
+				"id": "deny-secrets",
+				"action": "deny",
+				"executables": ["deploy"],
+				"cwd_allow": ["/srv/secrets"]
+			},
+			{
+				"id": "ask-prod",
+				"action": "ask",
+				"executables": ["deploy"],
+				"cwd_allow": ["/srv/prod"]
+			},
+			{
+				"id": "ask-outside-safe",
+				"action": "ask",
+				"executables": ["sync"],
+				"cwd_deny": ["/srv/safe"]
+			},
+			{
+				"id": "allow-deploy-broad",
+				"action": "allow",
+				"executables": ["deploy"],
+				"cwd_allow": ["/srv/app"],
+				"args": {"allow_any_args": true}
+			},
+			{
+				"id": "allow-sync-safe",
+				"action": "allow",
+				"executables": ["sync"],
+				"cwd_allow": ["/srv/safe"],
+				"args": {"allow_any_args": true}
+			}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	// Broader allow rule carries both deny and ask CWD scopes so remote symlinks into /srv/prod fail closed.
+	d := Evaluate(pol, EvalInput{Executable: "deploy", Args: []string{"check"}, CWD: "/srv/app"}, nil)
+	if d.Action != ActionAllow {
+		t.Fatalf("expected ActionAllow for /srv/app, got %+v", d)
+	}
+	if len(d.DenyCWDScopes) != 2 {
+		t.Fatalf("expected 2 DenyCWDScopes (deny + ask), got %+v", d.DenyCWDScopes)
+	}
+	if len(d.DenyCWDScopes[0].In) != 1 || d.DenyCWDScopes[0].In[0] != "/srv/secrets" {
+		t.Fatalf("expected first scope /srv/secrets, got %+v", d.DenyCWDScopes[0])
+	}
+	if len(d.DenyCWDScopes[1].In) != 1 || d.DenyCWDScopes[1].In[0] != "/srv/prod" {
+		t.Fatalf("expected second scope /srv/prod from ask rule, got %+v", d.DenyCWDScopes[1])
+	}
+
+	// Ask rule using cwd_deny also propagates into DenyCWDScopes on allow.
+	d = Evaluate(pol, EvalInput{Executable: "sync", Args: []string{"status"}, CWD: "/srv/safe"}, nil)
+	if d.Action != ActionAllow {
+		t.Fatalf("expected ActionAllow for sync in /srv/safe, got %+v", d)
+	}
+	if len(d.DenyCWDScopes) != 1 || len(d.DenyCWDScopes[0].NotIn) != 1 || d.DenyCWDScopes[0].NotIn[0] != "/srv/safe" {
+		t.Fatalf("expected ask cwd_deny scope in DenyCWDScopes, got %+v", d.DenyCWDScopes)
+	}
+
+	// Direct ask match keeps only deny scopes so operator approval of /srv/prod is not blocked.
+	d = Evaluate(pol, EvalInput{Executable: "deploy", Args: []string{"check"}, CWD: "/srv/prod"}, nil)
+	if d.Action != ActionAsk || d.RuleID != "ask-prod" {
+		t.Fatalf("expected ActionAsk on /srv/prod, got %+v", d)
+	}
+	if len(d.DenyCWDScopes) != 1 || d.DenyCWDScopes[0].In[0] != "/srv/secrets" {
+		t.Fatalf("expected only deny rule scope on direct ActionAsk, got %+v", d.DenyCWDScopes)
+	}
+
+	// Session grant outside /srv/app and /srv/prod also carries ask CWD scopes.
+	grants := []SessionGrant{{
+		Executable: "deploy",
+		Args:       []string{"check"},
+		CWD:        "/srv/other",
+	}}
+	d = Evaluate(pol, EvalInput{Executable: "deploy", Args: []string{"check"}, CWD: "/srv/other"}, grants)
+	if d.Action != ActionAllow || !d.SessionMatched {
+		t.Fatalf("expected session grant match for /srv/other, got %+v", d)
+	}
+	if len(d.DenyCWDScopes) != 2 || d.DenyCWDScopes[1].In[0] != "/srv/prod" {
+		t.Fatalf("expected session grant to carry ask CWD scope /srv/prod, got %+v", d.DenyCWDScopes)
+	}
+}
+
+func TestParseErrorBoundariesAndAllowInterpreter(t *testing.T) {
+	// Helper to build a policy JSON with > MaxPolicyRules.
+	manyRules := make([]Rule, MaxPolicyRules+1)
+	for i := range manyRules {
+		manyRules[i] = Rule{
+			ID:          fmt.Sprintf("r-%d", i),
+			Action:      ActionDeny,
+			Executables: []string{"rm"},
+		}
+	}
+	manyRaw, err := json.Marshal(Policy{Version: PolicyVersion, Rules: manyRules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manyPatterns := make([]string, MaxRulePatterns+1)
+	for i := range manyPatterns {
+		manyPatterns[i] = "ok"
+	}
+	manyPatRaw, err := json.Marshal(Policy{
+		Version: PolicyVersion,
+		Rules: []Rule{{
+			ID:          "too-many-pats",
+			Action:      ActionAllow,
+			Executables: []string{"ls"},
+			Args:        ArgsMatcher{ArgPatterns: manyPatterns},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manyForbidRaw, err := json.Marshal(Policy{
+		Version: PolicyVersion,
+		Rules: []Rule{{
+			ID:          "too-many-forbid",
+			Action:      ActionAllow,
+			Executables: []string{"ls"},
+			Args:        ArgsMatcher{AllowAnyArgs: true, ForbidArgPatterns: manyPatterns},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	longPat := strings.Repeat("a", MaxPatternBytes+1)
+	errCases := []struct {
+		name    string
+		raw     []byte
+		wantSub string
+	}{
+		{"empty input", nil, "empty"},
+		{"oversize file", make([]byte, MaxPolicyFileBytes+1), "exceeds"},
+		{"bad version", []byte(`{"version":2}`), "unsupported policy version"},
+		{"invalid default_action", []byte(`{"version":1,"default_action":"maybe"}`), "invalid default_action"},
+		{"invalid per_run_output_review", []byte(`{"version":1,"per_run_output_review":"sometimes"}`), "invalid per_run_output_review"},
+		{"negative max_stdin_bytes", []byte(`{"version":1,"limits":{"max_stdin_bytes":-1}}`), "max_stdin_bytes"},
+		{"too large max_stdin_bytes", []byte(`{"version":1,"limits":{"max_stdin_bytes":999999999}}`), "max_stdin_bytes"},
+		{"too small max_output_bytes", []byte(`{"version":1,"limits":{"max_output_bytes":512}}`), "max_output_bytes"},
+		{"too large max_output_bytes", []byte(`{"version":1,"limits":{"max_output_bytes":999999999}}`), "max_output_bytes"},
+		{"negative max_exec_timeout_sec", []byte(`{"version":1,"limits":{"max_exec_timeout_sec":-5}}`), "max_exec_timeout_sec"},
+		{"too large max_exec_timeout_sec", []byte(`{"version":1,"limits":{"max_exec_timeout_sec":3601}}`), "max_exec_timeout_sec"},
+		{"too small ask_timeout_sec", []byte(`{"version":1,"limits":{"ask_timeout_sec":4}}`), "ask_timeout_sec"},
+		{"too large ask_timeout_sec", []byte(`{"version":1,"limits":{"ask_timeout_sec":3601}}`), "ask_timeout_sec"},
+		{"bad auto_redact regex enabled", []byte(`{"version":1,"auto_redact":{"enabled":true,"extra_patterns":["[bad"]}}`), "invalid auto_redact"},
+		{"bad auto_redact regex disabled", []byte(`{"version":1,"auto_redact":{"enabled":false,"extra_patterns":["[bad"]}}`), "invalid auto_redact"},
+		{"too many rules", manyRaw, "limit"},
+		{"missing rule id", []byte(`{"version":1,"rules":[{"action":"deny","executables":["rm"]}]}`), "missing required field 'id'"},
+		{"non-ASCII rule id", []byte("{\"version\":1,\"rules\":[{\"id\":\"r-caf\xc3\xa9\",\"action\":\"deny\",\"executables\":[\"rm\"]}]}"), "invalid id"},
+		{"BiDi rule id", []byte("{\"version\":1,\"rules\":[{\"id\":\"r-\u202ebad\",\"action\":\"deny\",\"executables\":[\"rm\"]}]}"), "invalid id"},
+		{"bad rule action", []byte(`{"version":1,"rules":[{"id":"r1","action":"run","executables":["ls"]}]}`), "invalid action"},
+		{"empty executables", []byte(`{"version":1,"rules":[{"id":"r1","action":"deny","executables":[]}]}`), "at least one entry"},
+		{"invalid executable", []byte(`{"version":1,"rules":[{"id":"r1","action":"deny","executables":["./bad"]}]}`), "invalid executable"},
+		{"empty cwd_allow entry", []byte(`{"version":1,"rules":[{"id":"r1","action":"deny","executables":["rm"],"cwd_allow":[""]}]}`), "invalid cwd_allow"},
+		{"relative cwd_allow entry", []byte(`{"version":1,"rules":[{"id":"r1","action":"deny","executables":["rm"],"cwd_allow":["rel"]}]}`), "invalid cwd_allow"},
+		{"empty cwd_deny entry", []byte(`{"version":1,"rules":[{"id":"r1","action":"deny","executables":["rm"],"cwd_deny":[""]}]}`), "invalid cwd_deny"},
+		{"traversal cwd_deny entry", []byte(`{"version":1,"rules":[{"id":"r1","action":"deny","executables":["rm"],"cwd_deny":["/srv/../etc"]}]}`), "invalid cwd_deny"},
+		{"negative max_args", []byte(`{"version":1,"rules":[{"id":"r1","action":"allow","executables":["ls"],"args":{"max_args":-1}}]}`), "args.max_args"},
+		{"too many arg_patterns", manyPatRaw, "args.arg_patterns exceeds limit"},
+		{"too many forbid_arg_patterns", manyForbidRaw, "args.forbid_arg_patterns exceeds limit"},
+		{"empty arg_patterns entry", []byte(`{"version":1,"rules":[{"id":"r1","action":"allow","executables":["ls"],"args":{"arg_patterns":[""]}}]}`), "invalid length"},
+		{"oversized arg_patterns entry", []byte(`{"version":1,"rules":[{"id":"r1","action":"allow","executables":["ls"],"args":{"arg_patterns":["` + longPat + `"]}}]}`), "invalid length"},
+		{"bad arg_patterns regex", []byte(`{"version":1,"rules":[{"id":"r1","action":"allow","executables":["ls"],"args":{"arg_patterns":["[bad"]}}]}`), "compile args.arg_patterns"},
+		{"empty forbid_arg_patterns entry", []byte(`{"version":1,"rules":[{"id":"r1","action":"allow","executables":["ls"],"args":{"allow_any_args":true,"forbid_arg_patterns":[""]}}]}`), "invalid length"},
+		{"oversized forbid_arg_patterns entry", []byte(`{"version":1,"rules":[{"id":"r1","action":"allow","executables":["ls"],"args":{"allow_any_args":true,"forbid_arg_patterns":["` + longPat + `"]}}]}`), "invalid length"},
+		{"bad forbid_arg_patterns regex", []byte(`{"version":1,"rules":[{"id":"r1","action":"allow","executables":["ls"],"args":{"allow_any_args":true,"forbid_arg_patterns":["[bad"]}}]}`), "compile args.forbid_arg_patterns"},
+	}
+	for _, tc := range errCases {
+		if _, _, err := Parse(tc.raw); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+			t.Errorf("Parse(%s) err=%v, want substring %q", tc.name, err, tc.wantSub)
+		}
+	}
+
+	// allow_interpreter=true succeeds with an operator warning.
+	p, warnings, err := Parse([]byte(`{
+		"version": 1,
+		"rules": [{
+			"id": "allow-py-version",
+			"action": "allow",
+			"executables": ["python3"],
+			"allow_interpreter": true,
+			"args": {"exact": ["--version"]}
+		}]
+	}`))
+	if err != nil {
+		t.Fatalf("Parse(allow_interpreter=true) failed: %v", err)
+	}
+	if len(warnings) == 0 || !strings.Contains(warnings[0], "python3") {
+		t.Fatalf("expected interpreter override warning, got %v", warnings)
+	}
+	if d := Evaluate(p, EvalInput{Executable: "python3", Args: []string{"--version"}}, nil); d.Action != ActionAllow {
+		t.Fatalf("expected allow for explicit allow_interpreter rule, got %+v", d)
+	}
+}
+
+func TestEvaluateEdgeCasesAndSessionGrants(t *testing.T) {
+	// nil policy falls back to DefaultPolicy (ask).
+	if d := Evaluate(nil, EvalInput{Executable: "ls"}, nil); d.Action != ActionAsk {
+		t.Fatalf("expected ActionAsk for nil policy, got %+v", d)
+	}
+
+	// Invalid CWD is denied.
+	if d := Evaluate(DefaultPolicy(), EvalInput{Executable: "ls", CWD: "relative/path"}, nil); d.Action != ActionDeny {
+		t.Fatalf("expected ActionDeny for relative CWD, got %+v", d)
+	}
+
+	// per_run_output_review="always", Rule.OutputReview, ArgPatterns-only, ForbidArgPatterns, MaxArgs.
+	pol, _, err := Parse([]byte(`{
+		"version": 1,
+		"default_action": "ask",
+		"per_run_output_review": "always",
+		"rules": [
+			{
+				"id": "allow-ls-patterns",
+				"action": "allow",
+				"executables": ["ls"],
+				"args": {
+					"arg_patterns": ["-[la]+", "/tmp/[a-z]+"],
+					"forbid_arg_patterns": ["secret"],
+					"max_args": 2
+				}
+			}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if d := Evaluate(pol, EvalInput{Executable: "ls", Args: []string{"-la", "/tmp/work"}}, nil); d.Action != ActionAllow || !d.OutputReview {
+		t.Fatalf("expected allow with OutputReview=true under always mode, got %+v", d)
+	}
+	if d := Evaluate(pol, EvalInput{Executable: "ls", Args: []string{"-la", "/tmp/secret"}}, nil); d.Action == ActionAllow {
+		t.Fatalf("expected ForbidArgPatterns to block /tmp/secret, got %+v", d)
+	}
+	if d := Evaluate(pol, EvalInput{Executable: "ls", Args: []string{"-l", "-a", "/tmp/work"}}, nil); d.Action == ActionAllow {
+		t.Fatalf("expected MaxArgs=2 to block 3 arguments, got %+v", d)
+	}
+	if d := Evaluate(pol, EvalInput{Executable: "ls", Args: []string{"/etc/passwd"}}, nil); d.Action == ActionAllow {
+		t.Fatalf("expected unmatched ArgPatterns to fall through, got %+v", d)
+	}
+
+	// Rule.OutputReview=true overrides per_run_output_review="off".
+	ruleReviewPol, _, err := Parse([]byte(`{
+		"version": 1,
+		"per_run_output_review": "off",
+		"rules": [{
+			"id": "allow-review",
+			"action": "allow",
+			"output_review": true,
+			"executables": ["uname"],
+			"args": {"exact": ["-a"]}
+		}]
+	}`))
+	if err != nil {
+		t.Fatalf("Parse ruleReviewPol failed: %v", err)
+	}
+	if d := Evaluate(ruleReviewPol, EvalInput{Executable: "uname", Args: []string{"-a"}}, nil); d.Action != ActionAllow || !d.OutputReview {
+		t.Fatalf("expected Rule.OutputReview=true to set OutputReview, got %+v", d)
+	}
+
+	// Session grant timeout clamping and rejection boundaries.
+	grants := []SessionGrant{{
+		Executable:        "kubectl",
+		Args:              []string{"get", "pods"},
+		CWD:               "/srv/app",
+		MaxExecTimeoutSec: 45,
+		MaxOutputBytes:    4096,
+		OutputReview:      true,
+	}}
+	// Request without timeout gets clamped to grant timeout 45 and carries OutputReview.
+	d := Evaluate(DefaultPolicy(), EvalInput{Executable: "kubectl", Args: []string{"get", "pods"}, CWD: "/srv/app"}, grants)
+	if d.Action != ActionAllow || !d.SessionMatched || d.MaxExecTimeoutSec != 45 || d.MaxOutputBytes != 4096 || !d.OutputReview {
+		t.Fatalf("expected clamped session grant match, got %+v", d)
+	}
+	// Request exceeding grant timeout does not match session grant.
+	d = Evaluate(DefaultPolicy(), EvalInput{Executable: "kubectl", Args: []string{"get", "pods"}, CWD: "/srv/app", ExecTimeoutSec: 90}, grants)
+	if d.Action == ActionAllow {
+		t.Fatalf("expected ExecTimeoutSec > grant limit to reject session match, got %+v", d)
+	}
+	// Different CWD, different executable, non-empty stdin, or interpreter never matches session grant.
+	for _, req := range []EvalInput{
+		{Executable: "kubectl", Args: []string{"get", "pods"}, CWD: "/srv/other"},
+		{Executable: "helm", Args: []string{"get", "pods"}, CWD: "/srv/app"},
+		{Executable: "kubectl", Args: []string{"get", "pods"}, CWD: "/srv/app", StdinSize: 1},
+		{Executable: "python3", Args: []string{"-V"}, CWD: "/srv/app"},
+	} {
+		interpGrants := append(grants, SessionGrant{Executable: "python3", Args: []string{"-V"}, CWD: "/srv/app"})
+		if d := Evaluate(DefaultPolicy(), req, interpGrants); d.Action == ActionAllow {
+			t.Errorf("expected session grant rejection for %+v, got %+v", req, d)
+		}
+	}
+
+	// IsPathWithin edge cases.
+	if IsPathWithin("", "/srv") || IsPathWithin("/srv", "") || IsPathWithin("rel", "/srv") || !IsPathWithin("/srv/app", "/") {
+		t.Fatal("unexpected IsPathWithin boundary behavior")
+	}
+}
+
+func TestNewReloaderAndReadCheckedFileBoundaries(t *testing.T) {
+	// NewReloader with empty path returns DefaultPolicy and empty Path().
+	defaultRel, warnings, err := NewReloader("", false)
+	if err != nil || len(warnings) != 0 {
+		t.Fatalf("NewReloader('') failed: warnings=%v err=%v", warnings, err)
+	}
+	if defaultRel.Path() != "" {
+		t.Fatalf("expected empty Path(), got %q", defaultRel.Path())
+	}
+	res := defaultRel.CheckReload()
+	if res.Changed || res.DenyAll || res.Err != nil {
+		t.Fatalf("expected no-op CheckReload for empty path, got %+v", res)
+	}
+
+	// NewReloader with valid file loads policy and exposes Path().
+	dir := t.TempDir()
+	polPath := filepath.Join(dir, "policy.json")
+	if err := os.WriteFile(polPath, StarterPolicyJSON(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fileRel, warnings, err := NewReloader(polPath, false)
+	if err != nil {
+		t.Fatalf("NewReloader(valid) failed: %v", err)
+	}
+	if fileRel.Path() != polPath || len(warnings) == 0 {
+		t.Fatalf("unexpected NewReloader(valid): path=%q warnings=%v", fileRel.Path(), warnings)
+	}
+	if _, _, err := NewReloader(filepath.Join(dir, "missing.json"), false); err == nil {
+		t.Fatal("expected NewReloader on missing file to fail")
+	}
+
+	// readCheckedPolicyFile rejects empty path, directory, FIFO, and oversized file.
+	if _, err := readCheckedPolicyFile("", os.Geteuid()); err == nil {
+		t.Fatal("expected error for empty policy path")
+	}
+	if _, err := readCheckedPolicyFile(dir, os.Geteuid()); err == nil || !strings.Contains(err.Error(), "non-regular") {
+		t.Fatalf("expected non-regular error for directory, got %v", err)
+	}
+	fifoPath := filepath.Join(dir, "policy.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo failed: %v", err)
+	}
+	if _, err := readCheckedPolicyFile(fifoPath, os.Geteuid()); err == nil || !strings.Contains(err.Error(), "non-regular") {
+		t.Fatalf("expected non-regular error for FIFO, got %v", err)
+	}
+	bigPath := filepath.Join(dir, "huge.json")
+	if err := os.WriteFile(bigPath, make([]byte, MaxPolicyFileBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCheckedPolicyFile(bigPath, os.Geteuid()); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected oversize error for >MaxPolicyFileBytes file, got %v", err)
+	}
+
+	// AutoRedactConfig.AutoRedactEnabled defaults to true when nil and honors explicit false.
+	var cfg AutoRedactConfig
+	if !cfg.AutoRedactEnabled() {
+		t.Fatal("expected nil AutoRedactConfig.Enabled to default to true")
+	}
+	off := false
+	cfg.Enabled = &off
+	if cfg.AutoRedactEnabled() {
+		t.Fatal("expected explicit false AutoRedactConfig.Enabled to return false")
 	}
 }

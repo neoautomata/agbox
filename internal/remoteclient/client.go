@@ -1,11 +1,11 @@
 // Package remoteclient implements the in-VM agbox-remote CLI client.
 //
 // Security properties:
-//   - Stdin is strictly opt-in (--stdin or --stdin-file) so open agent tool pipes never hang.
-//   - Stdin is hard-capped at 256 KiB and fails closed with exit code 2 instead of truncating.
-//   - Readiness polls done/ via readdir and opens resp/<id> only once immutable and terminal.
-//   - resp/<id> is closed before unlinking req/<id> so bridge handles and memory release cleanly.
-//   - SIGINT and SIGTERM unlink req/<id> to cancel in-flight host and remote work at once.
+//   - The client reads stdin only with --stdin or --stdin-file so open agent pipes never hang.
+//   - The client limits stdin to 256 KiB and exits with code 2 instead of truncating.
+//   - The client polls done/ with readdir and opens resp/<id> only after completion.
+//   - The client closes resp/<id> before it unlinks req/<id> so the bridge releases memory.
+//   - SIGINT and SIGTERM unlink req/<id> to cancel active host and remote work at once.
 package remoteclient
 
 import (
@@ -27,6 +27,26 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+const maxExecTimeout = 24 * time.Hour
+
+func writeText(w io.Writer, s string) {
+	// Ignore best-effort CLI output errors because the client exits with a defined status code.
+	_, _ = io.WriteString(w, s)
+}
+
+func writeTextf(w io.Writer, format string, args ...any) {
+	// Ignore best-effort CLI output errors because the client exits with a defined status code.
+	_, _ = fmt.Fprintf(w, format, args...)
+}
+
+func writeStream(w io.Writer, data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	// Ignore best-effort stream forwarding errors because the client exits with the remote status code.
+	_, _ = w.Write(data)
+}
 
 // RunOptions allows injecting I/O streams and bridge path for testing.
 type RunOptions struct {
@@ -56,7 +76,7 @@ Request a structured command on a pre-connected remote machine.
 Options (must come before <EXECUTABLE>):
   --cwd <DIR>             Remote working directory (absolute path)
   --exec-timeout <DUR>    Remote execution timeout (seconds or Go duration, alias: --timeout)
-  --reason "<TEXT>"       Short note shown to the host operator during review
+  --reason "<TEXT>"       Short note for the host operator during review
   --stdin                 Read stdin from a pipe, heredoc, or file redirect (max 256 KiB)
   --stdin-file <PATH>     Read stdin from a regular file inside the sandbox (max 256 KiB)
   -h, --help              Show this help text and exit
@@ -65,8 +85,8 @@ Exit codes:
   0..255  Remote command exit code on completed runs
   124     Approved command timed out on the remote machine
   126     Command denied (or no host broker attached)
-  130     Interrupted by SIGINT
-  143     Terminated by SIGTERM
+  130     SIGINT stopped the client
+  143     SIGTERM stopped the client
   2       Local agbox-remote usage or input error
 `
 }
@@ -106,6 +126,9 @@ func parseArgs(args []string) (parsedArgs, error) {
 			d, pErr := remoteproto.ParseDurationOrSeconds(val)
 			if pErr != nil {
 				return parsedArgs{}, pErr
+			}
+			if d > maxExecTimeout {
+				return parsedArgs{}, fmt.Errorf("--exec-timeout exceeds maximum %s", maxExecTimeout)
 			}
 			secs := int(d / time.Second)
 			if secs < 1 {
@@ -189,7 +212,7 @@ type signalError struct {
 }
 
 func (e signalError) Error() string {
-	return fmt.Sprintf("interrupted by signal %d", int(e.sig))
+	return fmt.Sprintf("signal %d stopped the client", int(e.sig))
 }
 
 func (e signalError) Unwrap() error {
@@ -259,8 +282,11 @@ func readFileBoundedWithContext(ctx context.Context, fd int, limit int64) ([]byt
 		if n == 0 {
 			continue
 		}
-		if pfds[0].Revents&(unix.POLLNVAL) != 0 {
-			return out, nil
+		if pfds[0].Revents&unix.POLLNVAL != 0 {
+			return nil, syscall.EBADF
+		}
+		if pfds[0].Revents&unix.POLLERR != 0 && pfds[0].Revents&unix.POLLIN == 0 {
+			return nil, syscall.EIO
 		}
 		rem := limit - int64(len(out))
 		buf := chunk
@@ -272,7 +298,7 @@ func readFileBoundedWithContext(ctx context.Context, fd int, limit int64) ([]byt
 			out = append(out, buf[:rn]...)
 		}
 		if rErr != nil {
-			if errors.Is(rErr, unix.EINTR) {
+			if errors.Is(rErr, unix.EINTR) || errors.Is(rErr, unix.EAGAIN) {
 				continue
 			}
 			return nil, rErr
@@ -289,17 +315,20 @@ func readBoundedStdin(ctx context.Context, opts parsedArgs, ro RunOptions) ([]by
 		return nil, nil
 	}
 	if opts.StdinFile != "" {
-		f, err := os.Open(opts.StdinFile)
+		f, err := os.OpenFile(opts.StdinFile, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			return nil, fmt.Errorf("open --stdin-file %s: %w", opts.StdinFile, err)
 		}
-		defer f.Close()
+		defer func() {
+			// Ignore close error on read-only stdin file.
+			_ = f.Close()
+		}()
 		info, err := f.Stat()
 		if err != nil {
 			return nil, fmt.Errorf("stat --stdin-file %s: %w", opts.StdinFile, err)
 		}
-		if info.IsDir() {
-			return nil, fmt.Errorf("--stdin-file %s is a directory", opts.StdinFile)
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("--stdin-file %s must be a regular file", opts.StdinFile)
 		}
 		raw, err := readBoundedWithContext(ctx, f, remoteproto.MaxStdinBytes+1)
 		if err != nil {
@@ -354,11 +383,11 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 
 	parsed, err := parseArgs(args)
 	if err != nil {
-		fmt.Fprintf(ro.Stderr, "agbox-remote: %v\n", err)
+		writeTextf(ro.Stderr, "agbox-remote: %v\n", err)
 		return remoteproto.LocalErrorExitCode
 	}
 	if parsed.ShowHelp {
-		fmt.Fprint(ro.Stdout, usageText())
+		writeText(ro.Stdout, usageText())
 		return 0
 	}
 
@@ -367,7 +396,7 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 		if ctx.Err() != nil {
 			return cancelExitCode(ctx)
 		}
-		fmt.Fprintf(ro.Stderr, "agbox-remote: %v\n", err)
+		writeTextf(ro.Stderr, "agbox-remote: %v\n", err)
 		return remoteproto.LocalErrorExitCode
 	}
 	if ctx.Err() != nil {
@@ -387,17 +416,17 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 	}
 	rawReq, err := json.Marshal(greq)
 	if err != nil {
-		fmt.Fprintf(ro.Stderr, "agbox-remote: encode request: %v\n", err)
+		writeTextf(ro.Stderr, "agbox-remote: encode request: %v\n", err)
 		return remoteproto.LocalErrorExitCode
 	}
 	if len(rawReq) > remoteproto.MaxBridgeReqBytes {
-		fmt.Fprintf(ro.Stderr, "agbox-remote: serialized request exceeds %d bytes\n", remoteproto.MaxBridgeReqBytes)
+		writeTextf(ro.Stderr, "agbox-remote: serialized request exceeds %d bytes\n", remoteproto.MaxBridgeReqBytes)
 		return remoteproto.LocalErrorExitCode
 	}
 
 	slotID, err := remoteproto.RandomHex16()
 	if err != nil {
-		fmt.Fprintln(ro.Stderr, remoteproto.DenyErrorMessage)
+		writeTextf(ro.Stderr, "%s\n", remoteproto.DenyErrorMessage)
 		return remoteproto.DenyExitCode
 	}
 
@@ -407,40 +436,44 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 
 	f, err := os.OpenFile(reqPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		fmt.Fprintln(ro.Stderr, remoteproto.DenyErrorMessage)
+		writeTextf(ro.Stderr, "%s\n", remoteproto.DenyErrorMessage)
 		return remoteproto.DenyExitCode
 	}
 	if _, wErr := f.Write(rawReq); wErr != nil {
+		// Ignore cleanup errors because the request write already failed.
 		_ = f.Close()
 		_ = os.Remove(reqPath)
-		fmt.Fprintln(ro.Stderr, remoteproto.DenyErrorMessage)
+		writeTextf(ro.Stderr, "%s\n", remoteproto.DenyErrorMessage)
 		return remoteproto.DenyExitCode
 	}
 	if cErr := f.Close(); cErr != nil {
+		// Ignore best-effort slot unlink error because the close already failed.
 		_ = os.Remove(reqPath)
-		fmt.Fprintln(ro.Stderr, remoteproto.DenyErrorMessage)
+		writeTextf(ro.Stderr, "%s\n", remoteproto.DenyErrorMessage)
 		return remoteproto.DenyExitCode
 	}
 
 	if err := waitUntilDone(ctx, doneDir, slotID); err != nil {
+		// Ignore best-effort slot unlink error during wait cancellation or failure.
 		_ = os.Remove(reqPath)
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			return cancelExitCode(ctx)
 		}
-		fmt.Fprintln(ro.Stderr, remoteproto.DenyErrorMessage)
+		writeTextf(ro.Stderr, "%s\n", remoteproto.DenyErrorMessage)
 		return remoteproto.DenyExitCode
 	}
 
 	respBytes, err := readRespAndClose(respPath)
+	// Ignore best-effort slot unlink error because the bridge also reaps expired slots.
 	_ = os.Remove(reqPath)
 	if err != nil {
-		fmt.Fprintln(ro.Stderr, remoteproto.DenyErrorMessage)
+		writeTextf(ro.Stderr, "%s\n", remoteproto.DenyErrorMessage)
 		return remoteproto.DenyExitCode
 	}
 
 	var resp remoteproto.ExecResponse
 	if err := json.Unmarshal(respBytes, &resp); err != nil {
-		fmt.Fprintln(ro.Stderr, remoteproto.DenyErrorMessage)
+		writeTextf(ro.Stderr, "%s\n", remoteproto.DenyErrorMessage)
 		return remoteproto.DenyExitCode
 	}
 
@@ -487,13 +520,16 @@ func readRespAndClose(respPath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(f, remoteproto.PostAuthMaxFrameBytes))
+	raw, readErr := io.ReadAll(io.LimitReader(f, remoteproto.PostAuthMaxFrameBytes+1))
 	closeErr := f.Close()
 	if readErr != nil {
 		return nil, readErr
 	}
 	if closeErr != nil {
 		return nil, closeErr
+	}
+	if len(raw) > remoteproto.PostAuthMaxFrameBytes {
+		return nil, fmt.Errorf("response exceeds %d bytes", remoteproto.PostAuthMaxFrameBytes)
 	}
 	return raw, nil
 }
@@ -502,59 +538,80 @@ func emitResponse(resp remoteproto.ExecResponse, stdout, stderr io.Writer) int {
 	switch resp.Status {
 	case remoteproto.StatusDenied:
 		if resp.OperatorNote != "" {
-			fmt.Fprintf(stderr, "%s (operator note: %s)\n", remoteproto.DenyErrorMessage, resp.OperatorNote)
+			note := remoteproto.SanitizeLine(resp.OperatorNote)
+			writeTextf(stderr, "%s (operator note: %s)\n", remoteproto.DenyErrorMessage, note)
 		} else {
-			fmt.Fprintln(stderr, remoteproto.DenyErrorMessage)
+			writeTextf(stderr, "%s\n", remoteproto.DenyErrorMessage)
 		}
 		return remoteproto.DenyExitCode
 
 	case remoteproto.StatusTimeout:
-		writeDecodedStream(resp.StdoutB64, stdout)
-		writeDecodedStream(resp.StderrB64, stderr)
+		outBytes, err := decodeStream(resp.StdoutB64)
+		if err != nil {
+			writeText(stderr, "agbox-remote: response stdout contains invalid base64\n")
+			return remoteproto.DenyExitCode
+		}
+		errBytes, err := decodeStream(resp.StderrB64)
+		if err != nil {
+			writeText(stderr, "agbox-remote: response stderr contains invalid base64\n")
+			return remoteproto.DenyExitCode
+		}
+		writeStream(stdout, outBytes)
+		writeStream(stderr, errBytes)
 		if resp.TimeoutSec > 0 {
-			fmt.Fprintf(stderr, "agbox-remote: remote command timed out after %ds\n", resp.TimeoutSec)
+			writeTextf(stderr, "agbox-remote: remote command timed out after %ds\n", resp.TimeoutSec)
 		} else {
-			fmt.Fprintln(stderr, "agbox-remote: remote command timed out")
+			writeText(stderr, "agbox-remote: remote command timed out\n")
 		}
 		emitResponseNotes(resp, stderr)
 		return remoteproto.TimeoutExitCode
 
 	case remoteproto.StatusCompleted:
-		writeDecodedStream(resp.StdoutB64, stdout)
-		writeDecodedStream(resp.StderrB64, stderr)
+		outBytes, err := decodeStream(resp.StdoutB64)
+		if err != nil {
+			writeText(stderr, "agbox-remote: response stdout contains invalid base64\n")
+			return remoteproto.DenyExitCode
+		}
+		errBytes, err := decodeStream(resp.StderrB64)
+		if err != nil {
+			writeText(stderr, "agbox-remote: response stderr contains invalid base64\n")
+			return remoteproto.DenyExitCode
+		}
+		writeStream(stdout, outBytes)
+		writeStream(stderr, errBytes)
 		emitResponseNotes(resp, stderr)
-		return resp.ExitCode
+		code := resp.ExitCode
+		if code < 0 || code > 255 {
+			code = 1
+		}
+		return code
 
 	default:
-		fmt.Fprintln(stderr, remoteproto.DenyErrorMessage)
+		writeTextf(stderr, "%s\n", remoteproto.DenyErrorMessage)
 		return remoteproto.DenyExitCode
 	}
 }
 
 func emitResponseNotes(resp remoteproto.ExecResponse, stderr io.Writer) {
 	if resp.StdoutTruncated {
-		fmt.Fprintln(stderr, "[agbox-remote] NOTE: the remote daemon truncated stdout at the configured output limit.")
+		writeText(stderr, "[agbox-remote] NOTE: the remote daemon truncated stdout at the configured output limit.\n")
 	}
 	if resp.StderrTruncated {
-		fmt.Fprintln(stderr, "[agbox-remote] NOTE: the remote daemon truncated stderr at the configured output limit.")
+		writeText(stderr, "[agbox-remote] NOTE: the remote daemon truncated stderr at the configured output limit.\n")
 	}
 	if resp.RedactedCount > 0 {
-		fmt.Fprintf(stderr, "[agbox-remote] NOTE: %d secret pattern(s) redacted.\n", resp.RedactedCount)
+		writeTextf(stderr, "[agbox-remote] NOTE: the host broker redacted %d secret pattern(s).\n", resp.RedactedCount)
 	}
 	if resp.DroppedOutput {
-		fmt.Fprintln(stderr, "[agbox-remote] NOTE: output dropped by operator.")
+		writeText(stderr, "[agbox-remote] NOTE: the operator dropped command output.\n")
 	}
 }
 
-func writeDecodedStream(b64 string, w io.Writer) {
+func decodeStream(b64 string) ([]byte, error) {
 	if b64 == "" {
-		return
+		return nil, nil
 	}
-	raw, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil || len(raw) == 0 {
-		return
-	}
-	_, _ = w.Write(raw)
+	return base64.StdEncoding.DecodeString(b64)
 }
 
 // RunMain is the production entrypoint for /usr/local/bin/agbox-remote and agbox __guest-remote.

@@ -6,7 +6,7 @@
 //   - OSController checks /proc/<pid>/cmdline for argv[1] == "__filter" and a
 //     matching -mnt prefix before sending SIGTERM or SIGKILL.
 //   - TeardownFilterDir rejects symlinked directories and verifies zero active
-//     mounts under both raw and canonical paths before deletion.
+//     mounts under both raw and canonical paths before it deletes the directory.
 package mounttab
 
 import (
@@ -65,7 +65,7 @@ func isOctal(c byte) bool {
 
 // ParseMountinfo parses lines from /proc/self/mountinfo.
 // Example proc(5) line:
-// 36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue
+// `36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue`.
 func ParseMountinfo(r io.Reader) ([]Entry, error) {
 	var entries []Entry
 	sc := bufio.NewScanner(r)
@@ -207,7 +207,10 @@ func readMountinfoFile(path string) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() {
+		// Release the read-only mountinfo descriptor after parsing completes.
+		_ = f.Close()
+	}()
 	return ParseMountinfo(f)
 }
 
@@ -266,7 +269,7 @@ func parseFilterCmdlineParts(cmdline []byte, allowTestBin bool) ([]string, bool)
 		}
 	}
 	base := filepath.Base(argv0)
-	if base != "agbox" && !(allowTestBin && strings.HasSuffix(base, ".test")) {
+	if base != "agbox" && (!allowTestBin || !strings.HasSuffix(base, ".test")) {
 		return nil, false
 	}
 	parts := make([]string, 0, len(rawParts))
@@ -314,7 +317,7 @@ func isFilterValueFlag(arg string) bool {
 }
 
 func extractFilterMountArg(args []string) string {
-	// Trim the trailing empty token produced by splitting a NUL-terminated cmdline.
+	// Trim the trailing empty token produced by splitting a NUL-delimited cmdline.
 	if len(args) > 0 && args[len(args)-1] == "" {
 		args = args[:len(args)-1]
 	}
@@ -484,7 +487,7 @@ func mountsMatchingDir(entries []Entry, cleanDir, resolvedDir string) []string {
 }
 
 // UnmountFilterDir stops FUSE filter daemons recorded in dir/*.pid and unmounts
-// all mountpoints under dir while keeping dir and its metadata files.
+// all mountpoints under dir. It keeps dir and its metadata files intact.
 func UnmountFilterDir(dir string, ctl Controller) error {
 	cleanDir, resolvedDir, err := validateFilterDirTarget(dir, "unmount")
 	if err != nil {
@@ -533,7 +536,6 @@ func UnmountFilterDir(dir string, ctl Controller) error {
 		for i := 0; i < 20; i++ {
 			cur, err := ctl.ListMounts()
 			if err == nil && len(mountsMatchingDir(cur, cleanDir, resolvedDir)) == 0 {
-				unmounted = true
 				break
 			}
 			ctl.Sleep(100 * time.Millisecond)
@@ -559,6 +561,7 @@ func UnmountFilterDir(dir string, ctl Controller) error {
 	for _, sockName := range []string{"ws.sock", "remote.sock"} {
 		sockPath := filepath.Join(resolvedDir, sockName)
 		if info, lErr := os.Lstat(sockPath); lErr == nil && info.Mode()&os.ModeSocket != 0 {
+			// Ignore socket removal errors because stale sockets can disappear concurrently.
 			_ = os.Remove(sockPath)
 		}
 	}
@@ -607,6 +610,7 @@ func removePIDFiles(dir string) {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pid") {
 			continue
 		}
+		// Ignore PID file removal errors because stale files may vanish concurrently.
 		_ = os.Remove(filepath.Join(dir, entry.Name()))
 	}
 }
@@ -625,23 +629,35 @@ func signalRecordedPIDs(cleanDir, resolvedDir string, sig syscall.Signal, ctl Co
 			continue
 		}
 		if scoped, ok := ctl.(dirScopedSignaler); ok {
+			// Ignore signal errors because daemons may exit before teardown signals them.
 			_ = scoped.signalPIDForDir(pid, cleanDir, resolvedDir, sig)
 		} else {
+			// Ignore signal errors because daemons may exit before teardown signals them.
 			_ = ctl.SignalPID(pid, sig)
 		}
 	}
 }
 
 func readPIDFileNoFollow(path string) (int, bool) {
+	return readPIDFileNoFollowForUID(path, uint32(os.Geteuid()))
+}
+
+func readPIDFileNoFollowForUID(path string, expectedUID uint32) (int, bool) {
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return 0, false
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	defer func() {
+		// Release the read-only PID file descriptor after reading completes.
+		_ = f.Close()
+	}()
 
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return 0, false
+	}
+	if (st.Mode&syscall.S_IFMT) != syscall.S_IFREG || st.Uid != expectedUID {
 		return 0, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, 64))

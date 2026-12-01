@@ -126,18 +126,32 @@ func parseRemoteServeArgs(args []string) (remoteServeOpts, error) {
 	var rawListen string
 	var port int
 	hasPort := false
+	sawListen := false
+	sawPath := false
+	sawMaxOutput := false
+	sawMaxStdin := false
+	sawExecTimeout := false
+	sawIdleTimeout := false
+	sawReconnectGrace := false
 
 	for i := 0; i < len(args); i++ {
 		if val, ok, err := consumeFlagValue(args, &i, "--listen"); ok {
 			if err != nil || strings.TrimSpace(val) == "" {
 				return remoteServeOpts{}, errors.New("--listen requires an IP or IP:PORT")
 			}
+			if sawListen {
+				return remoteServeOpts{}, errors.New("duplicate --listen flag")
+			}
+			sawListen = true
 			rawListen = strings.TrimSpace(val)
 			continue
 		}
 		if val, ok, err := consumeFlagValue(args, &i, "--port"); ok {
 			if err != nil || !isDigits(val) {
 				return remoteServeOpts{}, errors.New("--port requires an integer between 1 and 65535")
+			}
+			if hasPort {
+				return remoteServeOpts{}, errors.New("duplicate --port flag")
 			}
 			p, pErr := strconv.Atoi(val)
 			if pErr != nil || p < 1 || p > 65535 {
@@ -175,6 +189,10 @@ func parseRemoteServeArgs(args []string) (remoteServeOpts, error) {
 			if err != nil || strings.TrimSpace(val) == "" {
 				return remoteServeOpts{}, errors.New("--path requires a colon-separated PATH list")
 			}
+			if sawPath {
+				return remoteServeOpts{}, errors.New("duplicate --path flag")
+			}
+			sawPath = true
 			opts.PathOverride = strings.TrimSpace(val)
 			continue
 		}
@@ -192,6 +210,9 @@ func parseRemoteServeArgs(args []string) (remoteServeOpts, error) {
 			if err != nil {
 				return remoteServeOpts{}, errors.New("--max-output requires a byte size")
 			}
+			if sawMaxOutput {
+				return remoteServeOpts{}, errors.New("duplicate --max-output flag")
+			}
 			sz, sErr := remoteproto.ParseByteSize(val)
 			if sErr != nil {
 				return remoteServeOpts{}, sErr
@@ -199,12 +220,16 @@ func parseRemoteServeArgs(args []string) (remoteServeOpts, error) {
 			if sz > remoteproto.MaxOutputBytes {
 				return remoteServeOpts{}, fmt.Errorf("--max-output %d exceeds hard limit %d bytes", sz, remoteproto.MaxOutputBytes)
 			}
+			sawMaxOutput = true
 			opts.MaxOutputBytes = sz
 			continue
 		}
 		if val, ok, err := consumeFlagValue(args, &i, "--max-stdin"); ok {
 			if err != nil {
 				return remoteServeOpts{}, errors.New("--max-stdin requires a byte size")
+			}
+			if sawMaxStdin {
+				return remoteServeOpts{}, errors.New("duplicate --max-stdin flag")
 			}
 			sz, sErr := remoteproto.ParseByteSize(val)
 			if sErr != nil {
@@ -213,6 +238,7 @@ func parseRemoteServeArgs(args []string) (remoteServeOpts, error) {
 			if sz > remoteproto.MaxStdinBytes {
 				return remoteServeOpts{}, fmt.Errorf("--max-stdin %d exceeds hard limit %d bytes", sz, remoteproto.MaxStdinBytes)
 			}
+			sawMaxStdin = true
 			opts.MaxStdinBytes = sz
 			continue
 		}
@@ -220,10 +246,14 @@ func parseRemoteServeArgs(args []string) (remoteServeOpts, error) {
 			if err != nil {
 				return remoteServeOpts{}, errors.New("--exec-timeout requires a duration")
 			}
+			if sawExecTimeout {
+				return remoteServeOpts{}, errors.New("duplicate --exec-timeout flag")
+			}
 			d, dErr := remoteproto.ParseDurationOrSeconds(val)
 			if dErr != nil {
 				return remoteServeOpts{}, dErr
 			}
+			sawExecTimeout = true
 			opts.ExecTimeout = d
 			continue
 		}
@@ -231,10 +261,14 @@ func parseRemoteServeArgs(args []string) (remoteServeOpts, error) {
 			if err != nil {
 				return remoteServeOpts{}, errors.New("--idle-timeout requires a duration")
 			}
+			if sawIdleTimeout {
+				return remoteServeOpts{}, errors.New("duplicate --idle-timeout flag")
+			}
 			d, dErr := remoteproto.ParseDurationOrSeconds(val)
 			if dErr != nil {
 				return remoteServeOpts{}, dErr
 			}
+			sawIdleTimeout = true
 			opts.IdleTimeout = d
 			continue
 		}
@@ -242,10 +276,14 @@ func parseRemoteServeArgs(args []string) (remoteServeOpts, error) {
 			if err != nil {
 				return remoteServeOpts{}, errors.New("--reconnect-grace requires a duration")
 			}
+			if sawReconnectGrace {
+				return remoteServeOpts{}, errors.New("duplicate --reconnect-grace flag")
+			}
 			d, dErr := remoteproto.ParseDurationOrSeconds(val)
 			if dErr != nil {
 				return remoteServeOpts{}, dErr
 			}
+			sawReconnectGrace = true
 			opts.ReconnectGrace = d
 			continue
 		}
@@ -284,7 +322,12 @@ func resolveListenAddr(rawListen string, port int, hasPort bool) (string, error)
 		return ":0", nil
 	}
 	// Check if rawListen is a bare IP address (no port).
-	if addr, err := netip.ParseAddr(strings.Trim(rawListen, "[]")); err == nil && !strings.Contains(rawListen, "]:") {
+	bareIP := rawListen
+	bracketed := strings.HasPrefix(bareIP, "[") && strings.HasSuffix(bareIP, "]")
+	if bracketed {
+		bareIP = bareIP[1 : len(bareIP)-1]
+	}
+	if addr, err := netip.ParseAddr(bareIP); err == nil && (!bracketed || addr.Is6()) {
 		p := 0
 		if hasPort {
 			p = port
@@ -322,11 +365,17 @@ func parseIPOrCIDR(raw string) (netip.Prefix, error) {
 		if err != nil {
 			return netip.Prefix{}, fmt.Errorf("invalid --allow-from CIDR %q: %w", raw, err)
 		}
+		if pfx.Masked() != pfx {
+			return netip.Prefix{}, fmt.Errorf("invalid --allow-from CIDR %q: host bits must be zero (use %s)", raw, pfx.Masked())
+		}
 		return pfx, nil
 	}
 	addr, err := netip.ParseAddr(raw)
 	if err != nil {
 		return netip.Prefix{}, fmt.Errorf("invalid --allow-from IP %q: %w", raw, err)
+	}
+	if addr.Zone() != "" {
+		return netip.Prefix{}, fmt.Errorf("invalid --allow-from IP %q: remove the IPv6 zone identifier", raw)
 	}
 	addr = addr.Unmap()
 	return netip.PrefixFrom(addr, addr.BitLen()), nil
@@ -341,7 +390,7 @@ func (a *appRuntime) remoteServe(ctx context.Context, args []string) error {
 		return err
 	}
 	if a.IsTTY == nil || !a.IsTTY() {
-		return errors.New("interactive TTY required for SAS pairing. Pass 'ssh -t' when using SSH")
+		return errors.New("agbox requires an interactive TTY for SAS pairing. Pass 'ssh -t' when using SSH")
 	}
 
 	d, err := remotedaemon.New(remotedaemon.Config{
@@ -392,10 +441,19 @@ type remoteConnectOpts struct {
 func parseRemoteConnectArgs(args []string) (remoteConnectOpts, error) {
 	var opts remoteConnectOpts
 	var pos []string
+	sawSandbox := false
+	sawPolicy := false
+	sawMaxOutput := false
+	sawAskTimeout := false
+	sawAuditLog := false
+
 	for i := 0; i < len(args); i++ {
 		if val, ok, err := consumeFlagValue(args, &i, "--sandbox"); ok {
 			if err != nil || strings.TrimSpace(val) == "" {
 				return remoteConnectOpts{}, errors.New("--sandbox requires a sandbox name")
+			}
+			if sawSandbox {
+				return remoteConnectOpts{}, errors.New("duplicate --sandbox flag")
 			}
 			normalized := strings.TrimSpace(val)
 			if !strings.HasPrefix(normalized, sandboxPrefix) {
@@ -405,6 +463,7 @@ func parseRemoteConnectArgs(args []string) (remoteConnectOpts, error) {
 			if vErr != nil {
 				return remoteConnectOpts{}, vErr
 			}
+			sawSandbox = true
 			opts.SandboxName = validSB
 			continue
 		}
@@ -412,6 +471,10 @@ func parseRemoteConnectArgs(args []string) (remoteConnectOpts, error) {
 			if err != nil || strings.TrimSpace(val) == "" {
 				return remoteConnectOpts{}, errors.New("--policy requires a JSON file path")
 			}
+			if sawPolicy {
+				return remoteConnectOpts{}, errors.New("duplicate --policy flag")
+			}
+			sawPolicy = true
 			opts.PolicyPath = strings.TrimSpace(val)
 			continue
 		}
@@ -426,6 +489,9 @@ func parseRemoteConnectArgs(args []string) (remoteConnectOpts, error) {
 			if err != nil {
 				return remoteConnectOpts{}, errors.New("--max-output requires a byte size")
 			}
+			if sawMaxOutput {
+				return remoteConnectOpts{}, errors.New("duplicate --max-output flag")
+			}
 			sz, sErr := remoteproto.ParseByteSize(val)
 			if sErr != nil {
 				return remoteConnectOpts{}, sErr
@@ -433,6 +499,7 @@ func parseRemoteConnectArgs(args []string) (remoteConnectOpts, error) {
 			if sz > remoteproto.MaxOutputBytes {
 				return remoteConnectOpts{}, fmt.Errorf("--max-output %d exceeds hard limit %d bytes", sz, remoteproto.MaxOutputBytes)
 			}
+			sawMaxOutput = true
 			opts.MaxOutputBytes = sz
 			continue
 		}
@@ -440,10 +507,14 @@ func parseRemoteConnectArgs(args []string) (remoteConnectOpts, error) {
 			if err != nil {
 				return remoteConnectOpts{}, errors.New("--ask-timeout requires a duration")
 			}
+			if sawAskTimeout {
+				return remoteConnectOpts{}, errors.New("duplicate --ask-timeout flag")
+			}
 			d, dErr := remoteproto.ParseDurationOrSeconds(val)
 			if dErr != nil {
 				return remoteConnectOpts{}, dErr
 			}
+			sawAskTimeout = true
 			opts.AskTimeout = d
 			continue
 		}
@@ -451,6 +522,10 @@ func parseRemoteConnectArgs(args []string) (remoteConnectOpts, error) {
 			if err != nil || strings.TrimSpace(val) == "" {
 				return remoteConnectOpts{}, errors.New("--audit-log requires a file path")
 			}
+			if sawAuditLog {
+				return remoteConnectOpts{}, errors.New("duplicate --audit-log flag")
+			}
+			sawAuditLog = true
 			opts.AuditLogPath = strings.TrimSpace(val)
 			continue
 		}
@@ -478,8 +553,16 @@ func parseRemoteConnectArgs(args []string) (remoteConnectOpts, error) {
 	if len(pos) != 1 {
 		return remoteConnectOpts{}, errors.New("usage: agbox remote connect [options] <HOST:PORT>")
 	}
-	if _, _, err := net.SplitHostPort(pos[0]); err != nil {
+	host, portStr, err := net.SplitHostPort(pos[0])
+	if err != nil {
 		return remoteConnectOpts{}, fmt.Errorf("invalid remote address %q (expected HOST:PORT): %w", pos[0], err)
+	}
+	if strings.TrimSpace(host) == "" {
+		return remoteConnectOpts{}, fmt.Errorf("invalid remote address %q: host must not be empty", pos[0])
+	}
+	p, pErr := strconv.Atoi(portStr)
+	if pErr != nil || !isDigits(portStr) || p < 1 || p > 65535 {
+		return remoteConnectOpts{}, fmt.Errorf("invalid remote address %q: port must be an integer between 1 and 65535", pos[0])
 	}
 	opts.RemoteAddr = pos[0]
 	return opts, nil
@@ -494,7 +577,7 @@ func (a *appRuntime) remoteConnect(ctx context.Context, args []string) error {
 		return err
 	}
 	if a.IsTTY == nil || !a.IsTTY() {
-		return errors.New("interactive TTY required for pairing and command review")
+		return errors.New("agbox requires an interactive TTY for pairing and command review")
 	}
 	if err := config.EnsurePrivateDir(a.Env.DataDir); err != nil {
 		return fmt.Errorf("prepare data dir: %w", err)
@@ -550,11 +633,16 @@ func (a *appRuntime) remotePolicy(args []string) error {
 	case "init":
 		outPath := defaultPolPath
 		force := false
+		sawOutput := false
 		for i := 0; i < len(tail); i++ {
 			if val, ok, err := consumeFlagValue(tail, &i, "--output", "-o"); ok {
 				if err != nil || strings.TrimSpace(val) == "" {
 					return errors.New("--output requires a file path")
 				}
+				if sawOutput {
+					return errors.New("duplicate --output flag")
+				}
+				sawOutput = true
 				outPath = strings.TrimSpace(val)
 				continue
 			}
@@ -608,11 +696,16 @@ func (a *appRuntime) remotePolicy(args []string) error {
 	case "check":
 		var flagPath string
 		var pos []string
+		sawPolicy := false
 		for i := 0; i < len(tail); i++ {
 			if val, ok, err := consumeFlagValue(tail, &i, "--policy"); ok {
 				if err != nil || strings.TrimSpace(val) == "" {
 					return errors.New("--policy requires a file path")
 				}
+				if sawPolicy {
+					return errors.New("duplicate --policy flag")
+				}
+				sawPolicy = true
 				flagPath = strings.TrimSpace(val)
 				continue
 			}
@@ -647,7 +740,7 @@ func (a *appRuntime) remotePolicy(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(a.Stdout, "Policy OK: %s (version=%d, default=%s, output_review=%s, rules=%d)\n",
+		a.outf("Policy OK: %s (version=%d, default=%s, output_review=%s, rules=%d)\n",
 			target, pol.Version, pol.DefaultAction, pol.PerRunOutputReview, len(pol.Rules))
 		for _, w := range warnings {
 			a.warnf("%s", w)
@@ -657,6 +750,7 @@ func (a *appRuntime) remotePolicy(args []string) error {
 	case "test":
 		polPath := defaultPolPath
 		explicitPolicy := false
+		sawCWD := false
 		var cwd string
 		hasStdin := false
 		var cmdTokens []string
@@ -674,6 +768,9 @@ func (a *appRuntime) remotePolicy(args []string) error {
 				if err != nil || strings.TrimSpace(val) == "" {
 					return errors.New("--policy requires a file path")
 				}
+				if explicitPolicy {
+					return errors.New("duplicate --policy flag")
+				}
 				polPath = strings.TrimSpace(val)
 				explicitPolicy = true
 				continue
@@ -682,6 +779,10 @@ func (a *appRuntime) remotePolicy(args []string) error {
 				if err != nil {
 					return errors.New("--cwd requires a path")
 				}
+				if sawCWD {
+					return errors.New("duplicate --cwd flag")
+				}
+				sawCWD = true
 				cwd = val
 				continue
 			}
@@ -726,7 +827,7 @@ func (a *appRuntime) remotePolicy(args []string) error {
 			CWD:        cwd,
 			StdinSize:  stdinSz,
 		})
-		fmt.Fprint(a.Stdout, summary)
+		a.out(summary)
 		return nil
 
 	default:
@@ -735,27 +836,27 @@ func (a *appRuntime) remotePolicy(args []string) error {
 }
 
 func (a *appRuntime) printRemoteStatus() {
-	fmt.Fprintln(a.Stdout, "\n== remote ==")
+	a.outln("\n== remote ==")
 	defPol := filepath.Join(a.Env.DataDir, "remote-policy.json")
 	if _, err := os.Lstat(defPol); err == nil {
-		fmt.Fprintf(a.Stdout, "default_policy: %s\n", defPol)
+		a.outf("default_policy: %s\n", defPol)
 	} else {
-		fmt.Fprintln(a.Stdout, "default_policy: none")
+		a.outln("default_policy: none")
 	}
 	cands, err := remotebroker.DiscoverSandboxes(a.Env.DataDir)
 	if err != nil {
-		fmt.Fprintf(a.Stdout, "bridges: error (%v)\n", err)
+		a.outf("bridges: error (%v)\n", err)
 		return
 	}
 	shown := 0
 	for _, c := range cands {
-		if !c.HasBridge && !(c.IsRunning && !c.NoRemote) {
+		if !c.HasBridge && (!c.IsRunning || c.NoRemote) {
 			continue
 		}
 		shown++
 		st, sErr := remotebridge.QueryStatus(c.SockPath)
 		if sErr != nil {
-			fmt.Fprintf(a.Stdout, "%s: error (%v)\n", c.Name, sErr)
+			a.outf("%s: error (%v)\n", c.Name, sErr)
 			continue
 		}
 		if st.Attached {
@@ -763,18 +864,18 @@ func (a *appRuntime) printRemoteStatus() {
 			if pol == "" {
 				pol = "default"
 			}
-			fmt.Fprintf(a.Stdout, "%s: connected (%s, %s, policy=%s)\n",
+			a.outf("%s: connected (%s, %s, policy=%s)\n",
 				c.Name,
 				remoteproto.SanitizeLine(st.Peer),
 				remoteproto.SanitizeLine(st.RemoteID),
 				remoteproto.SanitizeLine(pol),
 			)
 		} else {
-			fmt.Fprintf(a.Stdout, "%s: ready (no broker attached)\n", c.Name)
+			a.outf("%s: ready (no broker attached)\n", c.Name)
 		}
 	}
 	if shown == 0 {
-		fmt.Fprintln(a.Stdout, "bridges: none")
+		a.outln("bridges: none")
 	}
 }
 
@@ -788,18 +889,22 @@ func writePolicyFileAtomic(path string, content []byte) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
+			// Ignore temporary file removal errors during rollback cleanup.
 			_ = os.Remove(tmpPath)
 		}
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
+		// Ignore close error because chmod already failed on the temporary file.
 		_ = tmp.Close()
 		return err
 	}
 	if _, err := tmp.Write(content); err != nil {
+		// Ignore close error because writing the temporary file already failed.
 		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
+		// Ignore close error because syncing the temporary file already failed.
 		_ = tmp.Close()
 		return err
 	}
@@ -810,7 +915,7 @@ func writePolicyFileAtomic(path string, content []byte) error {
 		return err
 	}
 	cleanup = false
-	return nil
+	return syncDir(dir)
 }
 
 func (a *appRuntime) setupGuestRemote(ctx context.Context, sandbox string) error {
