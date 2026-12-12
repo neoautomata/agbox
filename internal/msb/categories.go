@@ -24,13 +24,14 @@ func categories() []Category {
 		{
 			Name:    "core",
 			Aliases: []string{"base", "cli"},
-			Summary: "Build tools, C headers, ccache, Python, uv, pipx, PDF tools, FUSE, shellcheck, mdformat-gfm, and CLI utilities",
+			Summary: "Build tools, C headers, ccache, Python (ruff, mypy, bandit, pytest), uv, pipx, PDF tools, FUSE, shellcheck, mdformat-gfm, and CLI utilities",
 			Details: []string{
 				"apt: build-essential, pkg-config, cmake, ninja-build, ccache, fuse3, libffi-dev, libssl-dev, libsqlite3-dev, sqlite3",
 				"apt: ca-certificates, curl, wget, git, htop, ncdu, net-tools, iproute2, dnsutils, rsync, unzip, zip, vim",
 				"apt: jq, ripgrep, fd-find, shellcheck, less, procps, psmisc, lsof, strace, tree, file, openssh-client",
 				"apt: poppler-utils, qpdf, python3-pypdf, python3, python3-pip, python3-setuptools, python3-venv, python3-wheel, pipx",
-				"tools: uv (/usr/local/bin/uv), mdformat + mdformat-gfm (pipx), CMAKE_*_COMPILER_LAUNCHER=/usr/bin/ccache",
+				"apt: mypy, bandit, python3-pytest, python3-pytest-cov",
+				"tools: uv (/usr/local/bin/uv), mdformat + mdformat-gfm (pipx), ruff (pipx), CMAKE_*_COMPILER_LAUNCHER=/usr/bin/ccache",
 			},
 			BuildScript: scriptCategoryCore,
 		},
@@ -47,10 +48,11 @@ func categories() []Category {
 		{
 			Name:    "rust",
 			Aliases: []string{"cargo", "rustup"},
-			Summary: "Rust stable toolchain via rustup (clippy, rustfmt, rust-analyzer, rust-src) and native linkers",
+			Summary: "Rust stable toolchain via rustup (clippy, rustfmt, rust-analyzer, rust-src), cargo-audit, cargo-llvm-cov, and native linkers",
 			Details: []string{
 				"apt: clang, lld, pkg-config, libssl-dev, libudev-dev, libusb-1.0-0-dev, protobuf-compiler, sccache",
 				"rustup: stable toolchain with clippy, rustfmt, rust-analyzer, rust-src",
+				"cargo: cargo-audit, cargo-llvm-cov",
 			},
 			BuildScript: scriptCategoryRust,
 		},
@@ -103,6 +105,19 @@ func categories() []Category {
 				"xcaddy modules: github.com/caddy-dns/cloudflare, github.com/greenpau/caddy-security, github.com/mholt/caddy-l4",
 			},
 			BuildScript: scriptCategoryCaddy,
+		},
+		{
+			Name:    "audit",
+			Aliases: []string{"review", "security", "lint"},
+			Summary: "Code audit tools (semgrep, gitleaks, osv-scanner, hadolint, actionlint, ruff, mypy, bandit, pytest, clang-tidy, cppcheck, tsc, biome, knip)",
+			Details: []string{
+				"apt: clang-format, clang-tidy, cppcheck, mypy, bandit, python3-pytest, python3-pytest-cov",
+				"pipx: semgrep, ruff (symlinked into /usr/local/bin)",
+				"binaries: gitleaks, osv-scanner, hadolint, actionlint in /usr/local/bin",
+				"npm: global typescript (tsc), @biomejs/biome, and knip",
+				"cargo: cargo-audit and cargo-llvm-cov when Rust is installed",
+			},
+			BuildScript: scriptCategoryAudit,
 		},
 	}
 }
@@ -287,15 +302,19 @@ apt-get install -y -qq --no-install-recommends \
   libffi-dev libssl-dev libsqlite3-dev sqlite3 pkg-config cmake ninja-build ccache fuse3 \
   poppler-utils qpdf python3-pypdf \
   python3 python3-pip python3-setuptools python3-venv python3-wheel pipx \
+  mypy bandit python3-pytest python3-pytest-cov \
   rsync unzip zip vim jq ripgrep fd-find shellcheck less procps psmisc lsof strace tree file openssh-client >/dev/null
 if [ -x /usr/bin/fdfind ]; then
   ln -sfn /usr/bin/fdfind /usr/local/bin/fd
 fi
 echo '[agbox]   -> Installing uv system-wide in /usr/local/bin...'
 curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
-su - agent -c 'set -euo pipefail; export PATH="/home/agent/.local/bin:$PATH" && pipx install --force mdformat && pipx inject mdformat mdformat-gfm && rm -rf /home/agent/.cache/pip'
+su - agent -c 'set -euo pipefail; export PATH="/home/agent/.local/bin:$PATH" && pipx install --force mdformat && pipx inject mdformat mdformat-gfm && pipx install --force ruff && rm -rf /home/agent/.cache/pip'
 if [ -x /home/agent/.local/bin/mdformat ]; then
   ln -sf /home/agent/.local/bin/mdformat /usr/local/bin/mdformat
+fi
+if [ -x /home/agent/.local/bin/ruff ]; then
+  ln -sf /home/agent/.local/bin/ruff /usr/local/bin/ruff
 fi
 ` + ensureCcacheEnvSnippet()
 }
@@ -365,7 +384,24 @@ su - agent -c '
   rustup update
   echo "[agbox]   -> Adding rustup components (clippy, rustfmt, rust-analyzer, rust-src)..."
   rustup component add clippy rustfmt rust-analyzer rust-src
-'
+` + cargoAuditToolsSnippet() + `'
+`
+}
+
+func cargoAuditToolsSnippet() string {
+	return `  if ! command -v cargo-binstall >/dev/null 2>&1; then
+    echo "[agbox]   -> Installing cargo-binstall for prebuilt binary downloads..."
+    # Install cargo-binstall when available. Ignore errors because cargo install runs next as a fallback.
+    curl -L --proto "=https" --proto-redir "=https" --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash || true
+  fi
+  if command -v cargo-binstall >/dev/null 2>&1; then
+    echo "[agbox]   -> Installing cargo-audit and cargo-llvm-cov via cargo-binstall..."
+    cargo binstall -y cargo-audit cargo-llvm-cov || cargo install cargo-audit cargo-llvm-cov
+  else
+    echo "[agbox]   -> Building cargo-audit and cargo-llvm-cov via cargo install..."
+    cargo install cargo-audit cargo-llvm-cov
+  fi
+  rm -rf /home/agent/.cargo/registry/cache /home/agent/.cargo/git/db
 `
 }
 
@@ -594,5 +630,93 @@ func scriptCategoryCaddy() string {
   go clean -cache -modcache
 '
 install -m 0755 /home/agent/go/bin/caddy /usr/local/bin/caddy
+`
+}
+
+func scriptCategoryAudit() string {
+	return `apt-get update -qq
+apt-get install -y -qq --no-install-recommends \
+  ca-certificates curl tar \
+  clang-format clang-tidy cppcheck \
+  mypy bandit python3 python3-venv pipx python3-pytest python3-pytest-cov >/dev/null
+
+su - agent -c 'set -euo pipefail; export PATH="/home/agent/.local/bin:$PATH" && pipx install --force semgrep && pipx install --force ruff && rm -rf /home/agent/.cache/pip'
+for _bin in semgrep ruff; do
+  if [ -x "/home/agent/.local/bin/${_bin}" ]; then
+    ln -sf "/home/agent/.local/bin/${_bin}" "/usr/local/bin/${_bin}"
+  fi
+done
+unset _bin
+
+arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+case "${arch}" in
+  amd64)
+    gitleaks_arch="x64"
+    hadolint_arch="x86_64"
+    ;;
+  arm64)
+    gitleaks_arch="arm64"
+    hadolint_arch="arm64"
+    ;;
+  *)
+    echo "[agbox] ERROR: Unsupported architecture for audit binaries: ${arch}" >&2
+    exit 1
+    ;;
+esac
+
+echo '[agbox]   -> Installing gitleaks...'
+gitleaks_ver="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://api.github.com/repos/gitleaks/gitleaks/releases/latest | grep -oE '"tag_name": *"v[^"]+"' | head -1 | sed -E 's/.*"v([^"]+)".*/\1/')"
+if [[ ! "${gitleaks_ver}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
+  echo "[agbox] ERROR: Invalid gitleaks release version: ${gitleaks_ver}" >&2
+  exit 1
+fi
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${gitleaks_ver}/gitleaks_${gitleaks_ver}_linux_${gitleaks_arch}.tar.gz" -o /tmp/gitleaks.tgz
+tar -C /usr/local/bin -xzf /tmp/gitleaks.tgz gitleaks
+chmod 0755 /usr/local/bin/gitleaks
+rm -f /tmp/gitleaks.tgz
+
+echo '[agbox]   -> Installing osv-scanner...'
+osv_ver="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://api.github.com/repos/google/osv-scanner/releases/latest | grep -oE '"tag_name": *"v[^"]+"' | head -1 | sed -E 's/.*"v([^"]+)".*/\1/')"
+if [[ ! "${osv_ver}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
+  echo "[agbox] ERROR: Invalid osv-scanner release version: ${osv_ver}" >&2
+  exit 1
+fi
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "https://github.com/google/osv-scanner/releases/download/v${osv_ver}/osv-scanner_linux_${arch}" -o /tmp/osv-scanner
+install -m 0755 /tmp/osv-scanner /usr/local/bin/osv-scanner
+rm -f /tmp/osv-scanner
+
+echo '[agbox]   -> Installing hadolint...'
+hadolint_ver="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://api.github.com/repos/hadolint/hadolint/releases/latest | grep -oE '"tag_name": *"v[^"]+"' | head -1 | sed -E 's/.*"v([^"]+)".*/\1/')"
+if [[ ! "${hadolint_ver}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
+  echo "[agbox] ERROR: Invalid hadolint release version: ${hadolint_ver}" >&2
+  exit 1
+fi
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "https://github.com/hadolint/hadolint/releases/download/v${hadolint_ver}/hadolint-linux-${hadolint_arch}" -o /tmp/hadolint
+install -m 0755 /tmp/hadolint /usr/local/bin/hadolint
+rm -f /tmp/hadolint
+
+echo '[agbox]   -> Installing actionlint...'
+actionlint_ver="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://api.github.com/repos/rhysd/actionlint/releases/latest | grep -oE '"tag_name": *"v[^"]+"' | head -1 | sed -E 's/.*"v([^"]+)".*/\1/')"
+if [[ ! "${actionlint_ver}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
+  echo "[agbox] ERROR: Invalid actionlint release version: ${actionlint_ver}" >&2
+  exit 1
+fi
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "https://github.com/rhysd/actionlint/releases/download/v${actionlint_ver}/actionlint_${actionlint_ver}_linux_${arch}.tar.gz" -o /tmp/actionlint.tgz
+tar -C /usr/local/bin -xzf /tmp/actionlint.tgz actionlint
+chmod 0755 /usr/local/bin/actionlint
+rm -f /tmp/actionlint.tgz
+
+if command -v npm >/dev/null 2>&1; then
+  echo '[agbox]   -> Installing global TypeScript audit tools (typescript, @biomejs/biome, knip)...'
+  npm install -g --no-audit --no-fund typescript @biomejs/biome knip >/dev/null
+  npm cache clean --force >/dev/null 2>&1 || true
+fi
+
+if [ -x /home/agent/.cargo/bin/cargo ]; then
+  su - agent -c '
+    set -euo pipefail
+    . "/home/agent/.cargo/env"
+` + cargoAuditToolsSnippet() + `'
+fi
 `
 }

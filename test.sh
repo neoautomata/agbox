@@ -1546,7 +1546,7 @@ check_05_cli_help_and_categories() {
 
   local cats_out=""
   cats_out="$(with_timeout 15 agbox_exec "${TEST_BIN}" edit-base --list)"
-  for sub in core go rust esphome embedded-rust chrome hugo caddy; do
+  for sub in core go rust esphome embedded-rust chrome hugo caddy audit; do
     assert_contains "${cats_out}" "${sub}" "edit-base --list"
   done
 

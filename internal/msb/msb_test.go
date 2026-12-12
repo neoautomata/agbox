@@ -738,7 +738,7 @@ func TestBuildCreateAndRestoreAndExecArgs(t *testing.T) {
 }
 
 func TestCategoriesAndResolution(t *testing.T) {
-	cats, err := ResolveCategories([]string{"core,,golang", "", "4", "embedded-rust", "chrome", "hugo", "caddy"})
+	cats, err := ResolveCategories([]string{"core,,golang", "", "4", "embedded-rust", "chrome", "hugo", "caddy", "review"})
 	if err != nil {
 		t.Fatalf("ResolveCategories: %v", err)
 	}
@@ -746,8 +746,8 @@ func TestCategoriesAndResolution(t *testing.T) {
 	for _, c := range cats {
 		gotNames = append(gotNames, c.Name)
 	}
-	// Category embedded-rust adds rust, and index 4 selects esphome.
-	wantNames := []string{"core", "go", "rust", "esphome", "embedded-rust", "chrome", "hugo", "caddy"}
+	// Category embedded-rust adds rust, index 4 selects esphome, and alias review selects audit.
+	wantNames := []string{"core", "go", "rust", "esphome", "embedded-rust", "chrome", "hugo", "caddy", "audit"}
 	if !slices.Equal(gotNames, wantNames) {
 		t.Fatalf("ResolveCategories names = %v, want %v", gotNames, wantNames)
 	}
@@ -770,7 +770,7 @@ func TestCategoriesAndResolution(t *testing.T) {
 	}
 
 	merged := MergeCategoryNames("core,go", cats)
-	if merged != "core,go,rust,esphome,embedded-rust,chrome,hugo,caddy" {
+	if merged != "core,go,rust,esphome,embedded-rust,chrome,hugo,caddy,audit" {
 		t.Errorf("MergeCategoryNames = %q", merged)
 	}
 
