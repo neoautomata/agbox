@@ -23,9 +23,12 @@ This file defines the architecture, the Safe-by-Default security rules, the upst
 | `internal/remotebridge` | In-memory FUSE virtual bridge (`/home/agent/.agbox-remote`) serving pinned static ELF `bin/agbox-remote`, `INSTRUCTIONS.md`, bounded slots, and `SO_PEERCRED`-checked `remote.sock`. |
 | `internal/remoteclient` | In-VM `agbox-remote` CLI client with opt-in stdin caps, adaptive `done/` polling, close-before-unlink, and uniform deny exit `126`. |
 | `internal/remotedaemon` | Remote target daemon (`agbox remote serve`) with TLS 1.3 mTLS, `allow-from` CIDR checks, `PR_SET_NO_NEW_PRIVS`, `Setsid`, `openat2`-pinned `cwd`, and sanitized `PATH`. |
-| `internal/remotebroker` | Host interactive approval broker (`agbox remote connect`), two-phase review, hardened editor editing, session rules, and redacted JSONL audit logging. |
+| `internal/remotebroker` | Unified host interactive reviewer (`agbox review` and `agbox remote connect`) for commands and HTTP/HTTPS proxy requests, two-phase review, streaming command control, hardened editor editing, session rules, and redacted JSONL audit logging. |
+| `internal/proxypolicy` | Strict JSON HTTP/HTTPS proxy policy engine (`deny > ask > allow > session_deny > session_allow > default`), path canonicalization, SSRF IP classification, `O_NOFOLLOW` fail-closed hot-reloader, and safe literal rule persistence. |
+| `internal/proxybridge` | In-memory FUSE proxy bridge (`/home/agent/.agbox-proxy`), multiplexed binary streams, ephemeral per-sandbox ECDSA CA, HTTP/1.1 MITM and SNI-checked passthrough proxy, pre-DNS policy checks, SSRF-safe dialer, and `SO_PEERCRED`-checked `proxy.sock`. |
+| `internal/proxyclient` | Stateless guest-side TCP-to-FUSE forwarder (`agbox-proxy` on `127.0.0.1:18080`). |
 | `internal/service` | Template unit (`agbox@.service`) for `systemd --user`, mode `0600` specs, env-file parsing, and `Controller` interface. |
-| `internal/cli` | Argument parsers, mode dispatch, and orchestration. `cli.Main` is the only export. Files: `cli.go`, `parse.go`, `usage.go`, `base.go`, `run.go`, `lifecycle.go`, `persist_modes.go`, `share_mode.go`, `service_mode.go`, `remote_mode.go`, `update_mode.go`, `completion_mode.go`. |
+| `internal/cli` | Argument parsers, mode dispatch, and orchestration. `cli.Main` is the only export. Files: `cli.go`, `parse.go`, `usage.go`, `base.go`, `run.go`, `lifecycle.go`, `persist_modes.go`, `share_mode.go`, `service_mode.go`, `remote_mode.go`, `proxy_mode.go`, `update_mode.go`, `completion_mode.go`. |
 | `install.sh` | Idempotent prerequisite check, static build, and atomic install (`--remote-only` skips KVM, FUSE, and `msb` checks). |
 | `AGBOX_ENV_RULES.md` | Default guest rules. `install.sh` and `agbox setup` install them into `$DATA_DIR/rules`. |
 | `test.sh` | End-to-end verification harness. |

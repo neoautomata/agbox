@@ -52,6 +52,12 @@ Modes:
   agbox remote [--allow-root] <serve|connect|policy> [...]
       Run a remote command daemon, pair a host approval broker with a sandbox, or manage policy files.
 
+  agbox review [--allow-root] [options] [<HOST:PORT>]
+      Review and approve HTTP/HTTPS proxy requests and remote commands in one terminal.
+
+  agbox proxy [--allow-root] policy <init|check|test> [...]
+      Create, validate, or dry-run HTTP/HTTPS proxy policy files.
+
   agbox run [options] [opencode|antigravity] [path[:opts]...]
       Restore a sandbox and mask VCS files and directories.
       Block local, private, multicast, and cloud metadata IPs by default.
@@ -68,6 +74,10 @@ Modes:
         --no-agent-cache     Skip cached agent binaries from $DATA_DIR/agents
         --remote             Require the remote FUSE bridge at /home/agent/.agbox-remote (default: enabled)
         --no-remote          Disable the remote FUSE bridge at /home/agent/.agbox-remote (not --remote-control)
+        --proxy              Enable the in-VM HTTP/HTTPS proxy (127.0.0.1:18080) on top of configured --net
+        --no-proxy           Disable the in-VM HTTP/HTTPS proxy
+        --proxy-policy PATH  Use PATH as the host proxy policy or unified policy file
+        --proxy-opt-in       Export AGBOX_PROXY_URL and CA trust without setting global HTTP_PROXY/HTTPS_PROXY
         --allow-root         Allow agbox to run as the root user
         --share PATH[:OPTS]  Share a host path with modifiers (ro,rw,mask,vcs,vcs-hooks,as=NAME)
         --share-hub          Mount an empty /workspace FUSE hub to add shares live

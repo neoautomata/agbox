@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -91,6 +92,7 @@ type Daemon struct {
 	activeCmdID      string
 	activeCancel     context.CancelFunc
 	activeCmdDone    chan struct{}
+	activeStdinCh    chan remoteproto.StreamChunkPayload
 	graceTimer       *time.Timer
 	doneCh           chan struct{}
 	doneOnce         sync.Once
@@ -530,6 +532,7 @@ func (d *Daemon) handleInitialPairing(ctx context.Context, tlsConn *tls.Conn, pe
 		MaxOutputBytes:    d.execCfg.MaxOutputBytes,
 		MaxStdinBytes:     d.execCfg.MaxStdinBytes,
 		MaxExecTimeoutSec: int(d.execCfg.ExecTimeout / time.Second),
+		Capabilities:      []string{remoteproto.CapabilityStreamExec},
 	}
 	rawHelloR, err := remoteproto.WriteFrame(tlsConn, remoteproto.FrameHello, helloR, remoteproto.PreAuthMaxFrameBytes)
 	if err != nil {
@@ -882,6 +885,11 @@ func (d *Daemon) servePairedLoop(connCtx context.Context, connCancel context.Can
 			if err := remoteproto.DecodeStrict(payload, &cp); err == nil {
 				d.cancelCommandByID(cp.ReqID)
 			}
+		case remoteproto.FrameExecStdin:
+			var chunk remoteproto.StreamChunkPayload
+			if err := remoteproto.DecodeStrict(payload, &chunk); err == nil {
+				d.feedActiveStdin(chunk)
+			}
 		case remoteproto.FrameExecReq:
 			var req remoteproto.ExecRequest
 			if err := remoteproto.DecodeStrict(payload, &req); err != nil {
@@ -928,9 +936,14 @@ func (d *Daemon) dispatchExec(connCtx context.Context, tlsConn *tls.Conn, mySeq 
 	}
 	cmdCtx, cancel := context.WithCancel(connCtx)
 	cmdDone := make(chan struct{})
+	var stdinCh chan remoteproto.StreamChunkPayload
+	if req.Stream {
+		stdinCh = make(chan remoteproto.StreamChunkPayload, 64)
+	}
 	d.activeCmdID = req.ReqID
 	d.activeCancel = cancel
 	d.activeCmdDone = cmdDone
+	d.activeStdinCh = stdinCh
 	d.cmdMu.Unlock()
 	d.sessMu.Unlock()
 
@@ -942,6 +955,7 @@ func (d *Daemon) dispatchExec(connCtx context.Context, tlsConn *tls.Conn, mySeq 
 				d.activeCmdID = ""
 				d.activeCancel = nil
 				d.activeCmdDone = nil
+				d.activeStdinCh = nil
 			}
 			d.cmdMu.Unlock()
 			close(cmdDone)
@@ -949,11 +963,56 @@ func (d *Daemon) dispatchExec(connCtx context.Context, tlsConn *tls.Conn, mySeq 
 		d.logOut("[agbox-remote-serve] Executing [%s]: %s\n",
 			remoteproto.SanitizeLine(req.ReqID),
 			remoteproto.FormatShellPreview(req.Executable, req.Args))
+		if req.Stream {
+			var outSeq uint64
+			var errSeq uint64
+			exitPayload := ExecuteCommandStream(cmdCtx, d.execCfg, req, stdinCh,
+				func(chunk []byte) error {
+					outSeq++
+					return d.writeActiveFrame(tlsConn, mySeq, remoteproto.FrameExecStdout, remoteproto.StreamChunkPayload{
+						ReqID:   req.ReqID,
+						Seq:     outSeq,
+						DataB64: base64.StdEncoding.EncodeToString(chunk),
+					})
+				},
+				func(chunk []byte) error {
+					errSeq++
+					return d.writeActiveFrame(tlsConn, mySeq, remoteproto.FrameExecStderr, remoteproto.StreamChunkPayload{
+						ReqID:   req.ReqID,
+						Seq:     errSeq,
+						DataB64: base64.StdEncoding.EncodeToString(chunk),
+					})
+				},
+			)
+			_ = d.writeActiveFrame(tlsConn, mySeq, remoteproto.FrameExecExit, exitPayload)
+			d.resetIdleTimer()
+			return
+		}
 		resp := ExecuteCommand(cmdCtx, d.execCfg, req)
 		// Ignore write error because the read loop handles disconnect and reconnect grace.
 		_ = d.writeActiveFrame(tlsConn, mySeq, remoteproto.FrameExecResp, resp)
 		d.resetIdleTimer()
 	}()
+}
+
+func (d *Daemon) feedActiveStdin(chunk remoteproto.StreamChunkPayload) {
+	d.cmdMu.Lock()
+	if d.activeCmdID != chunk.ReqID || d.activeStdinCh == nil {
+		d.cmdMu.Unlock()
+		return
+	}
+	ch := d.activeStdinCh
+	cancel := d.activeCancel
+	d.cmdMu.Unlock()
+
+	select {
+	case ch <- chunk:
+	default:
+		// Non-blocking fail-closed if stdin queue overflows so servePairedLoop never stalls.
+		if cancel != nil {
+			cancel()
+		}
+	}
 }
 
 // snapshotActiveCommandLocked captures the active command cancel handle and done channel.

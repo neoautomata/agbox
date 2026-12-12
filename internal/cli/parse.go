@@ -376,6 +376,10 @@ type runOpts struct {
 	NoAgentCache    bool
 	Remote          bool
 	NoRemote        bool
+	Proxy           bool
+	NoProxy         bool
+	ProxyPolicy     string
+	ProxyOptIn      bool
 	Supervised      bool
 }
 
@@ -540,6 +544,13 @@ func parseRunArgs(args []string, defaultMask config.MaskMode, pathExists func(st
 			continue
 		}
 
+		if val, ok, err := consumeFlagValue(args, &i, "--proxy-policy"); ok {
+			if err != nil || strings.TrimSpace(val) == "" {
+				return runOpts{}, errors.New("--proxy-policy requires a file path")
+			}
+			opts.ProxyPolicy = strings.TrimSpace(val)
+			continue
+		}
 		switch arg {
 		case "opencode", "antigravity":
 			if opts.Agent == "" && (len(opts.Paths) == 0 || !pathExists(arg)) {
@@ -599,6 +610,12 @@ func parseRunArgs(args []string, defaultMask config.MaskMode, pathExists func(st
 			opts.Remote = true
 		case "--no-remote":
 			opts.NoRemote = true
+		case "--proxy":
+			opts.Proxy = true
+		case "--no-proxy":
+			opts.NoProxy = true
+		case "--proxy-opt-in":
+			opts.ProxyOptIn = true
 		default:
 			if strings.HasPrefix(arg, "-") {
 				return runOpts{}, fmt.Errorf("unknown run option: %s ('agbox run --help')", arg)
@@ -627,6 +644,21 @@ func parseRunArgs(args []string, defaultMask config.MaskMode, pathExists func(st
 	}
 	if opts.Remote && opts.NoRemote {
 		return runOpts{}, errors.New("conflicting options: cannot combine --remote and --no-remote")
+	}
+	if opts.Proxy && opts.NoProxy {
+		return runOpts{}, errors.New("conflicting options: cannot combine --proxy and --no-proxy")
+	}
+	if msb.HasNetProxySpec(opts.NetSpecs) {
+		if opts.NoProxy {
+			return runOpts{}, errors.New("conflicting options: cannot combine --net proxy and --no-proxy")
+		}
+		opts.Proxy = true
+	}
+	if opts.ProxyPolicy != "" && opts.NoProxy {
+		return runOpts{}, errors.New("conflicting options: cannot combine --proxy-policy and --no-proxy")
+	}
+	if opts.ProxyOptIn && opts.NoProxy {
+		return runOpts{}, errors.New("conflicting options: cannot combine --proxy-opt-in and --no-proxy")
 	}
 	opts.LockAccess = sawRO || sawRW
 	opts.LockVCS = sawMaskVCS || sawVCS || sawVCSHooks

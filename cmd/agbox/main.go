@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 
 	"agbox/internal/cli"
+	"agbox/internal/proxybridge"
+	"agbox/internal/proxyclient"
 	"agbox/internal/remotebridge"
 	"agbox/internal/remoteclient"
 	"agbox/internal/vcsfuse"
@@ -23,12 +25,21 @@ func runWithRemote(args []string, filterMain, bridgeMain, guestClientMain, cliMa
 	if filepath.Base(args[0]) == remotebridge.GuestClientName {
 		return guestClientMain(args[1:])
 	}
+	if filepath.Base(args[0]) == proxybridge.GuestClientName {
+		return proxyclient.RunMain(args[1:])
+	}
 	if len(args) > 1 && args[1] == remotebridge.GuestSubcommandName {
 		return guestClientMain(args[2:])
+	}
+	if len(args) > 1 && args[1] == proxybridge.GuestSubcommandName {
+		return proxyclient.RunMain(args[2:])
 	}
 	if len(args) > 1 && args[1] == vcsfuse.SubcommandName {
 		if len(args) > 2 && args[2] == "-bridge" {
 			return bridgeMain(args[2:])
+		}
+		if len(args) > 2 && args[2] == "-proxy" {
+			return proxybridge.RunMain(args[3:])
 		}
 		return filterMain(args[2:])
 	}

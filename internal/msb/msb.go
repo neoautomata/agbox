@@ -115,6 +115,7 @@ func buildNetArgs(noNet bool, specs []string) ([]string, error) {
 	}
 
 	sawNone := false
+	sawProxy := false
 	sawNonNone := false
 	allowAll := false
 	hasRestrictiveProfile := false
@@ -147,6 +148,8 @@ func buildNetArgs(noNet bool, specs []string) ([]string, error) {
 			userAllows = appendUnique(userAllows, "allow@public")
 		case "none", "deny":
 			sawNone = true
+		case "proxy":
+			sawProxy = true
 		case "private":
 			sawNonNone = true
 			hasRestrictiveProfile = true
@@ -166,7 +169,7 @@ func buildNetArgs(noNet bool, specs []string) ([]string, error) {
 		default:
 			sawNonNone = true
 			if !strings.Contains(s, "@") {
-				return nil, fmt.Errorf("unsupported --net value %q (use: public, none, private, host, all, or a rule like 'allow@example.com:tcp:443')", rawSpec)
+				return nil, fmt.Errorf("unsupported --net value %q (use: public, none, proxy, private, host, all, or a rule like 'allow@example.com:tcp:443')", rawSpec)
 			}
 			for _, tok := range strings.Split(s, ",") {
 				trimmed := strings.TrimSpace(tok)
@@ -238,6 +241,12 @@ func buildNetArgs(noNet bool, specs []string) ([]string, error) {
 		}
 	}
 
+	if sawProxy {
+		if sawNonNone || sawNone {
+			return nil, errors.New("conflicting network options: cannot combine --net proxy with other network rules")
+		}
+		return []string{"--no-net"}, nil
+	}
 	if sawNone {
 		if sawNonNone {
 			return nil, errors.New("conflicting network options: cannot combine --net none with other network rules")
@@ -1077,6 +1086,11 @@ func BuildRestoreArgs(opts RestoreOpts) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	// When --net proxy is combined with --serve published ports, use --net-default deny
+	// so loopback ingress works while all direct outbound egress stays blocked.
+	if HasNetProxySpec(opts.NetSpecs) && len(ingressRules) > 0 && len(netArgs) == 1 && netArgs[0] == "--no-net" {
+		netArgs = []string{"--net-default", "deny"}
+	}
 	args = append(args, netArgs...)
 	if len(netArgs) >= 2 && netArgs[0] == "--net-default" && netArgs[1] == "deny" {
 		for _, rule := range ingressRules {
@@ -1086,6 +1100,16 @@ func BuildRestoreArgs(opts RestoreOpts) ([]string, error) {
 		}
 	}
 	return args, nil
+}
+
+// HasNetProxySpec reports whether specs contains the --net proxy profile.
+func HasNetProxySpec(specs []string) bool {
+	for _, s := range specs {
+		if strings.TrimSpace(s) == "proxy" {
+			return true
+		}
+	}
+	return false
 }
 
 func hasNetRule(args []string, rule string) bool {

@@ -237,6 +237,22 @@ func (b *Bridge) serveBrokerStream(sess *brokerSession) {
 			if msg.SlotID != "" && msg.Response != nil {
 				b.CompleteSlot(msg.SlotID, *msg.Response)
 			}
+		case "stream_start":
+			if msg.SlotID != "" {
+				b.StartStreamSlot(msg.SlotID)
+			}
+		case "stream_stdout":
+			if msg.SlotID != "" && msg.Chunk != nil {
+				b.PushStreamChunk(msg.SlotID, false, *msg.Chunk)
+			}
+		case "stream_stderr":
+			if msg.SlotID != "" && msg.Chunk != nil {
+				b.PushStreamChunk(msg.SlotID, true, *msg.Chunk)
+			}
+		case "stream_exit":
+			if msg.SlotID != "" && msg.Exit != nil {
+				b.FinishStreamSlot(msg.SlotID, *msg.Exit)
+			}
 		case "update_status":
 			b.mu.Lock()
 			if b.broker == sess {

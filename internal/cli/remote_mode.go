@@ -430,7 +430,9 @@ type remoteConnectOpts struct {
 	SandboxName         string
 	PolicyPath          string
 	NoPolicy            bool
+	NoProxy             bool
 	OutputReview        bool
+	ResponseReview      bool
 	ExtraRedactPatterns []string
 	MaxOutputBytes      int
 	AskTimeout          time.Duration
@@ -535,8 +537,12 @@ func parseRemoteConnectArgs(args []string) (remoteConnectOpts, error) {
 			return remoteConnectOpts{}, errHelp
 		case "--no-policy":
 			opts.NoPolicy = true
+		case "--no-proxy":
+			opts.NoProxy = true
 		case "--output-review":
 			opts.OutputReview = true
+		case "--response-review":
+			opts.ResponseReview = true
 		case "--allow-root":
 			opts.AllowRoot = true
 		default:
@@ -589,7 +595,9 @@ func (a *appRuntime) remoteConnect(ctx context.Context, args []string) error {
 		DataDir:             a.Env.DataDir,
 		PolicyPath:          opts.PolicyPath,
 		NoPolicy:            opts.NoPolicy,
+		NoProxy:             opts.NoProxy,
 		OutputReview:        opts.OutputReview,
+		ResponseReview:      opts.ResponseReview,
 		ExtraRedactPatterns: opts.ExtraRedactPatterns,
 		MaxOutputBytes:      opts.MaxOutputBytes,
 		AskTimeout:          opts.AskTimeout,

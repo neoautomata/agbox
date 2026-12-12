@@ -31,6 +31,7 @@ import (
 	"agbox/internal/config"
 	"agbox/internal/mounttab"
 	"agbox/internal/msb"
+	"agbox/internal/proxybridge"
 	"agbox/internal/remotebridge"
 	"agbox/internal/service"
 	"agbox/internal/vcsfuse"
@@ -141,6 +142,7 @@ type appRuntime struct {
 	StartFilter          func(srcDir, mntDir, pidFile string, dieWithParent bool) (int, error)
 	StartHub             func(mntDir, sockPath, pidFile string, initial []vcsfuse.HubShareConfig, dieWithParent bool) (int, error)
 	StartRemoteBridge    func(mntDir, sockPath, pidFile string, dieWithParent bool) (int, error)
+	StartProxyBridge     func(mntDir, sockPath, policyPath, netMode string) (int, error)
 	WaitServeUI          func(ctx context.Context, port int, sandbox string) bool
 	ProbeServeUI         func(ctx context.Context, port int) bool
 	serveProbeClient     *http.Client
@@ -219,6 +221,13 @@ func newApp() (*appRuntime, error) {
 	}
 	app.StartRemoteBridge = func(mntDir, sockPath, pidFile string, dieWithParent bool) (int, error) {
 		return remotebridge.StartSubprocess(app.ExePath, mntDir, sockPath, pidFile, dieWithParent)
+	}
+	app.StartProxyBridge = func(mntDir, sockPath, policyPath, netMode string) (int, error) {
+		info, err := proxybridge.StartDaemon(mntDir, sockPath, policyPath, netMode)
+		if err != nil {
+			return 0, err
+		}
+		return info.PID, nil
 	}
 	app.serveProbeClient = newServeProbeClient()
 	app.WaitServeUI = app.defaultWaitServeUI
@@ -673,6 +682,18 @@ func (a *appRuntime) dispatchParsed(ctx context.Context, globalOpts globalOpts) 
 			a.out(remoteUsageText())
 			return 0
 		}
+	case "review":
+		err = a.reviewMode(ctx, rest)
+		if errors.Is(err, errHelp) {
+			a.out(reviewUsageText())
+			return 0
+		}
+	case "proxy":
+		err = a.proxyMode(rest)
+		if errors.Is(err, errHelp) {
+			a.out(proxyUsageText())
+			return 0
+		}
 	case "run":
 		err = a.run(ctx, rest)
 		if errors.Is(err, errHelp) {
@@ -748,7 +769,7 @@ func Main(args []string) int {
 		return 1
 	}
 	sigs := []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP}
-	if globalOpts.Mode == "remote" {
+	if globalOpts.Mode == "remote" || globalOpts.Mode == "review" {
 		sigs = []os.Signal{syscall.SIGTERM, syscall.SIGHUP}
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), sigs...)

@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"agbox/internal/config"
+	"agbox/internal/proxybridge"
+	"agbox/internal/proxypolicy"
 	"agbox/internal/remotebridge"
 	"agbox/internal/remotepolicy"
 	"agbox/internal/remoteproto"
@@ -31,24 +33,29 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// SandboxCandidate describes one running sandbox with a remote.sock bridge.
+// SandboxCandidate describes one running sandbox with a remote.sock and/or proxy.sock bridge.
 type SandboxCandidate struct {
-	Name      string
-	SockPath  string
-	Ephemeral bool
-	NoRemote  bool
-	HasBridge bool
-	IsRunning bool
+	Name           string
+	SockPath       string
+	ProxySockPath  string
+	Ephemeral      bool
+	NoRemote       bool
+	HasBridge      bool
+	HasProxyBridge bool
+	IsRunning      bool
 }
 
-// Config configures the host interactive broker (agbox remote connect).
+// Config configures the host interactive broker (agbox review / agbox remote connect).
 type Config struct {
 	RemoteAddr          string
 	SandboxName         string
 	DataDir             string
 	PolicyPath          string
 	NoPolicy            bool
+	NoProxy             bool
+	NoRemote            bool
 	OutputReview        bool
+	ResponseReview      bool
 	ExtraRedactPatterns []string
 	MaxOutputBytes      int
 	AskTimeout          time.Duration
@@ -117,25 +124,36 @@ type Broker struct {
 	reqCounter  atomic.Uint64
 
 	// Sandbox bridge attachment state.
-	sbMu         sync.Mutex
-	activeSB     string
-	activeSBEph  bool
-	bridgeConn   *net.UnixConn
-	bridgeWrite  sync.Mutex
-	targetSB     string
-	pinnedTarget bool
-	needSBSelect bool
-	switchSeq    uint64
-	switchReqCh  chan switchRequest
+	sbMu          sync.Mutex
+	activeSB      string
+	activeSBEph   bool
+	bridgeConn    *net.UnixConn
+	bridgeWrite   sync.Mutex
+	proxyConn     *net.UnixConn
+	proxyWrite    sync.Mutex
+	activeProxySB string
+	proxyStatus   remoteproto.ProxyStatus
+	targetSB      string
+	pinnedTarget  bool
+	needSBSelect  bool
+	switchSeq     uint64
+	switchReqCh   chan switchRequest
 
 	// Single-owner TTY actor state.
-	queueMu       sync.Mutex
-	queue         []*queuedRequest
-	activeItem    *queuedRequest
-	activeExecID  string
-	activeExecCnl context.CancelFunc
-	sessionGrants []remotepolicy.SessionGrant
-	outputReview  bool
+	queueMu        sync.Mutex
+	queue          []*queuedRequest
+	proxyQueue     []*proxyQueueItem
+	activeItem     *queuedRequest
+	activeExecID   string
+	activeExecCnl  context.CancelFunc
+	sessionGrants  []remotepolicy.SessionGrant
+	proxySessions  []proxypolicy.SessionRule
+	outputReview   bool
+	responseReview bool
+
+	// Active streaming remote command state.
+	streamMu     sync.Mutex
+	activeStream *activeStreamJob
 
 	wakeR          int
 	wakeW          int
@@ -215,11 +233,14 @@ func New(cfg Config) (*Broker, error) {
 		cliRedactRules = append(cliRedactRules, re)
 	}
 
-	// Resolve default policy path ($DATA_DIR/remote-policy.json) when the caller omits --policy and --no-policy.
+	// Resolve default policy path ($DATA_DIR/policy.json or $DATA_DIR/remote-policy.json) when omitted.
 	policyPath := cfg.PolicyPath
 	if policyPath == "" && !cfg.NoPolicy && cfg.DataDir != "" {
+		unifiedPath := filepath.Join(cfg.DataDir, "policy.json")
 		defPath := filepath.Join(cfg.DataDir, "remote-policy.json")
-		if _, err := os.Lstat(defPath); err == nil {
+		if _, err := os.Lstat(unifiedPath); err == nil {
+			policyPath = unifiedPath
+		} else if _, err := os.Lstat(defPath); err == nil {
 			policyPath = defPath
 		}
 	}
@@ -259,18 +280,19 @@ func New(cfg Config) (*Broker, error) {
 		respWaiters:    make(map[string]chan remoteproto.ExecResponse),
 		switchReqCh:    make(chan switchRequest, 1),
 		outputReview:   cfg.OutputReview,
+		responseReview: cfg.ResponseReview || cfg.OutputReview,
 		targetSB:       targetSB,
 		pinnedTarget:   targetSB != "",
 		wakeR:          -1,
 		wakeW:          -1,
 	}
 
-	// Pre-pairing fail-fast check: if --sandbox is running with --no-remote, fail before pairing.
-	if b.targetSB != "" {
+	// Pre-pairing fail-fast check: if --sandbox is running with --no-remote and remote pairing is requested, fail before pairing.
+	if b.targetSB != "" && cfg.RemoteAddr != "" && !cfg.NoRemote {
 		cands, err := b.listSandboxes()
 		if err == nil {
 			for _, c := range cands {
-				if c.Name == b.targetSB && c.IsRunning && c.NoRemote {
+				if c.Name == b.targetSB && c.IsRunning && c.NoRemote && !c.HasProxyBridge {
 					return nil, fmt.Errorf("sandbox %s uses --no-remote. Restart it without --no-remote", c.Name)
 				}
 			}
@@ -334,14 +356,23 @@ func DiscoverSandboxes(dataDir string) ([]SandboxCandidate, error) {
 				hasBridge = true
 			}
 		}
+		proxySockPath := filepath.Join(dirPath, "proxy.sock")
+		hasProxyBridge := false
+		if meta.ProxyBridge {
+			if _, pErr := proxybridge.QueryStatus(proxySockPath); pErr == nil {
+				hasProxyBridge = true
+			}
+		}
 		isDetached := isRegularNoFollow(filepath.Join(dirPath, "detached"))
 		out = append(out, SandboxCandidate{
-			Name:      meta.Sandbox,
-			SockPath:  sockPath,
-			Ephemeral: strings.HasPrefix(meta.Sandbox, config.RunPrefix+"-"),
-			NoRemote:  !meta.RemoteBridge,
-			HasBridge: hasBridge,
-			IsRunning: hasBridge || isPIDAlive(meta.OwnerPID) || isDetached,
+			Name:           meta.Sandbox,
+			SockPath:       sockPath,
+			ProxySockPath:  proxySockPath,
+			Ephemeral:      strings.HasPrefix(meta.Sandbox, config.RunPrefix+"-"),
+			NoRemote:       !meta.RemoteBridge,
+			HasBridge:      hasBridge,
+			HasProxyBridge: hasProxyBridge,
+			IsRunning:      hasBridge || hasProxyBridge || isPIDAlive(meta.OwnerPID) || isDetached,
 		})
 	}
 	slices.SortFunc(out, func(a, b SandboxCandidate) int {
@@ -434,18 +465,23 @@ func (b *Broker) Run(ctx context.Context) error {
 		b.outf("[agbox-remote] Audit log: %s\n", b.audit.Path())
 	}
 
-	pairCtx, stopPairSig := signal.NotifyContext(ctx, syscall.SIGINT)
-	err = b.pairRemote(pairCtx)
-	stopPairSig()
-	if err != nil {
-		return err
+	if b.cfg.RemoteAddr != "" && !b.cfg.NoRemote {
+		pairCtx, stopPairSig := signal.NotifyContext(ctx, syscall.SIGINT)
+		err = b.pairRemote(pairCtx)
+		stopPairSig()
+		if err != nil {
+			return err
+		}
+		defer b.sendByeAndClose()
+	} else {
+		b.outln("[agbox-review] Running in proxy review mode (press [n] when idle to connect a remote daemon).")
 	}
-	defer b.sendByeAndClose()
+	defer b.detachProxyBridge()
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	// Broker manages SIGINT directly so single Ctrl-C cancels only the active remote command.
+	// Broker manages SIGINT directly so single Ctrl-C cancels only the active foreground remote command.
 	b.sigCh = make(chan os.Signal, 4)
 	signal.Notify(b.sigCh, syscall.SIGINT)
 	defer signal.Stop(b.sigCh)
@@ -475,8 +511,10 @@ func (b *Broker) Run(ctx context.Context) error {
 	// Background 1 s policy hot-reloader.
 	go b.policyWatchLoop(runCtx)
 
-	// Background remote reader + automatic reconnect loop.
-	go b.remoteSupervisorLoop(runCtx, cancelRun)
+	// Background remote reader + automatic reconnect loop when paired.
+	if b.cfg.RemoteAddr != "" && !b.cfg.NoRemote {
+		go b.remoteSupervisorLoop(runCtx, cancelRun)
+	}
 
 	// Background sandbox bridge attach/re-attach supervisor.
 	go b.sandboxAttachLoop(runCtx)
@@ -530,8 +568,9 @@ func (b *Broker) pairRemote(ctx context.Context) error {
 	}
 
 	helloH := remoteproto.HelloPayload{
-		ProtoVer: remoteproto.ProtocolVersion,
-		Role:     "host",
+		ProtoVer:     remoteproto.ProtocolVersion,
+		Role:         "host",
+		Capabilities: []string{remoteproto.CapabilityStreamExec},
 	}
 	rawHelloH, err := remoteproto.WriteFrame(tlsConn, remoteproto.FrameHello, helloH, remoteproto.PreAuthMaxFrameBytes)
 	if err != nil {
@@ -810,6 +849,21 @@ func (b *Broker) readRemoteUntilDrop(ctx context.Context, conn *tls.Conn) bool {
 			if err := remoteproto.DecodeStrict(payload, &resp); err == nil {
 				b.deliverResp(resp)
 			}
+		case remoteproto.FrameExecStdout:
+			var chunk remoteproto.StreamChunkPayload
+			if err := remoteproto.DecodeStrict(payload, &chunk); err == nil {
+				b.handleRemoteStreamChunk(false, chunk)
+			}
+		case remoteproto.FrameExecStderr:
+			var chunk remoteproto.StreamChunkPayload
+			if err := remoteproto.DecodeStrict(payload, &chunk); err == nil {
+				b.handleRemoteStreamChunk(true, chunk)
+			}
+		case remoteproto.FrameExecExit:
+			var ep remoteproto.ExecExitPayload
+			if err := remoteproto.DecodeStrict(payload, &ep); err == nil {
+				b.handleRemoteStreamExit(ep)
+			}
 		case remoteproto.FrameBye:
 			b.remoteMu.Lock()
 			if b.remoteConn == conn {
@@ -953,7 +1007,7 @@ func (b *Broker) sandboxAttachLoop(ctx context.Context) {
 
 		var ready []SandboxCandidate
 		for _, c := range cands {
-			if c.HasBridge {
+			if b.candidateEligible(c) {
 				ready = append(ready, c)
 			}
 		}
@@ -1032,6 +1086,34 @@ func (b *Broker) sandboxAttachLoop(ctx context.Context) {
 			remoteproto.SanitizeLine(b.remoteHello.Host))
 		b.remoteMu.Unlock()
 
+		// Attach proxy.sock when available and not disabled.
+		if chosen.HasProxyBridge && !b.cfg.NoProxy {
+			b.attachProxyBridge(ctx, chosen.Name, chosen.ProxySockPath)
+		}
+
+		// Proxy-only sandbox or --no-remote: stay attached to proxy.sock until disconnect or switch.
+		if !chosen.HasBridge || b.cfg.NoRemote {
+			b.sbMu.Lock()
+			if b.switchSeq == mySeq {
+				b.activeSB = chosen.Name
+				b.activeSBEph = chosen.Ephemeral
+				b.needSBSelect = false
+			}
+			b.sbMu.Unlock()
+			b.waitProxyOnlySession(ctx, chosen.Name, mySeq)
+			b.detachProxyBridge()
+			b.sbMu.Lock()
+			if b.activeSB == chosen.Name && b.bridgeConn == nil {
+				b.activeSB = ""
+				if !b.pinnedTarget && b.activeSBEph && b.targetSB == chosen.Name && b.switchSeq == mySeq {
+					b.targetSB = ""
+				}
+				b.activeSBEph = false
+			}
+			b.sbMu.Unlock()
+			continue
+		}
+
 		conn, err := remotebridge.DialAttach(chosen.SockPath, b.cfg.RemoteAddr, remoteID, b.reloader.Path())
 		if err != nil {
 			b.queueLog(fmt.Sprintf("[agbox-remote] Could not attach to %s (%v). Retrying...", chosen.Name, err))
@@ -1065,6 +1147,7 @@ func (b *Broker) sandboxAttachLoop(ctx context.Context) {
 		b.signalWake()
 
 		b.readBridgeLoop(ctx, conn, chosen.Name, mySeq)
+		b.detachProxyBridge()
 
 		// Cancel any active or queued requests belonging to the disconnected sandbox.
 		b.cancelSandboxRequests(chosen.Name)
@@ -1138,9 +1221,68 @@ func (b *Broker) readBridgeLoop(ctx context.Context, conn *net.UnixConn, sandbox
 		case "cancel":
 			if msg.SlotID != "" {
 				b.cancelGuestSlot(sandboxName, msg.SlotID)
+				b.cancelActiveStreamBySlot(msg.SlotID)
+			}
+		case "stream_stdin":
+			if msg.SlotID != "" && msg.Chunk != nil {
+				b.handleBridgeStreamStdin(msg.SlotID, *msg.Chunk)
 			}
 		}
 	}
+}
+
+func (b *Broker) candidateEligible(c SandboxCandidate) bool {
+	if !b.cfg.NoProxy && c.HasProxyBridge {
+		return true
+	}
+	if !b.cfg.NoRemote && c.HasBridge {
+		return true
+	}
+	return false
+}
+
+func (b *Broker) waitProxyOnlySession(ctx context.Context, sbName string, mySeq uint64) {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case sw := <-b.switchReqCh:
+			if sw.seq > mySeq {
+				b.sbMu.Lock()
+				if b.switchSeq < sw.seq {
+					b.targetSB = sw.name
+					b.pinnedTarget = false
+					b.needSBSelect = false
+					b.switchSeq = sw.seq
+				}
+				b.sbMu.Unlock()
+				return
+			}
+		case <-ticker.C:
+			b.sbMu.Lock()
+			connected := b.proxyConn != nil && b.activeProxySB == sbName
+			b.sbMu.Unlock()
+			if !connected {
+				return
+			}
+		}
+	}
+}
+
+func (b *Broker) writeBridgeMessage(msg remoteproto.BridgeMessage) error {
+	b.sbMu.Lock()
+	conn := b.bridgeConn
+	b.sbMu.Unlock()
+	if conn == nil {
+		return net.ErrClosed
+	}
+	b.bridgeWrite.Lock()
+	defer b.bridgeWrite.Unlock()
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := remoteproto.WriteFrame(conn, "bridge", msg, remoteproto.PostAuthMaxFrameBytes)
+	return err
 }
 
 func (b *Broker) sendBridgeResp(sandbox, slotID string, resp remoteproto.ExecResponse) {
@@ -1335,6 +1477,12 @@ func (b *Broker) ttyActorLoop(ctx context.Context, cancelRun context.CancelFunc)
 			printedIdle = false
 		}
 
+		if pItem, _ := b.popPriorityProxyItem(); pItem != nil {
+			printedIdle = false
+			b.processProxyItem(ctx, pItem)
+			continue
+		}
+
 		item, queuedRest := b.popNextRequest()
 		if item != nil {
 			printedIdle = false
@@ -1342,6 +1490,12 @@ func (b *Broker) ttyActorLoop(ctx context.Context, cancelRun context.CancelFunc)
 			b.queueMu.Lock()
 			b.activeItem = nil
 			b.queueMu.Unlock()
+			continue
+		}
+
+		if pAsk, _ := b.popProxyAskItem(); pAsk != nil {
+			printedIdle = false
+			b.processProxyItem(ctx, pAsk)
 			continue
 		}
 
@@ -1375,18 +1529,23 @@ func (b *Broker) ttyActorLoop(ctx context.Context, cancelRun context.CancelFunc)
 			b.handleSwitchSandboxPrompt(ctx)
 		case "t":
 			b.outputReview = !b.outputReview
+			b.responseReview = b.outputReview
 			state := "OFF"
 			if b.outputReview {
 				state = "ON"
 			}
-			b.outf("[agbox-remote] Per-run output review is now %s.\n", state)
+			b.outf("[agbox-remote] Per-run output and response review is now %s.\n", state)
 		case "c":
 			b.handleSessionGrantsPrompt(ctx)
+		case "k":
+			b.handleCancelStreamPrompt(ctx)
+		case "n":
+			b.handleConnectRemotePrompt(ctx, ctx, cancelRun)
 		case "q":
 			cancelRun()
 			return nil
 		default:
-			b.outln("[agbox-remote] Idle keys: [w] switch sandbox, [t] toggle output review, [c] session approvals, [q] quit")
+			b.outln("[agbox-remote] Idle keys: [w] switch sandbox, [n] connect/disconnect remote, [t] toggle review, [c] session rules, [k] cancel stream, [q] quit")
 		}
 	}
 	b.flushLogs(printedIdle)
@@ -1401,7 +1560,7 @@ func (b *Broker) handleAutoSelectSandboxPrompt(ctx context.Context) bool {
 	}
 	var ready []SandboxCandidate
 	for _, c := range cands {
-		if c.HasBridge {
+		if b.candidateEligible(c) {
 			ready = append(ready, c)
 		}
 	}
@@ -1410,7 +1569,7 @@ func (b *Broker) handleAutoSelectSandboxPrompt(ctx context.Context) bool {
 	}
 	b.outln("\nAvailable sandboxes:")
 	for i, c := range ready {
-		b.outf("  [%d] %s\n", i+1, c.Name)
+		b.outf("  [%d] %s %s\n", i+1, c.Name, formatCandidateCaps(c))
 	}
 	b.outf("Select sandbox [1..%d] or [q]uit: ", len(ready))
 	line, err := b.readLinePoll(ctx)
@@ -1432,6 +1591,20 @@ func (b *Broker) handleAutoSelectSandboxPrompt(ctx context.Context) bool {
 	return false
 }
 
+func formatCandidateCaps(c SandboxCandidate) string {
+	var caps []string
+	if c.HasProxyBridge {
+		caps = append(caps, "proxy")
+	}
+	if c.HasBridge {
+		caps = append(caps, "remote")
+	}
+	if len(caps) == 0 {
+		return ""
+	}
+	return "(" + strings.Join(caps, ", ") + ")"
+}
+
 func (b *Broker) printIdlePrompt() {
 	b.sbMu.Lock()
 	sb := b.activeSB
@@ -1443,8 +1616,14 @@ func (b *Broker) printIdlePrompt() {
 	if b.outputReview {
 		rev = "ON"
 	}
-	b.outf("\n[agbox-remote] Idle (sandbox=%s, output-review=%s, session-grants=%d) | [w] switch  [t] review  [c] grants  [q] quit: ",
-		sb, rev, len(b.sessionGrants))
+	streamInfo := ""
+	b.streamMu.Lock()
+	if b.activeStream != nil {
+		streamInfo = fmt.Sprintf(", streaming=%s", b.activeStream.reqID)
+	}
+	b.streamMu.Unlock()
+	b.outf("\n[agbox-remote] Idle (sandbox=%s, output-review=%s, session-grants=%d, proxy-rules=%d%s) | [w] switch  [n] remote  [t] review  [c] rules  [k] cancel-stream  [q] quit: ",
+		sb, rev, len(b.sessionGrants), len(b.proxySessions), streamInfo)
 }
 
 func (b *Broker) handleSwitchSandboxPrompt(ctx context.Context) {
@@ -1455,7 +1634,7 @@ func (b *Broker) handleSwitchSandboxPrompt(ctx context.Context) {
 	}
 	var ready []SandboxCandidate
 	for _, c := range cands {
-		if c.HasBridge {
+		if b.candidateEligible(c) {
 			ready = append(ready, c)
 		}
 	}
@@ -1465,7 +1644,7 @@ func (b *Broker) handleSwitchSandboxPrompt(ctx context.Context) {
 	}
 	b.outln("Available sandboxes:")
 	for i, c := range ready {
-		b.outf("  [%d] %s\n", i+1, c.Name)
+		b.outf("  [%d] %s %s\n", i+1, c.Name, formatCandidateCaps(c))
 	}
 	b.out("Select sandbox [1..N] or Enter to cancel: ")
 	line, err := b.readLinePoll(ctx)
@@ -1482,14 +1661,23 @@ func (b *Broker) handleSwitchSandboxPrompt(ctx context.Context) {
 }
 
 func (b *Broker) handleSessionGrantsPrompt(ctx context.Context) {
-	if len(b.sessionGrants) == 0 {
+	if len(b.sessionGrants) == 0 && len(b.proxySessions) == 0 {
 		b.outln("[agbox-remote] No active exact-match session approvals.")
 		return
 	}
-	b.outln("Active exact-match session approvals:")
-	for i, g := range b.sessionGrants {
-		b.outf("  [%d] %s (cwd=%s, review=%v)\n",
-			i+1, remoteproto.FormatShellPreview(g.Executable, g.Args), remoteproto.SanitizeLine(g.CWD), g.OutputReview)
+	if len(b.sessionGrants) > 0 {
+		b.outln("Active command session approvals:")
+		for i, g := range b.sessionGrants {
+			b.outf("  [%d] %s (cwd=%s, review=%v)\n",
+				i+1, remoteproto.FormatShellPreview(g.Executable, g.Args), remoteproto.SanitizeLine(g.CWD), g.OutputReview)
+		}
+	}
+	if len(b.proxySessions) > 0 {
+		b.outln("Active proxy session rules:")
+		for i, sr := range b.proxySessions {
+			b.outf("  [%d] %s %s %s:%d %s\n",
+				i+1, sr.Action, sr.Method, remoteproto.SanitizeLine(sr.Host), sr.Port, remoteproto.SanitizeLine(sr.PathPrefix))
+		}
 	}
 	b.out("Clear all session approvals? [y/N]: ")
 	line, err := b.readLinePoll(ctx)
@@ -1498,7 +1686,12 @@ func (b *Broker) handleSessionGrantsPrompt(ctx context.Context) {
 	}
 	if strings.ToLower(strings.TrimSpace(line)) == "y" {
 		b.sessionGrants = nil
-		b.outln("[agbox-remote] Cleared all session approvals.")
+		b.proxySessions = nil
+		_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+			Op:          "session_rule",
+			SessionRule: &remoteproto.ProxySessionRulePayload{Action: "clear"},
+		})
+		b.outln("[agbox-remote] Cleared all session rules.")
 	}
 }
 
@@ -1606,9 +1799,16 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 	needOutputReview := b.outputReview || dec.OutputReview
 	opEvent := "policy_allow"
 	edited := false
+	useStream := dec.Stream && !needOutputReview
+
+	if item.req.Stream && needOutputReview {
+		b.outf("[agbox-remote] DENIED [%s]: streaming cannot be combined with output review.\n", item.sandbox)
+		b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, "streaming cannot be combined with output review"))
+		return
+	}
 
 	if dec.Action == remotepolicy.ActionAsk {
-		approved, reviewOut, note, wasEdited, addSession := b.runPhase1Prompt(ctx, item, queuedRest, helloR, dec, &staged, &stdinBytes, needOutputReview, pol)
+		approved, reviewOut, streamApproved, note, wasEdited, addSession := b.runPhase1Prompt(ctx, item, queuedRest, helloR, dec, &staged, &stdinBytes, needOutputReview, pol)
 		edited = wasEdited
 		if !approved {
 			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, note))
@@ -1621,6 +1821,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 			})
 			return
 		}
+		useStream = streamApproved && !reviewOut
 
 		// Re-check policy after Phase 1 interactive wait to block TOCTOU bypasses.
 		relAfter := b.reloader.CheckReload()
@@ -1685,12 +1886,17 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 		}
 		if reEval.OutputReview {
 			reviewOut = true
+			useStream = false
+		}
+		if item.req.Stream && reviewOut {
+			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, "streaming cannot be combined with output review"))
+			return
 		}
 		pol = polAfter
 
 		needOutputReview = reviewOut
 		opEvent = "phase1_approve"
-		if addSession {
+		if addSession && !useStream {
 			effCWD := staged.CWD
 			if effCWD == "" {
 				effCWD = helloR.DefaultCWD
@@ -1707,6 +1913,11 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 	} else {
 		b.outf("[agbox-remote] AUTO-ALLOW [%s]: %s (%s)\n",
 			item.sandbox, remoteproto.FormatShellPreview(staged.Executable, staged.Args), dec.Reason)
+	}
+
+	if useStream {
+		b.startStreamingExec(ctx, item, staged, pol, remoteID, dec)
+		return
 	}
 
 	// Execute on remote daemon with live status and single Ctrl-C cancellation.
@@ -1921,7 +2132,7 @@ func (b *Broker) runPhase1Prompt(
 	stdinBytes *[]byte,
 	needOutputReview bool,
 	pol *remotepolicy.Policy,
-) (approved bool, reviewOut bool, denyNote string, edited bool, addSession bool) {
+) (approved bool, reviewOut bool, streamApproved bool, denyNote string, edited bool, addSession bool) {
 	// Flush unread terminal input before presenting Phase 1 so stray idle input never approves.
 	b.flushStdinTTY()
 
@@ -1931,18 +2142,27 @@ func (b *Broker) runPhase1Prompt(
 	for {
 		if item.canceled.Load() {
 			b.outln("[agbox-remote] Guest canceled request.")
-			return false, false, "", edited, false
+			return false, false, false, "", edited, false
 		}
 		b.printPhase1Card(item, queuedRest, helloR, dec, *staged, *stdinBytes, reviewOut, edited)
+		if item.req.Stream {
+			b.outln("  Stream:  REQUESTED (real-time pipes, no PTY, best-effort redaction, output review disabled)")
+		}
 
 		hasStdin := len(*stdinBytes) > 0
 		stdinUTF8 := hasStdin && !remoteproto.IsBinary(*stdinBytes)
-		canSession := !hasStdin && !remotepolicy.IsInterpreterOrWrapper(staged.Executable)
+		canSession := !item.req.Stream && !hasStdin && !remotepolicy.IsInterpreterOrWrapper(staged.Executable)
+		canStream := !reviewOut && !b.outputReview && b.remoteSupportsStream()
 
 		var actions []string
-		actions = append(actions, "[a]pprove")
-		if !reviewOut {
-			actions = append(actions, "[o]utput-review+approve")
+		if !item.req.Stream {
+			actions = append(actions, "[a]pprove")
+			if !reviewOut {
+				actions = append(actions, "[o]utput-review+approve")
+			}
+		}
+		if canStream {
+			actions = append(actions, "[l]ive-stream")
 		}
 		if canSession {
 			actions = append(actions, "[s]ession-exact")
@@ -1966,26 +2186,32 @@ func (b *Broker) runPhase1Prompt(
 
 		if item.canceled.Load() {
 			b.outln("\n[agbox-remote] Guest canceled request.")
-			return false, false, "", edited, false
+			return false, false, false, "", edited, false
 		}
 		if err != nil {
 			b.outln("\n[agbox-remote] Approval timed out or aborted. Denying.")
-			return false, false, "", edited, false
+			return false, false, false, "", edited, false
 		}
 
 		choice := strings.ToLower(strings.TrimSpace(line))
 		switch choice {
 		case "", "d", "deny":
-			return false, false, "", edited, false
+			return false, false, false, "", edited, false
 		case "a", "approve":
-			return true, reviewOut, "", edited, false
+			if !item.req.Stream {
+				return true, reviewOut, false, "", edited, false
+			}
 		case "o":
-			if !reviewOut {
-				return true, true, "", edited, false
+			if !item.req.Stream && !reviewOut {
+				return true, true, false, "", edited, false
+			}
+		case "l":
+			if canStream {
+				return true, false, true, "", edited, false
 			}
 		case "s":
 			if canSession {
-				return true, reviewOut, "", edited, true
+				return true, reviewOut, false, "", edited, true
 			}
 		case "m":
 			b.out("Operator note for agent (1 line, Enter to omit): ")
@@ -1993,9 +2219,9 @@ func (b *Broker) runPhase1Prompt(
 			noteLine, nErr := b.readLinePollCancel(nCtx, &item.canceled)
 			nCancel()
 			if item.canceled.Load() || nErr != nil {
-				return false, false, "", edited, false
+				return false, false, false, "", edited, false
 			}
-			return false, false, remoteproto.SanitizeLine(strings.TrimSpace(noteLine)), edited, false
+			return false, false, false, remoteproto.SanitizeLine(strings.TrimSpace(noteLine)), edited, false
 		case "v":
 			if hasStdin {
 				// Ask-timeout stays paused while pager is open.
@@ -2017,7 +2243,7 @@ func (b *Broker) runPhase1Prompt(
 		}
 		if remaining <= 0 {
 			b.outln("[agbox-remote] Approval timed out. Denying.")
-			return false, false, "", edited, false
+			return false, false, false, "", edited, false
 		}
 	}
 }

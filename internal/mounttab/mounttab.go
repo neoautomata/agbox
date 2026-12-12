@@ -308,6 +308,8 @@ func isFilterValueFlag(arg string) bool {
 		"-sock", "--sock",
 		"-spec-fd", "--spec-fd",
 		"-spec", "--spec",
+		"-policy", "--policy",
+		"-net-mode", "--net-mode",
 		"-guest-uid", "--guest-uid",
 		"-guest-gid", "--guest-gid":
 		return true
@@ -558,7 +560,7 @@ func UnmountFilterDir(dir string, ctl Controller) error {
 	}
 
 	removePIDFiles(resolvedDir)
-	for _, sockName := range []string{"ws.sock", "remote.sock"} {
+	for _, sockName := range []string{"ws.sock", "remote.sock", "proxy.sock"} {
 		sockPath := filepath.Join(resolvedDir, sockName)
 		if info, lErr := os.Lstat(sockPath); lErr == nil && info.Mode()&os.ModeSocket != 0 {
 			// Ignore socket removal errors because stale sockets can disappear concurrently.

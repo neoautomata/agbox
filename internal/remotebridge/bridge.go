@@ -89,7 +89,8 @@ Use ` + "`agbox-remote`" + ` to run a command on a pre-connected remote machine.
 ## Rules
 
 - Pass the executable and arguments directly. Do not use shell pipes, redirects, or shell expansion.
-- Syntax: ` + "`agbox-remote [--cwd <ABS_DIR>] [--exec-timeout <DUR>] [--reason \"<TEXT>\"] [--stdin | --stdin-file <PATH>] [--] <EXECUTABLE> [ARG...]`" + `.
+- Syntax: ` + "`agbox-remote [--cwd <ABS_DIR>] [--exec-timeout <DUR>] [--reason \"<TEXT>\"] [--stdin | --stdin-file <PATH> | --stream] [--] <EXECUTABLE> [ARG...]`" + `.
+- Pass ` + "`--stream`" + ` for real-time bidirectional stdin, stdout, and stderr over pipes (no PTY). Streaming cannot be used when host output review is active.
 - Pass an absolute remote path to ` + "`--cwd <ABS_DIR>`" + `.
 - Use ` + "`--stdin-file <PATH>`" + ` instead of ` + "`--stdin`" + ` when you send input.
 - Never pass ` + "`--stdin`" + ` without a pipe, heredoc, or input redirect.
@@ -125,22 +126,26 @@ type slotState int
 const (
 	slotDraft slotState = iota
 	slotPending
+	slotStreaming
 	slotDone
 )
 
 type reqSlot struct {
-	id          string
-	ino         uint64
-	doneIno     uint64
-	respIno     uint64
-	state       slotState
-	closedEmpty bool
-	reopened    bool
-	createdAt   time.Time
-	doneAt      time.Time
-	reqBuf      []byte
-	respBuf     []byte
-	revoked     bool
+	id           string
+	ino          uint64
+	doneIno      uint64
+	respIno      uint64
+	streamInIno  uint64
+	streamOutIno uint64
+	state        slotState
+	closedEmpty  bool
+	reopened     bool
+	createdAt    time.Time
+	doneAt       time.Time
+	reqBuf       []byte
+	respBuf      []byte
+	revoked      bool
+	stream       *slotStream
 
 	reqHandles  map[*reqFileHandle]struct{}
 	respHandles map[*respFileHandle]struct{}
@@ -749,10 +754,10 @@ func (b *Bridge) unlinkSlot(id string) syscall.Errno {
 		b.mu.Unlock()
 		return syscall.ENOENT
 	}
-	wasPending := sl.state == slotPending
+	wasActive := sl.state == slotPending || sl.state == slotStreaming
 	b.deleteSlotLocked(id, sl)
 	var stalled *brokerSession
-	if wasPending && b.broker != nil {
+	if wasActive && b.broker != nil {
 		// Enqueue cancel while holding b.mu to preserve strict req-before-cancel ordering.
 		if !b.broker.enqueue(remoteproto.BridgeMessage{
 			Op:     "cancel",
@@ -783,6 +788,10 @@ func (b *Bridge) deleteSlotLocked(id string, sl *reqSlot) {
 		h.slot = nil
 	}
 	sl.respHandles = nil
+	if sl.stream != nil {
+		sl.stream.revoke()
+		sl.stream = nil
+	}
 	b.totalBytes -= int64(len(sl.reqBuf))
 	b.totalBytes -= int64(len(sl.respBuf))
 	if b.totalBytes < 0 {
@@ -803,6 +812,13 @@ func (b *Bridge) denyAllPendingLocked() {
 			sl.state = slotDone
 			sl.doneAt = b.opts.Now()
 			b.bumpDirMtimesLocked()
+		} else if sl.state == slotStreaming && !sl.revoked && sl.stream != nil {
+			sl.stream.finishWithExit(remoteproto.ExecExitPayload{
+				ReqID:    id,
+				Status:   remoteproto.StatusDenied,
+				ExitCode: remoteproto.DenyExitCode,
+			})
+			sl.doneAt = b.opts.Now()
 		}
 	}
 }
@@ -822,7 +838,7 @@ func (n *bridgeRootNode) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.A
 	out.Mode = fuse.S_IFDIR | 0o555
 	out.Uid = n.b.opts.GuestUID
 	out.Gid = n.b.opts.GuestGID
-	out.Nlink = 5
+	out.Nlink = 6
 	out.SetTimeout(0)
 	return 0
 }
@@ -834,6 +850,7 @@ func (n *bridgeRootNode) Readdir(_ context.Context) (fs.DirStream, syscall.Errno
 		{Name: "req", Mode: fuse.S_IFDIR, Ino: 4},
 		{Name: "done", Mode: fuse.S_IFDIR, Ino: 5},
 		{Name: "resp", Mode: fuse.S_IFDIR, Ino: 6},
+		{Name: "stream", Mode: fuse.S_IFDIR, Ino: 7},
 	}), 0
 }
 
@@ -888,6 +905,18 @@ func (n *bridgeRootNode) Lookup(ctx context.Context, name string, out *fuse.Entr
 		out.SetEntryTimeout(0)
 		out.SetAttrTimeout(0)
 		return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFDIR, Ino: 6}), 0
+	case "stream":
+		child := &streamDirNode{b: n.b}
+		n.b.mu.Lock()
+		mt := n.b.doneMtime
+		n.b.mu.Unlock()
+		out.Mode = fuse.S_IFDIR | 0o500
+		out.Uid = n.b.opts.GuestUID
+		out.Gid = n.b.opts.GuestGID
+		out.SetTimes(nil, &mt, &mt)
+		out.SetEntryTimeout(0)
+		out.SetAttrTimeout(0)
+		return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFDIR, Ino: 7}), 0
 	default:
 		out.SetEntryTimeout(0)
 		return nil, syscall.ENOENT

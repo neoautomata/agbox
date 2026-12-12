@@ -63,6 +63,7 @@ type parsedArgs struct {
 	Reason         string
 	UseStdin       bool
 	StdinFile      string
+	Stream         bool
 	Executable     string
 	Args           []string
 	ShowHelp       bool
@@ -79,6 +80,7 @@ Options (must come before <EXECUTABLE>):
   --reason "<TEXT>"       Short note for the host operator during review
   --stdin                 Read stdin from a pipe, heredoc, or file redirect (max 256 KiB)
   --stdin-file <PATH>     Read stdin from a regular file inside the sandbox (max 256 KiB)
+  --stream                Stream stdin, stdout, and stderr in real time over pipes (no PTY)
   -h, --help              Show this help text and exit
 
 Exit codes:
@@ -155,6 +157,10 @@ func parseArgs(args []string) (parsedArgs, error) {
 			opts.UseStdin = true
 			continue
 		}
+		if a == "--stream" {
+			opts.Stream = true
+			continue
+		}
 		return parsedArgs{}, fmt.Errorf("unknown option %q (pass '--' before an executable starting with '-')", a)
 	}
 	return parsedArgs{}, errors.New("missing <EXECUTABLE> (run 'agbox-remote --help')")
@@ -180,6 +186,9 @@ func takeFlag(args []string, idx *int, names ...string) (string, bool, error) {
 func validateParsed(opts parsedArgs) (parsedArgs, error) {
 	if opts.UseStdin && opts.StdinFile != "" {
 		return parsedArgs{}, errors.New("cannot combine --stdin and --stdin-file")
+	}
+	if opts.Stream && opts.StdinFile != "" {
+		return parsedArgs{}, errors.New("cannot combine --stream and --stdin-file")
 	}
 	if opts.Executable == "" {
 		return parsedArgs{}, errors.New("executable must not be empty")
@@ -391,13 +400,16 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 		return 0
 	}
 
-	stdinData, err := readBoundedStdin(ctx, parsed, ro)
-	if err != nil {
-		if ctx.Err() != nil {
-			return cancelExitCode(ctx)
+	var stdinData []byte
+	if !parsed.Stream {
+		stdinData, err = readBoundedStdin(ctx, parsed, ro)
+		if err != nil {
+			if ctx.Err() != nil {
+				return cancelExitCode(ctx)
+			}
+			writeTextf(ro.Stderr, "agbox-remote: %v\n", err)
+			return remoteproto.LocalErrorExitCode
 		}
-		writeTextf(ro.Stderr, "agbox-remote: %v\n", err)
-		return remoteproto.LocalErrorExitCode
 	}
 	if ctx.Err() != nil {
 		return cancelExitCode(ctx)
@@ -409,6 +421,7 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 		Args:           parsed.Args,
 		CWD:            parsed.CWD,
 		ExecTimeoutSec: parsed.ExecTimeoutSec,
+		Stream:         parsed.Stream,
 		Reason:         parsed.Reason,
 	}
 	if len(stdinData) > 0 {
@@ -432,6 +445,7 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 
 	reqPath := filepath.Join(ro.BridgeDir, "req", slotID)
 	doneDir := filepath.Join(ro.BridgeDir, "done")
+	streamDir := filepath.Join(ro.BridgeDir, "stream")
 	respPath := filepath.Join(ro.BridgeDir, "resp", slotID)
 
 	f, err := os.OpenFile(reqPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -453,7 +467,8 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 		return remoteproto.DenyExitCode
 	}
 
-	if err := waitUntilDone(ctx, doneDir, slotID); err != nil {
+	isStream, err := waitUntilReady(ctx, doneDir, streamDir, slotID)
+	if err != nil {
 		// Ignore best-effort slot unlink error during wait cancellation or failure.
 		_ = os.Remove(reqPath)
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
@@ -461,6 +476,12 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 		}
 		writeTextf(ro.Stderr, "%s\n", remoteproto.DenyErrorMessage)
 		return remoteproto.DenyExitCode
+	}
+
+	if isStream {
+		code := runStreamLoop(ctx, streamDir, slotID, parsed.Stream || parsed.UseStdin, ro)
+		_ = os.Remove(reqPath)
+		return code
 	}
 
 	respBytes, err := readRespAndClose(respPath)
@@ -480,19 +501,27 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 	return emitResponse(resp, ro.Stdout, ro.Stderr)
 }
 
-func waitUntilDone(ctx context.Context, doneDir, slotID string) error {
+func waitUntilReady(ctx context.Context, doneDir, streamDir, slotID string) (bool, error) {
 	start := time.Now()
+	streamOutName := slotID + ".out"
 	for {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return false, ctx.Err()
 		}
 		entries, err := os.ReadDir(doneDir)
 		if err != nil {
-			return err
+			return false, err
 		}
 		for _, e := range entries {
 			if e.Name() == slotID {
-				return nil
+				return false, nil
+			}
+		}
+		if sEntries, sErr := os.ReadDir(streamDir); sErr == nil {
+			for _, e := range sEntries {
+				if e.Name() == streamOutName {
+					return true, nil
+				}
 			}
 		}
 		elapsed := time.Since(start)
@@ -509,9 +538,102 @@ func waitUntilDone(ctx context.Context, doneDir, slotID string) error {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			return false, ctx.Err()
 		case <-timer.C:
 		}
+	}
+}
+
+func runStreamLoop(ctx context.Context, streamDir, slotID string, pumpStdin bool, ro RunOptions) int {
+	outPath := filepath.Join(streamDir, slotID+".out")
+	inPath := filepath.Join(streamDir, slotID+".in")
+
+	outFile, err := os.Open(outPath)
+	if err != nil {
+		writeTextf(ro.Stderr, "%s\n", remoteproto.DenyErrorMessage)
+		return remoteproto.DenyExitCode
+	}
+	defer func() {
+		_ = outFile.Close()
+	}()
+
+	stopCancel := make(chan struct{})
+	defer close(stopCancel)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = outFile.Close()
+		case <-stopCancel:
+		}
+	}()
+
+	if pumpStdin && ro.Stdin != nil {
+		if inFile, iErr := os.OpenFile(inPath, os.O_WRONLY, 0); iErr == nil {
+			go func() {
+				defer func() {
+					_ = inFile.Close()
+				}()
+				buf := make([]byte, 32*1024)
+				for {
+					n, rErr := ro.Stdin.Read(buf)
+					if n > 0 {
+						if _, wErr := inFile.Write(buf[:n]); wErr != nil {
+							return
+						}
+					}
+					if rErr != nil {
+						return
+					}
+				}
+			}()
+		}
+	}
+
+	for {
+		ft, payload, err := remotebridge.ReadStreamFrame(outFile)
+		if err != nil {
+			if ctx.Err() != nil {
+				return cancelExitCode(ctx)
+			}
+			writeTextf(ro.Stderr, "%s\n", remoteproto.DenyErrorMessage)
+			return remoteproto.DenyExitCode
+		}
+		switch ft {
+		case remotebridge.StreamFrameStdout:
+			writeStream(ro.Stdout, payload)
+		case remotebridge.StreamFrameStderr:
+			writeStream(ro.Stderr, payload)
+		case remotebridge.StreamFrameExit:
+			var exitPayload remoteproto.ExecExitPayload
+			if err := json.Unmarshal(payload, &exitPayload); err != nil {
+				writeTextf(ro.Stderr, "%s\n", remoteproto.DenyErrorMessage)
+				return remoteproto.DenyExitCode
+			}
+			return emitStreamExit(exitPayload, ro.Stderr)
+		}
+	}
+}
+
+func emitStreamExit(ep remoteproto.ExecExitPayload, stderr io.Writer) int {
+	switch ep.Status {
+	case remoteproto.StatusDenied:
+		if ep.OperatorNote != "" {
+			writeTextf(stderr, "%s (operator note: %s)\n", remoteproto.DenyErrorMessage, remoteproto.SanitizeLine(ep.OperatorNote))
+		} else {
+			writeTextf(stderr, "%s\n", remoteproto.DenyErrorMessage)
+		}
+		return remoteproto.DenyExitCode
+	case remoteproto.StatusTimeout:
+		writeTextf(stderr, "agbox-remote: remote command timed out after %ds\n", ep.TimeoutSec)
+		return remoteproto.TimeoutExitCode
+	default:
+		if ep.Truncated {
+			writeTextf(stderr, "agbox-remote: stream stopped because byte cap was exceeded\n")
+		}
+		if ep.ExitCode < 0 || ep.ExitCode > 255 {
+			return 1
+		}
+		return ep.ExitCode
 	}
 }
 

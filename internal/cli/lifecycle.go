@@ -591,6 +591,24 @@ func (a *appRuntime) resumeSandboxTracked(ctx context.Context, opts resumeOpts) 
 		}
 	}
 
+	if meta.ProxyBridge {
+		if !dataDirSupportsRemoteBridge(a.Env.DataDir) {
+			return false, fmt.Errorf("DATA_DIR (%s) contains unsupported characters for the proxy FUSE bridge", a.Env.DataDir)
+		}
+		if a.StartProxyBridge == nil {
+			return false, errors.New("proxy FUSE bridge starter is not configured")
+		}
+		proxyDir := filepath.Join(runFilterDir, "proxy")
+		proxySock := filepath.Join(runFilterDir, "proxy.sock")
+		if err := config.EnsurePrivateDir(proxyDir); err != nil {
+			return false, err
+		}
+		mountsActive = true
+		if _, fErr := a.StartProxyBridge(proxyDir, proxySock, meta.ProxyPolicy, "resumed"); fErr != nil {
+			return false, fmt.Errorf("remount proxy FUSE bridge for %s: %w", opts.Sandbox, fErr)
+		}
+	}
+
 	a.logf("Resuming %s (%d share(s))...", opts.Sandbox, len(meta.Shares))
 	startRes, err := a.MSB.Run(runCtx, msb.CommandRequest{Args: []string{"start", opts.Sandbox}})
 	if err != nil {
@@ -627,6 +645,14 @@ func (a *appRuntime) resumeSandboxTracked(ctx context.Context, opts resumeOpts) 
 		if err := a.setupGuestRemote(runCtx, opts.Sandbox); err != nil {
 			return true, err
 		}
+	}
+	if meta.ProxyBridge {
+		if err := a.setupGuestProxy(runCtx, opts.Sandbox, meta.ProxyOptIn); err != nil {
+			return true, err
+		}
+		a.logf("Proxy active. Attach reviewer in another terminal: agbox review --sandbox %s", opts.Sandbox)
+	} else {
+		_ = a.cleanupGuestProxy(runCtx, opts.Sandbox)
 	}
 	hasRulesMount := meta.RulesMounted && !effNoRules && hasRules
 	includeRemoteInstr := meta.RemoteBridge && !effNoRules

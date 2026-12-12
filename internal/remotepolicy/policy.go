@@ -77,10 +77,12 @@ type Policy struct {
 
 // Limits configures per-policy request and output bounds.
 type Limits struct {
-	MaxStdinBytes     int `json:"max_stdin_bytes,omitempty"`
-	MaxOutputBytes    int `json:"max_output_bytes,omitempty"`
-	MaxExecTimeoutSec int `json:"max_exec_timeout_sec,omitempty"`
-	AskTimeoutSec     int `json:"ask_timeout_sec,omitempty"`
+	MaxStdinBytes        int `json:"max_stdin_bytes,omitempty"`
+	MaxOutputBytes       int `json:"max_output_bytes,omitempty"`
+	MaxExecTimeoutSec    int `json:"max_exec_timeout_sec,omitempty"`
+	AskTimeoutSec        int `json:"ask_timeout_sec,omitempty"`
+	MaxStreamStdinBytes  int `json:"max_stream_stdin_bytes,omitempty"`
+	MaxStreamOutputBytes int `json:"max_stream_output_bytes,omitempty"`
 }
 
 // AutoRedactConfig configures baseline and extra secret redaction patterns.
@@ -117,6 +119,7 @@ type Rule struct {
 	Comment          string      `json:"comment,omitempty"`
 	Action           Action      `json:"action"`
 	OutputReview     bool        `json:"output_review,omitempty"`
+	Stream           bool        `json:"stream,omitempty"`
 	Executables      []string    `json:"executables"`
 	Args             ArgsMatcher `json:"args,omitempty"`
 	CWDAllow         []string    `json:"cwd_allow,omitempty"`
@@ -144,20 +147,24 @@ type EvalInput struct {
 	StdinSize      int
 	ExecTimeoutSec int
 	MaxOutputBytes int
+	Stream         bool
 }
 
 // Decision holds the outcome of evaluating a request against a Policy.
 type Decision struct {
-	Action            Action
-	RuleID            string
-	RuleDescription   string
-	Reason            string
-	OutputReview      bool
-	AllowCWDScope     *remoteproto.CWDScope
-	DenyCWDScopes     []remoteproto.CWDScope
-	MaxOutputBytes    int
-	MaxExecTimeoutSec int
-	SessionMatched    bool
+	Action               Action
+	RuleID               string
+	RuleDescription      string
+	Reason               string
+	OutputReview         bool
+	Stream               bool
+	AllowCWDScope        *remoteproto.CWDScope
+	DenyCWDScopes        []remoteproto.CWDScope
+	MaxOutputBytes       int
+	MaxExecTimeoutSec    int
+	MaxStreamStdinBytes  int
+	MaxStreamOutputBytes int
+	SessionMatched       bool
 }
 
 var exactInterpreters = map[string]bool{
@@ -349,10 +356,12 @@ func DefaultPolicy() *Policy {
 		DefaultAction:      ActionAsk,
 		PerRunOutputReview: OutputReviewOff,
 		Limits: Limits{
-			MaxStdinBytes:     remoteproto.MaxStdinBytes,
-			MaxOutputBytes:    remoteproto.DefaultOutputBytes,
-			MaxExecTimeoutSec: remoteproto.DefaultExecTimeoutSec,
-			AskTimeoutSec:     remoteproto.DefaultAskTimeoutSec,
+			MaxStdinBytes:        remoteproto.MaxStdinBytes,
+			MaxOutputBytes:       remoteproto.DefaultOutputBytes,
+			MaxExecTimeoutSec:    remoteproto.DefaultExecTimeoutSec,
+			AskTimeoutSec:        remoteproto.DefaultAskTimeoutSec,
+			MaxStreamStdinBytes:  remoteproto.DefaultStreamStdinBytes,
+			MaxStreamOutputBytes: remoteproto.DefaultStreamOutputBytes,
 		},
 		AutoRedact: AutoRedactConfig{
 			Enabled: &enabled,
@@ -437,6 +446,16 @@ func validateLimits(l *Limits) error {
 	} else if l.AskTimeoutSec < 5 || l.AskTimeoutSec > 3600 {
 		return fmt.Errorf("limits.ask_timeout_sec %d must be between 5 and 3600", l.AskTimeoutSec)
 	}
+	if l.MaxStreamStdinBytes == 0 {
+		l.MaxStreamStdinBytes = remoteproto.DefaultStreamStdinBytes
+	} else if l.MaxStreamStdinBytes < 1024 || l.MaxStreamStdinBytes > remoteproto.MaxStreamBytesLimit {
+		return fmt.Errorf("limits.max_stream_stdin_bytes %d must be between 1024 and %d", l.MaxStreamStdinBytes, remoteproto.MaxStreamBytesLimit)
+	}
+	if l.MaxStreamOutputBytes == 0 {
+		l.MaxStreamOutputBytes = remoteproto.DefaultStreamOutputBytes
+	} else if l.MaxStreamOutputBytes < 1024 || l.MaxStreamOutputBytes > remoteproto.MaxStreamBytesLimit {
+		return fmt.Errorf("limits.max_stream_output_bytes %d must be between 1024 and %d", l.MaxStreamOutputBytes, remoteproto.MaxStreamBytesLimit)
+	}
 	return nil
 }
 
@@ -458,6 +477,12 @@ func validateAndCompileRule(r *Rule, idx int, seenIDs map[string]bool) ([]string
 	case ActionDeny, ActionAsk, ActionAllow:
 	default:
 		return nil, fmt.Errorf("%s: invalid action %q (expected 'deny', 'ask', or 'allow')", label, r.Action)
+	}
+	if r.Stream && r.OutputReview {
+		return nil, fmt.Errorf("%s: cannot combine stream=true with output_review=true", label)
+	}
+	if r.Stream && r.Action != ActionAllow {
+		return nil, fmt.Errorf("%s: stream=true is only valid on allow rules", label)
 	}
 	if len(r.Executables) == 0 {
 		return nil, fmt.Errorf("%s: executables must contain at least one entry", label)
@@ -559,6 +584,14 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 	if req.ExecTimeoutSec > 0 && req.ExecTimeoutSec < maxTimeout {
 		maxTimeout = req.ExecTimeoutSec
 	}
+	maxStreamIn := p.Limits.MaxStreamStdinBytes
+	if maxStreamIn <= 0 {
+		maxStreamIn = remoteproto.DefaultStreamStdinBytes
+	}
+	maxStreamOut := p.Limits.MaxStreamOutputBytes
+	if maxStreamOut <= 0 {
+		maxStreamOut = remoteproto.DefaultStreamOutputBytes
+	}
 
 	if err := ValidateExecutable(req.Executable); err != nil {
 		return Decision{
@@ -638,15 +671,32 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 		if !ruleMatchesCWD(r, req.CWD, effectiveCWD, false) {
 			continue
 		}
+		outReview := r.OutputReview || p.PerRunOutputReview == OutputReviewAlways || p.PerRunOutputReview == OutputReviewAskOnly
+		if req.Stream && outReview {
+			return Decision{
+				Action:               ActionDeny,
+				RuleID:               r.ID,
+				RuleDescription:      r.Description,
+				Reason:               "streaming cannot be combined with output review (rule " + r.ID + ")",
+				OutputReview:         true,
+				DenyCWDScopes:        denyCWDScopes,
+				MaxOutputBytes:       maxOut,
+				MaxExecTimeoutSec:    maxTimeout,
+				MaxStreamStdinBytes:  maxStreamIn,
+				MaxStreamOutputBytes: maxStreamOut,
+			}
+		}
 		return Decision{
-			Action:            ActionAsk,
-			RuleID:            r.ID,
-			RuleDescription:   r.Description,
-			Reason:            "matched ask rule " + r.ID,
-			OutputReview:      r.OutputReview || p.PerRunOutputReview == OutputReviewAlways || p.PerRunOutputReview == OutputReviewAskOnly,
-			DenyCWDScopes:     denyCWDScopes,
-			MaxOutputBytes:    maxOut,
-			MaxExecTimeoutSec: maxTimeout,
+			Action:               ActionAsk,
+			RuleID:               r.ID,
+			RuleDescription:      r.Description,
+			Reason:               "matched ask rule " + r.ID,
+			OutputReview:         outReview,
+			DenyCWDScopes:        denyCWDScopes,
+			MaxOutputBytes:       maxOut,
+			MaxExecTimeoutSec:    maxTimeout,
+			MaxStreamStdinBytes:  maxStreamIn,
+			MaxStreamOutputBytes: maxStreamOut,
 		}
 	}
 
@@ -667,10 +717,17 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 		if req.StdinSize > 0 && !r.AllowStdin {
 			continue
 		}
+		if req.Stream && !r.Stream {
+			continue
+		}
 		if !ruleMatchesExecutable(r, req.Executable) || !ruleMatchesArgs(r, req.Args) {
 			continue
 		}
 		if !ruleMatchesCWD(r, req.CWD, effectiveCWD, true) {
+			continue
+		}
+		outReview := r.OutputReview || p.PerRunOutputReview == OutputReviewAlways
+		if req.Stream && outReview {
 			continue
 		}
 		var allowScope *remoteproto.CWDScope
@@ -681,20 +738,23 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 			}
 		}
 		return Decision{
-			Action:            ActionAllow,
-			RuleID:            r.ID,
-			RuleDescription:   r.Description,
-			Reason:            "matched allow rule " + r.ID,
-			OutputReview:      r.OutputReview || p.PerRunOutputReview == OutputReviewAlways,
-			AllowCWDScope:     allowScope,
-			DenyCWDScopes:     allowDenyScopes,
-			MaxOutputBytes:    maxOut,
-			MaxExecTimeoutSec: maxTimeout,
+			Action:               ActionAllow,
+			RuleID:               r.ID,
+			RuleDescription:      r.Description,
+			Reason:               "matched allow rule " + r.ID,
+			OutputReview:         outReview,
+			Stream:               req.Stream && r.Stream && !outReview,
+			AllowCWDScope:        allowScope,
+			DenyCWDScopes:        allowDenyScopes,
+			MaxOutputBytes:       maxOut,
+			MaxExecTimeoutSec:    maxTimeout,
+			MaxStreamStdinBytes:  maxStreamIn,
+			MaxStreamOutputBytes: maxStreamOut,
 		}
 	}
 
-	// Check exact-match session grants (never override deny or ask rules).
-	if req.StdinSize == 0 && !IsInterpreterOrWrapper(req.Executable) {
+	// Check exact-match session grants (never override deny or ask rules, never match streaming).
+	if !req.Stream && req.StdinSize == 0 && !IsInterpreterOrWrapper(req.Executable) {
 		for _, g := range sessionAllows {
 			if sessionGrantMatches(g, req, effectiveCWD) {
 				outCap := maxOut
@@ -727,13 +787,27 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 	if act == ActionAsk && p.PerRunOutputReview == OutputReviewAskOnly {
 		outReview = true
 	}
+	if req.Stream && outReview {
+		return Decision{
+			Action:               ActionDeny,
+			Reason:               "streaming cannot be combined with output review",
+			OutputReview:         true,
+			DenyCWDScopes:        denyCWDScopes,
+			MaxOutputBytes:       maxOut,
+			MaxExecTimeoutSec:    maxTimeout,
+			MaxStreamStdinBytes:  maxStreamIn,
+			MaxStreamOutputBytes: maxStreamOut,
+		}
+	}
 	return Decision{
-		Action:            act,
-		Reason:            "default_action=" + string(act),
-		OutputReview:      outReview,
-		DenyCWDScopes:     denyCWDScopes,
-		MaxOutputBytes:    maxOut,
-		MaxExecTimeoutSec: maxTimeout,
+		Action:               act,
+		Reason:               "default_action=" + string(act),
+		OutputReview:         outReview,
+		DenyCWDScopes:        denyCWDScopes,
+		MaxOutputBytes:       maxOut,
+		MaxExecTimeoutSec:    maxTimeout,
+		MaxStreamStdinBytes:  maxStreamIn,
+		MaxStreamOutputBytes: maxStreamOut,
 	}
 }
 
@@ -902,10 +976,12 @@ func StarterPolicyJSON() []byte {
 		DefaultAction:      ActionAsk,
 		PerRunOutputReview: OutputReviewOff,
 		Limits: Limits{
-			MaxStdinBytes:     remoteproto.MaxStdinBytes,
-			MaxOutputBytes:    remoteproto.DefaultOutputBytes,
-			MaxExecTimeoutSec: remoteproto.DefaultExecTimeoutSec,
-			AskTimeoutSec:     remoteproto.DefaultAskTimeoutSec,
+			MaxStdinBytes:        remoteproto.MaxStdinBytes,
+			MaxOutputBytes:       remoteproto.DefaultOutputBytes,
+			MaxExecTimeoutSec:    remoteproto.DefaultExecTimeoutSec,
+			AskTimeoutSec:        remoteproto.DefaultAskTimeoutSec,
+			MaxStreamStdinBytes:  remoteproto.DefaultStreamStdinBytes,
+			MaxStreamOutputBytes: remoteproto.DefaultStreamOutputBytes,
 		},
 		AutoRedact: AutoRedactConfig{
 			Enabled: &enabled,
@@ -1035,7 +1111,7 @@ func (r *Reloader) CheckReload() ReloadResult {
 			HashHex:   fmt.Sprintf("%x", h[:6]),
 		}
 	}
-	p, warnings, err := Parse(raw)
+	p, warnings, err := ParseOrUnified(raw)
 	if err != nil {
 		// Retry once after 50 ms to smooth over non-atomic editor truncate-and-write saves.
 		r.sleepFn(50 * time.Millisecond)
@@ -1044,7 +1120,7 @@ func (r *Reloader) CheckReload() ReloadResult {
 			return r.enterDenyAllLocked(rErr)
 		}
 		h = sha256.Sum256(raw2)
-		p, warnings, err = Parse(raw2)
+		p, warnings, err = ParseOrUnified(raw2)
 		if err != nil {
 			return r.enterDenyAllLocked(err)
 		}
@@ -1097,7 +1173,7 @@ func (r *Reloader) loadOnce() (*Policy, []string, [32]byte, error) {
 	if err != nil {
 		return nil, nil, [32]byte{}, err
 	}
-	p, warnings, err := Parse(raw)
+	p, warnings, err := ParseOrUnified(raw)
 	if err != nil {
 		return nil, nil, [32]byte{}, err
 	}
@@ -1110,6 +1186,43 @@ func LoadCheckedFile(path string, allowRoot bool) (*Policy, []string, error) {
 	raw, err := readCheckedPolicyFile(path, os.Geteuid())
 	if err != nil {
 		return nil, nil, err
+	}
+	return ParseOrUnified(raw)
+}
+
+type unifiedEnvelope struct {
+	Version     int             `json:"version"`
+	Description string          `json:"description,omitempty"`
+	Comment     string          `json:"comment,omitempty"`
+	Commands    json.RawMessage `json:"commands,omitempty"`
+	Proxy       json.RawMessage `json:"proxy,omitempty"`
+}
+
+// ParseOrUnified parses either a standalone command policy or the commands section of a unified policy.
+func ParseOrUnified(raw []byte) (*Policy, []string, error) {
+	if len(raw) == 0 {
+		return nil, nil, errors.New("policy file is empty")
+	}
+	if len(raw) > MaxPolicyFileBytes {
+		return nil, nil, fmt.Errorf("policy file exceeds %d bytes", MaxPolicyFileBytes)
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err == nil {
+		_, hasCmd := probe["commands"]
+		_, hasProxy := probe["proxy"]
+		if hasCmd || hasProxy {
+			var env unifiedEnvelope
+			if err := remoteproto.DecodeStrict(raw, &env); err != nil {
+				return nil, nil, fmt.Errorf("parse unified policy JSON: %w", err)
+			}
+			if env.Version != PolicyVersion {
+				return nil, nil, fmt.Errorf("unsupported unified policy version %d (expected %d)", env.Version, PolicyVersion)
+			}
+			if len(env.Commands) == 0 || string(bytes.TrimSpace(env.Commands)) == "null" {
+				return DefaultPolicy(), nil, nil
+			}
+			return Parse(env.Commands)
+		}
 	}
 	return Parse(raw)
 }

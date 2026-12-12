@@ -1,0 +1,533 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"agbox/internal/config"
+	"agbox/internal/msb"
+	"agbox/internal/proxypolicy"
+	"agbox/internal/remotebroker"
+	"agbox/internal/remoteproto"
+)
+
+func reviewUsageText() string {
+	return `Usage: agbox review [options] [<HOST:PORT>]
+
+Review and approve HTTP/HTTPS proxy requests and remote commands in one terminal.
+When <HOST:PORT> is omitted, runs in proxy review mode. Press [n] when idle to connect a remote daemon.
+
+Options:
+  --sandbox <NAME>           Attach to sandbox NAME (waits and re-attaches automatically)
+  --policy <PATH>            Load and hot-reload command or unified policy file
+  --no-policy                Ignore default policy files and ask on every request
+  --no-proxy                 Do not attach to the sandbox proxy.sock
+  --no-remote                Do not attach to the sandbox remote.sock
+  --output-review            Enable Phase 2 review for both command output and proxy responses
+  --response-review          Enable Phase 2 review for every proxy response
+  --redact-pattern <REGEX>   Add an extra regex for secret redaction (repeatable)
+  --max-output <BYTES>       Cap combined command stdout and stderr (default: 256K, max: 2M)
+  --ask-timeout <DUR>        Phase 1 and Phase 2 approval timeout (default: 120s)
+  --audit-log <PATH>         Write redacted JSONL audit log (default: $DATA_DIR/remote-audit.jsonl)
+  --allow-root               Allow running as the root user
+  -h, --help                 Show this help text and exit
+`
+}
+
+func proxyUsageText() string {
+	return `Usage: agbox proxy [--allow-root] policy <init|check|test> [options]
+
+Manage HTTP/HTTPS proxy policy files (default: $DATA_DIR/proxy-policy.json).
+
+Subcommands:
+  agbox proxy policy init [-o|--output <PATH>] [-f|--force]
+      Write a starter proxy policy JSON file at mode 0600.
+
+  agbox proxy policy check [--policy <PATH> | <PATH>]
+      Validate a proxy or unified policy file and report warnings.
+
+  agbox proxy policy test [--policy <PATH>] [--method <METHOD>] <URL>
+      Dry-run one HTTP or HTTPS URL against the proxy policy.
+`
+}
+
+type reviewOpts struct {
+	RemoteAddr          string
+	SandboxName         string
+	PolicyPath          string
+	NoPolicy            bool
+	NoProxy             bool
+	NoRemote            bool
+	OutputReview        bool
+	ResponseReview      bool
+	ExtraRedactPatterns []string
+	MaxOutputBytes      int
+	AskTimeout          time.Duration
+	AuditLogPath        string
+	AllowRoot           bool
+}
+
+func parseReviewArgs(args []string, requireRemoteAddr bool) (reviewOpts, error) {
+	var opts reviewOpts
+	sawSandbox := false
+	sawPolicy := false
+	sawMaxOutput := false
+	sawAskTimeout := false
+	sawAuditLog := false
+
+	for i := 0; i < len(args); i++ {
+		if val, ok, err := consumeFlagValue(args, &i, "--sandbox"); ok {
+			if err != nil || strings.TrimSpace(val) == "" {
+				return reviewOpts{}, errors.New("--sandbox requires a sandbox name")
+			}
+			if sawSandbox {
+				return reviewOpts{}, errors.New("duplicate --sandbox flag")
+			}
+			sawSandbox = true
+			opts.SandboxName = strings.TrimSpace(val)
+			continue
+		}
+		if val, ok, err := consumeFlagValue(args, &i, "--policy"); ok {
+			if err != nil || strings.TrimSpace(val) == "" {
+				return reviewOpts{}, errors.New("--policy requires a file path")
+			}
+			if sawPolicy {
+				return reviewOpts{}, errors.New("duplicate --policy flag")
+			}
+			sawPolicy = true
+			opts.PolicyPath = strings.TrimSpace(val)
+			continue
+		}
+		if val, ok, err := consumeFlagValue(args, &i, "--redact-pattern"); ok {
+			if err != nil || val == "" {
+				return reviewOpts{}, errors.New("--redact-pattern requires a non-empty regular expression")
+			}
+			opts.ExtraRedactPatterns = append(opts.ExtraRedactPatterns, val)
+			continue
+		}
+		if val, ok, err := consumeFlagValue(args, &i, "--max-output"); ok {
+			if err != nil {
+				return reviewOpts{}, errors.New("--max-output requires a byte size")
+			}
+			if sawMaxOutput {
+				return reviewOpts{}, errors.New("duplicate --max-output flag")
+			}
+			n, pErr := remoteproto.ParseByteSize(val)
+			if pErr != nil || n < 1024 || n > remoteproto.MaxOutputBytes {
+				return reviewOpts{}, fmt.Errorf("--max-output must be between 1024 and %d bytes", remoteproto.MaxOutputBytes)
+			}
+			sawMaxOutput = true
+			opts.MaxOutputBytes = n
+			continue
+		}
+		if val, ok, err := consumeFlagValue(args, &i, "--ask-timeout"); ok {
+			if err != nil {
+				return reviewOpts{}, errors.New("--ask-timeout requires a duration")
+			}
+			if sawAskTimeout {
+				return reviewOpts{}, errors.New("duplicate --ask-timeout flag")
+			}
+			d, pErr := remoteproto.ParseDurationOrSeconds(val)
+			if pErr != nil || d < 5*time.Second || d > time.Hour {
+				return reviewOpts{}, errors.New("--ask-timeout must be between 5s and 1h")
+			}
+			sawAskTimeout = true
+			opts.AskTimeout = d
+			continue
+		}
+		if val, ok, err := consumeFlagValue(args, &i, "--audit-log"); ok {
+			if err != nil || strings.TrimSpace(val) == "" {
+				return reviewOpts{}, errors.New("--audit-log requires a file path")
+			}
+			if sawAuditLog {
+				return reviewOpts{}, errors.New("duplicate --audit-log flag")
+			}
+			sawAuditLog = true
+			opts.AuditLogPath = strings.TrimSpace(val)
+			continue
+		}
+		arg := args[i]
+		switch arg {
+		case "-h", "--help":
+			return reviewOpts{}, errHelp
+		case "--no-policy":
+			opts.NoPolicy = true
+		case "--no-proxy":
+			opts.NoProxy = true
+		case "--no-remote":
+			opts.NoRemote = true
+		case "--output-review":
+			opts.OutputReview = true
+		case "--response-review":
+			opts.ResponseReview = true
+		case "--allow-root":
+			opts.AllowRoot = true
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return reviewOpts{}, fmt.Errorf("unknown review flag %q", arg)
+			}
+			if opts.RemoteAddr != "" {
+				return reviewOpts{}, fmt.Errorf("unexpected extra argument %q", arg)
+			}
+			opts.RemoteAddr = strings.TrimSpace(arg)
+		}
+	}
+
+	if opts.PolicyPath != "" && opts.NoPolicy {
+		return reviewOpts{}, errors.New("cannot combine --policy and --no-policy")
+	}
+	if opts.NoProxy && opts.NoRemote {
+		return reviewOpts{}, errors.New("cannot combine --no-proxy and --no-remote")
+	}
+	if requireRemoteAddr && opts.RemoteAddr == "" {
+		return reviewOpts{}, errors.New("missing <HOST:PORT>")
+	}
+	if opts.RemoteAddr != "" {
+		if _, _, err := splitHostPortStrict(opts.RemoteAddr); err != nil {
+			return reviewOpts{}, fmt.Errorf("invalid remote address %q: %w", opts.RemoteAddr, err)
+		}
+	}
+	if opts.SandboxName != "" {
+		if opts.SandboxName == config.BaseSandbox {
+			return reviewOpts{}, fmt.Errorf("cannot target %s because it is the base sandbox", opts.SandboxName)
+		}
+	}
+	return opts, nil
+}
+
+func splitHostPortStrict(addr string) (string, int, error) {
+	idx := strings.LastIndex(addr, ":")
+	if idx <= 0 || idx == len(addr)-1 {
+		return "", 0, errors.New("expected HOST:PORT")
+	}
+	host := addr[:idx]
+	port, err := strconv.Atoi(addr[idx+1:])
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, errors.New("port must be between 1 and 65535")
+	}
+	return host, port, nil
+}
+
+func (a *appRuntime) reviewMode(ctx context.Context, args []string) error {
+	opts, err := parseReviewArgs(args, false)
+	if err != nil {
+		return err
+	}
+	if err := a.verifyUser(opts.AllowRoot); err != nil {
+		return err
+	}
+	if a.IsTTY == nil || !a.IsTTY() {
+		return errors.New("agbox review requires an interactive terminal (TTY)")
+	}
+	// When no remote address is given, default to proxy-only until the user connects with [n].
+	noRemote := opts.NoRemote
+	if opts.RemoteAddr == "" && !opts.NoProxy {
+		noRemote = true
+	}
+	broker, err := remotebroker.New(remotebroker.Config{
+		RemoteAddr:          opts.RemoteAddr,
+		SandboxName:         opts.SandboxName,
+		DataDir:             a.Env.DataDir,
+		PolicyPath:          opts.PolicyPath,
+		NoPolicy:            opts.NoPolicy,
+		NoProxy:             opts.NoProxy,
+		NoRemote:            noRemote,
+		OutputReview:        opts.OutputReview,
+		ResponseReview:      opts.ResponseReview,
+		ExtraRedactPatterns: opts.ExtraRedactPatterns,
+		MaxOutputBytes:      opts.MaxOutputBytes,
+		AskTimeout:          opts.AskTimeout,
+		AuditLogPath:        opts.AuditLogPath,
+		AllowRoot:           opts.AllowRoot,
+		Stdin:               a.Stdin,
+		Stdout:              a.Stdout,
+		Stderr:              a.Stderr,
+		Getenv:              a.Getenv,
+		IsTTY:               a.IsTTY,
+	})
+	if err != nil {
+		return err
+	}
+	return broker.Run(ctx)
+}
+
+func (a *appRuntime) proxyMode(args []string) error {
+	var allowRoot bool
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if len(rest) == 0 {
+			switch arg {
+			case "-h", "--help":
+				return errHelp
+			case "--allow-root":
+				allowRoot = true
+				continue
+			}
+		}
+		rest = append(rest, arg)
+	}
+	if len(rest) == 0 {
+		return errHelp
+	}
+	if rest[0] != "policy" {
+		return fmt.Errorf("unknown proxy subcommand %q (expected policy)", rest[0])
+	}
+	tail := rest[1:]
+	if allowRoot {
+		tail = append([]string{"--allow-root"}, tail...)
+	}
+	return a.proxyPolicy(tail)
+}
+
+func (a *appRuntime) proxyPolicy(args []string) error {
+	var allowRoot bool
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if len(rest) == 0 {
+			switch arg {
+			case "-h", "--help":
+				return errHelp
+			case "--allow-root":
+				allowRoot = true
+				continue
+			}
+		}
+		rest = append(rest, arg)
+	}
+	if len(rest) == 0 {
+		return errHelp
+	}
+	sub := rest[0]
+	tail := rest[1:]
+	if err := a.verifyUser(allowRoot); err != nil {
+		return err
+	}
+	defaultPath := filepath.Join(a.Env.DataDir, "proxy-policy.json")
+
+	switch sub {
+	case "init":
+		outPath := defaultPath
+		force := false
+		for i := 0; i < len(tail); i++ {
+			if val, ok, err := consumeFlagValue(tail, &i, "-o", "--output"); ok {
+				if err != nil || strings.TrimSpace(val) == "" {
+					return errors.New("--output requires a file path")
+				}
+				outPath = strings.TrimSpace(val)
+				continue
+			}
+			switch tail[i] {
+			case "-h", "--help":
+				return errHelp
+			case "-f", "--force":
+				force = true
+			case "--allow-root":
+				allowRoot = true
+			default:
+				return fmt.Errorf("unknown proxy policy init option %q", tail[i])
+			}
+		}
+		if err := a.verifyUser(allowRoot); err != nil {
+			return err
+		}
+		if !force {
+			if _, err := os.Lstat(outPath); err == nil {
+				return fmt.Errorf("proxy policy file %s already exists (pass --force to overwrite)", outPath)
+			}
+		}
+		if err := config.EnsurePrivateDir(filepath.Dir(outPath)); err != nil {
+			return err
+		}
+		if err := os.WriteFile(outPath, proxypolicy.StarterPolicyJSON(), 0o600); err != nil {
+			return err
+		}
+		a.outf("Wrote starter proxy policy to %s (mode 0600).\n", outPath)
+		return nil
+
+	case "check":
+		polPath := defaultPath
+		sawPath := false
+		for i := 0; i < len(tail); i++ {
+			if val, ok, err := consumeFlagValue(tail, &i, "--policy"); ok {
+				if err != nil || strings.TrimSpace(val) == "" {
+					return errors.New("--policy requires a file path")
+				}
+				polPath = strings.TrimSpace(val)
+				sawPath = true
+				continue
+			}
+			switch tail[i] {
+			case "-h", "--help":
+				return errHelp
+			case "--allow-root":
+				allowRoot = true
+			default:
+				if strings.HasPrefix(tail[i], "-") {
+					return fmt.Errorf("unknown proxy policy check option %q", tail[i])
+				}
+				if sawPath {
+					return fmt.Errorf("unexpected extra argument %q", tail[i])
+				}
+				polPath = tail[i]
+				sawPath = true
+			}
+		}
+		if err := a.verifyUser(allowRoot); err != nil {
+			return err
+		}
+		p, warnings, err := proxypolicy.LoadCheckedFile(polPath, allowRoot)
+		if err != nil {
+			return err
+		}
+		for _, w := range warnings {
+			a.warnf("%s", w)
+		}
+		a.outf("OK: %s (%d rule(s), default=%s, response_review=%s)\n", polPath, len(p.Rules), p.DefaultAction, p.ResponseReview)
+		return nil
+
+	case "test":
+		polPath := ""
+		method := "GET"
+		var targetURL string
+		for i := 0; i < len(tail); i++ {
+			if val, ok, err := consumeFlagValue(tail, &i, "--policy"); ok {
+				if err != nil || strings.TrimSpace(val) == "" {
+					return errors.New("--policy requires a file path")
+				}
+				polPath = strings.TrimSpace(val)
+				continue
+			}
+			if val, ok, err := consumeFlagValue(tail, &i, "--method"); ok {
+				if err != nil || strings.TrimSpace(val) == "" {
+					return errors.New("--method requires an HTTP method")
+				}
+				method = strings.ToUpper(strings.TrimSpace(val))
+				continue
+			}
+			switch tail[i] {
+			case "-h", "--help":
+				return errHelp
+			case "--allow-root":
+				allowRoot = true
+			default:
+				if strings.HasPrefix(tail[i], "-") {
+					return fmt.Errorf("unknown proxy policy test option %q", tail[i])
+				}
+				if targetURL != "" {
+					return fmt.Errorf("unexpected extra argument %q", tail[i])
+				}
+				targetURL = tail[i]
+			}
+		}
+		if err := a.verifyUser(allowRoot); err != nil {
+			return err
+		}
+		if targetURL == "" {
+			return errors.New("proxy policy test requires a <URL>")
+		}
+		var p *proxypolicy.Policy
+		if polPath != "" {
+			var err error
+			p, _, err = proxypolicy.LoadCheckedFile(polPath, allowRoot)
+			if err != nil {
+				return err
+			}
+		} else if _, err := os.Lstat(defaultPath); err == nil {
+			p, _, err = proxypolicy.LoadCheckedFile(defaultPath, allowRoot)
+			if err != nil {
+				return err
+			}
+		} else {
+			p = proxypolicy.DefaultPolicy()
+		}
+		u, err := url.Parse(targetURL)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return fmt.Errorf("invalid URL %q", targetURL)
+		}
+		port := proxypolicy.DefaultPortForScheme(u.Scheme)
+		if pStr := u.Port(); pStr != "" {
+			if parsedPort, pErr := strconv.Atoi(pStr); pErr == nil {
+				port = parsedPort
+			}
+		}
+		path := u.EscapedPath()
+		if path == "" {
+			path = "/"
+		}
+		dec := proxypolicy.Evaluate(p, proxypolicy.EvalInput{
+			Scheme:   u.Scheme,
+			Method:   method,
+			Host:     u.Hostname(),
+			Port:     port,
+			Path:     path,
+			RawQuery: u.RawQuery,
+		}, nil)
+		a.outf("Decision: %s (reason=%s, review_response=%v, tls_mode=%s)\n", dec.Action, dec.Reason, dec.ReviewResponse, dec.TLSMode)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown proxy policy subcommand %q (expected init, check, or test)", sub)
+	}
+}
+
+// resolveProxyPolicyPath determines the single-source-of-truth proxy policy file for agbox run.
+func resolveProxyPolicyPath(explicitPath, dataDir string) (string, error) {
+	if explicitPath != "" {
+		if _, _, err := proxypolicy.LoadCheckedFile(explicitPath, false); err != nil {
+			return "", fmt.Errorf("invalid --proxy-policy %s: %w", explicitPath, err)
+		}
+		return explicitPath, nil
+	}
+	if dataDir == "" {
+		return "", nil
+	}
+	unifiedPath := filepath.Join(dataDir, "policy.json")
+	proxyPath := filepath.Join(dataDir, "proxy-policy.json")
+	_, uErr := os.Lstat(unifiedPath)
+	_, pErr := os.Lstat(proxyPath)
+	if uErr == nil && pErr == nil {
+		return "", fmt.Errorf("both %s and %s exist. Remove one or pass --proxy-policy explicitly", unifiedPath, proxyPath)
+	}
+	if uErr == nil {
+		if _, _, err := proxypolicy.LoadCheckedFile(unifiedPath, false); err != nil {
+			return "", fmt.Errorf("invalid unified policy %s: %w", unifiedPath, err)
+		}
+		return unifiedPath, nil
+	}
+	if pErr == nil {
+		if _, _, err := proxypolicy.LoadCheckedFile(proxyPath, false); err != nil {
+			return "", fmt.Errorf("invalid proxy policy %s: %w", proxyPath, err)
+		}
+		return proxyPath, nil
+	}
+	return "", nil
+}
+
+func (a *appRuntime) setupGuestProxy(ctx context.Context, sandbox string, optIn bool) error {
+	_, err := a.runGuestRootScript(ctx, sandbox, "setup guest proxy", "bash", msb.BuildGuestProxySetupScript(optIn))
+	return err
+}
+
+func (a *appRuntime) cleanupGuestProxy(ctx context.Context, sandbox string) error {
+	_, err := a.runGuestRootScript(ctx, sandbox, "cleanup guest proxy", "sh", msb.BuildGuestProxyCleanupScript())
+	return err
+}
+
+func describeProxyNetMode(noNet bool, netSpecs []string) string {
+	if noNet || msb.HasNetProxySpec(netSpecs) {
+		return "proxy-only"
+	}
+	if len(netSpecs) == 0 {
+		return "public + proxy"
+	}
+	return strings.Join(netSpecs, ",") + " + proxy"
+}

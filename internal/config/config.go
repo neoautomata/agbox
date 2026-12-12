@@ -88,6 +88,7 @@ type Env struct {
 	AllowOutsideHome bool
 	AllowRoot        bool
 	RemoteDefault    bool
+	ProxyDefault     bool
 }
 
 // FromLookup builds an Env from getenv and the resolved home directory path.
@@ -186,6 +187,10 @@ func FromLookup(homeReal string, getenv func(string) string) (Env, error) {
 	if err != nil {
 		return Env{}, err
 	}
+	proxyDefault, err := parseProxyDefault(getenv("AGBOX_PROXY"))
+	if err != nil {
+		return Env{}, err
+	}
 
 	return Env{
 		HomeReal:         cleanHome,
@@ -202,7 +207,20 @@ func FromLookup(homeReal string, getenv func(string) string) (Env, error) {
 		AllowOutsideHome: strings.TrimSpace(getenv("AGBOX_ALLOW_OUTSIDE_HOME")) == "1",
 		AllowRoot:        strings.TrimSpace(getenv("AGBOX_ALLOW_ROOT")) == "1",
 		RemoteDefault:    remoteDefault,
+		ProxyDefault:     proxyDefault,
 	}, nil
+}
+
+func parseProxyDefault(raw string) (bool, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", "0", "false", "no", "off":
+		return false, nil
+	case "1", "true", "yes", "on":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid AGBOX_PROXY %q: expected 1/true/yes/on or 0/false/no/off", raw)
+	}
 }
 
 // resolveLongestExistingAncestor resolves symlinks in the longest existing prefix of absPath.
@@ -479,6 +497,10 @@ type RunMeta struct {
 	AgentsMounted   bool          `json:"agents_mounted,omitempty"`
 	NoRemote        bool          `json:"no_remote,omitempty"`
 	RemoteBridge    bool          `json:"remote_bridge,omitempty"`
+	NoProxy         bool          `json:"no_proxy,omitempty"`
+	ProxyBridge     bool          `json:"proxy_bridge,omitempty"`
+	ProxyPolicy     string        `json:"proxy_policy,omitempty"`
+	ProxyOptIn      bool          `json:"proxy_opt_in,omitempty"`
 	Shares          []ShareRecord `json:"shares,omitempty"`
 }
 

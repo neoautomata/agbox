@@ -65,6 +65,8 @@ var allModes = []string{
 	"share",
 	"service",
 	"remote",
+	"review",
+	"proxy",
 	"run",
 	"suspend",
 	"resume",

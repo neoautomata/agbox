@@ -45,6 +45,21 @@ const (
 	// MaxDrainBytes is the runaway output drain ceiling before SIGKILL on remote.
 	MaxDrainBytes = 16 * 1024 * 1024
 
+	// DefaultStreamStdinBytes is the default total stdin byte cap for streaming commands.
+	DefaultStreamStdinBytes = 16 * 1024 * 1024
+
+	// DefaultStreamOutputBytes is the default total output byte cap for streaming commands.
+	DefaultStreamOutputBytes = 16 * 1024 * 1024
+
+	// MaxStreamBytesLimit is the upper policy ceiling for streaming stdin or output byte caps.
+	MaxStreamBytesLimit = 256 * 1024 * 1024
+
+	// MaxStreamChunkBytes bounds raw payload bytes in one streaming chunk frame.
+	MaxStreamChunkBytes = 64 * 1024
+
+	// CapabilityStreamExec advertises bidirectional streaming command support in HELLO.
+	CapabilityStreamExec = "stream_exec"
+
 	// MaxBridgeReqBytes bounds one serialized guest request written to the FUSE bridge.
 	MaxBridgeReqBytes = 512 * 1024
 
@@ -96,6 +111,10 @@ const (
 	FramePong       = "pong"
 	FrameExecReq    = "exec_req"
 	FrameExecResp   = "exec_resp"
+	FrameExecStdin  = "exec_stdin"
+	FrameExecStdout = "exec_stdout"
+	FrameExecStderr = "exec_stderr"
+	FrameExecExit   = "exec_exit"
 	FrameCancel     = "cancel"
 	FrameBye        = "bye"
 )
@@ -126,6 +145,7 @@ type HelloPayload struct {
 	MaxOutputBytes    int      `json:"max_output_bytes,omitempty"`
 	MaxStdinBytes     int      `json:"max_stdin_bytes,omitempty"`
 	MaxExecTimeoutSec int      `json:"max_exec_timeout_sec,omitempty"`
+	Capabilities      []string `json:"capabilities,omitempty"`
 }
 
 // CommitPayload carries the host 32-byte SHA-256 commitment in Move 1.
@@ -162,18 +182,43 @@ type CWDScope struct {
 
 // ExecRequest carries one approved command from the host broker to the remote daemon.
 type ExecRequest struct {
-	ReqID          string     `json:"req_id"`
-	Executable     string     `json:"executable"`
-	Args           []string   `json:"args,omitempty"`
-	CWD            string     `json:"cwd,omitempty"`
-	StdinB64       string     `json:"stdin_b64,omitempty"`
-	StdinSize      int        `json:"stdin_size,omitempty"`
-	StdinSHA256    string     `json:"stdin_sha256,omitempty"`
-	ExecTimeoutSec int        `json:"exec_timeout_sec,omitempty"`
-	MaxOutputBytes int        `json:"max_output_bytes,omitempty"`
-	Reason         string     `json:"reason,omitempty"`
-	AllowCWDScope  *CWDScope  `json:"allow_cwd_scope,omitempty"`
-	DenyCWDScopes  []CWDScope `json:"deny_cwd_scopes,omitempty"`
+	ReqID                string     `json:"req_id"`
+	Executable           string     `json:"executable"`
+	Args                 []string   `json:"args,omitempty"`
+	CWD                  string     `json:"cwd,omitempty"`
+	StdinB64             string     `json:"stdin_b64,omitempty"`
+	StdinSize            int        `json:"stdin_size,omitempty"`
+	StdinSHA256          string     `json:"stdin_sha256,omitempty"`
+	ExecTimeoutSec       int        `json:"exec_timeout_sec,omitempty"`
+	MaxOutputBytes       int        `json:"max_output_bytes,omitempty"`
+	Stream               bool       `json:"stream,omitempty"`
+	MaxStreamStdinBytes  int        `json:"max_stream_stdin_bytes,omitempty"`
+	MaxStreamOutputBytes int        `json:"max_stream_output_bytes,omitempty"`
+	Reason               string     `json:"reason,omitempty"`
+	AllowCWDScope        *CWDScope  `json:"allow_cwd_scope,omitempty"`
+	DenyCWDScopes        []CWDScope `json:"deny_cwd_scopes,omitempty"`
+}
+
+// StreamChunkPayload carries one streaming stdin, stdout, or stderr chunk.
+type StreamChunkPayload struct {
+	ReqID   string `json:"req_id"`
+	Seq     uint64 `json:"seq"`
+	DataB64 string `json:"data_b64,omitempty"`
+	EOF     bool   `json:"eof,omitempty"`
+}
+
+// ExecExitPayload carries final completion metadata for a streaming command.
+type ExecExitPayload struct {
+	ReqID         string `json:"req_id"`
+	Status        string `json:"status"`
+	ExitCode      int    `json:"exit_code"`
+	DurationMS    int64  `json:"duration_ms,omitempty"`
+	TimeoutSec    int    `json:"timeout_sec,omitempty"`
+	StdoutBytes   int64  `json:"stdout_bytes,omitempty"`
+	StderrBytes   int64  `json:"stderr_bytes,omitempty"`
+	Truncated     bool   `json:"truncated,omitempty"`
+	RedactedCount int    `json:"redacted_count,omitempty"`
+	OperatorNote  string `json:"operator_note,omitempty"`
 }
 
 // ExecResponse carries one command execution result from the remote daemon or host broker.
@@ -205,19 +250,23 @@ type GuestRequest struct {
 	CWD            string   `json:"cwd,omitempty"`
 	StdinB64       string   `json:"stdin_b64,omitempty"`
 	ExecTimeoutSec int      `json:"exec_timeout_sec,omitempty"`
+	Stream         bool     `json:"stream,omitempty"`
 	Reason         string   `json:"reason,omitempty"`
 }
 
 // BridgeMessage carries control and execution messages between the FUSE bridge and host broker.
 type BridgeMessage struct {
-	Op       string        `json:"op"`
-	SlotID   string        `json:"slot_id,omitempty"`
-	Request  *GuestRequest `json:"request,omitempty"`
-	Response *ExecResponse `json:"response,omitempty"`
-	Peer     string        `json:"peer,omitempty"`
-	RemoteID string        `json:"remote_id,omitempty"`
-	Policy   string        `json:"policy,omitempty"`
-	Error    string        `json:"error,omitempty"`
+	Op       string              `json:"op"`
+	SlotID   string              `json:"slot_id,omitempty"`
+	Request  *GuestRequest       `json:"request,omitempty"`
+	Response *ExecResponse       `json:"response,omitempty"`
+	Chunk    *StreamChunkPayload `json:"chunk,omitempty"`
+	Exit     *ExecExitPayload    `json:"exit,omitempty"`
+	Stream   bool                `json:"stream,omitempty"`
+	Peer     string              `json:"peer,omitempty"`
+	RemoteID string              `json:"remote_id,omitempty"`
+	Policy   string              `json:"policy,omitempty"`
+	Error    string              `json:"error,omitempty"`
 }
 
 // BridgeStatus describes the live state of one sandbox's remote command bridge.

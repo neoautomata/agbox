@@ -20,6 +20,7 @@ import (
 	"agbox/internal/msb"
 	"agbox/internal/pathsec"
 	"agbox/internal/persist"
+	"agbox/internal/proxybridge"
 	"agbox/internal/remotebridge"
 	"agbox/internal/vcsfuse"
 )
@@ -450,9 +451,51 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 		}
 	}
 
+	proxyBridge := false
+	proxyPolicyPath := ""
+	wantProxy := a.Env.ProxyDefault
+	if opts.Proxy || opts.ProxyPolicy != "" || opts.ProxyOptIn {
+		wantProxy = true
+	} else if opts.NoProxy {
+		wantProxy = false
+	}
+	if wantProxy {
+		if !dataDirSupportsRemoteBridge(a.Env.DataDir) {
+			return fmt.Errorf("DATA_DIR (%s) contains unsupported characters for the proxy FUSE bridge", a.Env.DataDir)
+		}
+		if a.StartProxyBridge == nil {
+			return errors.New("proxy FUSE bridge starter is not configured")
+		}
+		var pErr error
+		proxyPolicyPath, pErr = resolveProxyPolicyPath(opts.ProxyPolicy, a.Env.DataDir)
+		if pErr != nil {
+			return pErr
+		}
+		proxyDir := filepath.Join(runFilterDir, "proxy")
+		proxySock := filepath.Join(runFilterDir, "proxy.sock")
+		if err := config.EnsurePrivateDir(proxyDir); err != nil {
+			return err
+		}
+		netModeLabel := describeProxyNetMode(opts.NoNet, opts.NetSpecs)
+		if _, fErr := a.StartProxyBridge(proxyDir, proxySock, proxyPolicyPath, netModeLabel); fErr != nil {
+			return fmt.Errorf("proxy FUSE bridge failed for /home/agent/.agbox-proxy (%w). Fix FUSE or pass --no-proxy", fErr)
+		}
+		proxyBridge = true
+		volumes = append(volumes, msb.VolumeSpec{
+			HostPath:  proxyDir,
+			GuestPath: proxybridge.GuestMountPath,
+			ReadOnly:  false,
+			StatVirt:  "off",
+		})
+	}
+
 	meta.WorkspaceHub = workspaceHub
 	meta.RemoteBridge = remoteBridge
 	meta.NoRemote = opts.NoRemote || !remoteBridge
+	meta.ProxyBridge = proxyBridge
+	meta.NoProxy = opts.NoProxy || !proxyBridge
+	meta.ProxyPolicy = proxyPolicyPath
+	meta.ProxyOptIn = opts.ProxyOptIn
 	meta.Shares = shareRecords
 	if err := config.SaveRunMeta(metaPath, meta); err != nil {
 		return fmt.Errorf("write run metadata: %w", err)
@@ -506,6 +549,13 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 		if err := a.setupGuestRemote(runCtx, runSandbox); err != nil {
 			return err
 		}
+	}
+	if proxyBridge {
+		if err := a.setupGuestProxy(runCtx, runSandbox, opts.ProxyOptIn); err != nil {
+			return err
+		}
+		a.logf("Proxy active (%s). Attach reviewer in another terminal: agbox review --sandbox %s",
+			describeProxyNetMode(opts.NoNet, opts.NetSpecs), runSandbox)
 	}
 	includeRemoteInstr := remoteBridge && !opts.NoRules
 	if mountRules || includeRemoteInstr {

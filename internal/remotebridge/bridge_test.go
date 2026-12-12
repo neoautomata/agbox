@@ -1133,7 +1133,7 @@ func TestBridgeDirectFUSENodesWithoutDevFuse(t *testing.T) {
 
 	// bridgeRootNode Getattr, Readdir, Lookup.
 	var attr fuse.AttrOut
-	if errno := root.Getattr(ctx, nil, &attr); errno != 0 || attr.Mode != fuse.S_IFDIR|0o555 || attr.Nlink != 5 {
+	if errno := root.Getattr(ctx, nil, &attr); errno != 0 || attr.Mode != fuse.S_IFDIR|0o555 || attr.Nlink != 6 {
 		t.Fatalf("unexpected root Getattr: errno=%v attr=%+v", errno, attr)
 	}
 	rootEntries := collectDirEntries(t, func() fs.DirStream {
@@ -1143,7 +1143,7 @@ func TestBridgeDirectFUSENodesWithoutDevFuse(t *testing.T) {
 		}
 		return ds
 	}())
-	for _, want := range []string{"bin", "INSTRUCTIONS.md", "req", "done", "resp"} {
+	for _, want := range []string{"bin", "INSTRUCTIONS.md", "req", "done", "resp", "stream"} {
 		if _, ok := rootEntries[want]; !ok {
 			t.Fatalf("missing root entry %q in %+v", want, rootEntries)
 		}
