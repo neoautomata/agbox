@@ -453,8 +453,10 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 
 	proxyBridge := false
 	proxyPolicyPath := ""
-	wantProxy := a.Env.ProxyDefault
-	if opts.Proxy || opts.ProxyPolicy != "" || opts.ProxyOptIn {
+	explicitProxy := opts.Proxy || opts.ProxyPolicy != "" || opts.ProxyOptIn || msb.HasNetProxySpec(opts.NetSpecs)
+	netDisablesDefaultProxy := opts.NoNet || hasNetNoneOrDenySpec(opts.NetSpecs)
+	wantProxy := a.Env.ProxyDefault && !netDisablesDefaultProxy
+	if explicitProxy {
 		wantProxy = true
 	} else if opts.NoProxy {
 		wantProxy = false
@@ -467,7 +469,7 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 			return errors.New("proxy FUSE bridge starter is not configured")
 		}
 		var pErr error
-		proxyPolicyPath, pErr = resolveProxyPolicyPath(opts.ProxyPolicy, a.Env.DataDir)
+		proxyPolicyPath, pErr = resolveProxyPolicyPath(opts.ProxyPolicy, a.Env.DataDir, opts.AllowRoot || a.Env.AllowRoot)
 		if pErr != nil {
 			return pErr
 		}
@@ -477,7 +479,7 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 			return err
 		}
 		netModeLabel := describeProxyNetMode(opts.NoNet, opts.NetSpecs)
-		if _, fErr := a.StartProxyBridge(proxyDir, proxySock, proxyPolicyPath, netModeLabel); fErr != nil {
+		if _, fErr := a.StartProxyBridge(proxyDir, proxySock, proxyPolicyPath, netModeLabel, !willDetach); fErr != nil {
 			return fmt.Errorf("proxy FUSE bridge failed for /home/agent/.agbox-proxy (%w). Fix FUSE or pass --no-proxy", fErr)
 		}
 		proxyBridge = true

@@ -659,6 +659,7 @@ func TestParseRunMetaNegativeInputs(t *testing.T) {
 		{"invalid share vcs_policy", `{"sandbox": "s1", "shares": [{"index": 0, "vcs_policy": "bad"}]}`},
 		{"read-only share with vcs-hooks", `{"sandbox": "s1", "read_only": true, "shares": [{"index": 0, "guest_name": "g1", "vcs_policy": "vcs-hooks"}]}`},
 		{"conflicting remote_bridge and no_remote", `{"sandbox": "s1", "remote_bridge": true, "no_remote": true}`},
+		{"conflicting proxy_bridge and no_proxy", `{"sandbox": "s1", "proxy_bridge": true, "no_proxy": true}`},
 		{"uppercase VCS-HOOKS on ro share", `{"sandbox": "s1", "read_only": true, "shares": [{"index": 0, "guest_name": "repo", "is_dir": true, "vcs_policy": "VCS-HOOKS"}]}`},
 		{"uppercase VCS policy", `{"sandbox": "s1", "shares": [{"index": 0, "guest_name": "repo", "is_dir": true, "vcs_policy": "VCS"}]}`},
 		{"whitespace VCS policy", `{"sandbox": "s1", "shares": [{"index": 0, "guest_name": "repo", "is_dir": true, "vcs_policy": " mask "}]}`},

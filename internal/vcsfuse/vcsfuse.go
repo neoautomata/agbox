@@ -67,22 +67,22 @@ const (
 var nextSafeFileID atomic.Uint64
 
 // closeFD closes a read-only, O_PATH, or failed-setup file descriptor.
-// Ignoring the close status is safe because no buffered writes depend on it.
 func closeFD(fd int) {
+	// Ignore close status because no buffered writes depend on this descriptor.
 	_ = unix.Close(fd)
 }
 
 // closeIgnoreErr closes a read-only, socket, listener, or already-revoked resource.
-// Ignoring the close status is safe because callers already handled prior I/O errors.
 func closeIgnoreErr(c io.Closer) {
 	if c != nil {
+		// Ignore close status because callers already handled prior I/O errors.
 		_ = c.Close()
 	}
 }
 
 // stderrf writes a diagnostic message to os.Stderr.
-// The helper ignores write errors because diagnostic output cannot change daemon state.
 func stderrf(format string, args ...any) {
+	// Ignore stderr write errors because diagnostic output cannot change daemon state.
 	_, _ = fmt.Fprintf(os.Stderr, format, args...)
 }
 
@@ -183,14 +183,15 @@ func isProtectedVCSHookRelPath(relPath string) bool {
 	inGitSafeData := false
 	inJJ := false
 	inJJSafeData := false
-	inSvnOrPijul := false
+	inSvn := false
+	inPijul := false
 	inDarcs := false
 	inHg := false
 	inSl := false
 	inBzr := false
 
 	for i, seg := range segs {
-		if (inGit || inJJ || inSvnOrPijul) && seg == "hooks" {
+		if (inGit || inJJ || inSvn || inPijul) && seg == "hooks" {
 			return true
 		}
 		if inGit && !inGitSafeData && (seg == "config" || seg == "config.worktree" || seg == "commondir" || seg == "gitdir") {
@@ -199,13 +200,16 @@ func isProtectedVCSHookRelPath(relPath string) bool {
 		if inJJ && !inJJSafeData && (seg == "config.toml" || seg == "git_target" || (!inGit && seg == "config")) {
 			return true
 		}
+		if inPijul && seg == "config" {
+			return true
+		}
 		if inDarcs && seg == "prefs" {
 			return true
 		}
-		if inHg && i > 0 && segs[i-1] == ".hg" && strings.HasPrefix(seg, "hgrc") {
+		if inHg && i > 0 && segs[i-1] == ".hg" && (strings.HasPrefix(seg, "hgrc") || seg == "sharedpath" || seg == "requires") {
 			return true
 		}
-		if inSl && (seg == "config" || strings.HasPrefix(seg, "hgrc")) {
+		if inSl && (seg == "config" || strings.HasPrefix(seg, "hgrc") || seg == "sharedpath" || seg == "requires") {
 			return true
 		}
 		if inBzr && (seg == "branch.conf" || seg == "locations.conf") {
@@ -241,8 +245,10 @@ func isProtectedVCSHookRelPath(relPath string) bool {
 			inGit = false
 			gitRootIdx = -1
 			inGitSafeData = false
-		case ".svn", ".pijul":
-			inSvnOrPijul = true
+		case ".svn":
+			inSvn = true
+		case ".pijul":
+			inPijul = true
 		case "_darcs":
 			inDarcs = true
 		case ".hg":
@@ -978,7 +984,7 @@ func isWriteOpenFlags(flags uint32) bool {
 }
 
 func sanitizeOpenFlags(flags uint32, readOnly bool) int {
-	stripped := uint32(syscall.O_APPEND | fuse.FMODE_EXEC | os.O_CREATE | syscall.O_EXCL | syscall.O_NOCTTY)
+	stripped := uint32(syscall.O_APPEND | fuse.FMODE_EXEC | os.O_CREATE | syscall.O_EXCL | syscall.O_NOCTTY | unix.O_NOFOLLOW)
 	openFlags := int(flags &^ stripped)
 	if readOnly {
 		openFlags = (openFlags &^ (syscall.O_WRONLY | syscall.O_RDWR | syscall.O_APPEND | syscall.O_TRUNC | os.O_CREATE)) | syscall.O_RDONLY
@@ -3425,9 +3431,10 @@ func launchFilterDaemon(cfg daemonLaunchConfig) (int, error) {
 		case <-time.After(timeout + 100*time.Millisecond):
 			stopFailedChild(false)
 			closeIgnoreErr(pipeW)
-			// Pipe write status is irrelevant after startup timeout teardown.
-			writeErr := <-writeDone
-			_ = writeErr
+			if drainErr := <-writeDone; drainErr != nil {
+				// Startup already timed out. Drain writeDone and discard the teardown error.
+				_ = drainErr
+			}
 			return 0, appendDaemonStderr(fmt.Errorf("timed out writing %s bootstrap pipe", cfg.label), errPath)
 		}
 	}

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"agbox/internal/config"
+	"agbox/internal/msb"
 )
 
 const (
@@ -66,6 +67,10 @@ type Spec struct {
 	NoAgentCache bool             `json:"no_agent_cache,omitempty"`
 	Remote       bool             `json:"remote,omitempty"`
 	NoRemote     bool             `json:"no_remote,omitempty"`
+	Proxy        bool             `json:"proxy,omitempty"`
+	NoProxy      bool             `json:"no_proxy,omitempty"`
+	ProxyPolicy  string           `json:"proxy_policy,omitempty"`
+	ProxyOptIn   bool             `json:"proxy_opt_in,omitempty"`
 	EnvFile      string           `json:"env_file,omitempty"`
 }
 
@@ -206,6 +211,18 @@ func validateSpec(spec Spec) error {
 	}
 	if spec.Remote && spec.NoRemote {
 		return fmt.Errorf("service %q cannot combine remote and no_remote", spec.Name)
+	}
+	if spec.Proxy && spec.NoProxy {
+		return fmt.Errorf("service %q cannot combine proxy and no_proxy", spec.Name)
+	}
+	if spec.NoProxy && (spec.ProxyPolicy != "" || spec.ProxyOptIn) {
+		return fmt.Errorf("service %q cannot combine no_proxy with proxy_policy or proxy_opt_in", spec.Name)
+	}
+	if msb.HasNetProxySpec(spec.NetSpecs) && spec.NoProxy {
+		return fmt.Errorf("service %q cannot combine net=proxy with no_proxy", spec.Name)
+	}
+	if spec.ProxyPolicy != "" && hasControlChars(spec.ProxyPolicy) {
+		return fmt.Errorf("service %q proxy_policy %q must not contain control characters", spec.Name, spec.ProxyPolicy)
 	}
 	if spec.EnvFile != "" && (!filepath.IsAbs(spec.EnvFile) || hasControlChars(spec.EnvFile)) {
 		return fmt.Errorf("service %q env_file %q must be an absolute path without control characters", spec.Name, spec.EnvFile)

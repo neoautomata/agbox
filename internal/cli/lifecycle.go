@@ -604,7 +604,7 @@ func (a *appRuntime) resumeSandboxTracked(ctx context.Context, opts resumeOpts) 
 			return false, err
 		}
 		mountsActive = true
-		if _, fErr := a.StartProxyBridge(proxyDir, proxySock, meta.ProxyPolicy, "resumed"); fErr != nil {
+		if _, fErr := a.StartProxyBridge(proxyDir, proxySock, meta.ProxyPolicy, "resumed", !willDetach); fErr != nil {
 			return false, fmt.Errorf("remount proxy FUSE bridge for %s: %w", opts.Sandbox, fErr)
 		}
 	}
@@ -652,7 +652,9 @@ func (a *appRuntime) resumeSandboxTracked(ctx context.Context, opts resumeOpts) 
 		}
 		a.logf("Proxy active. Attach reviewer in another terminal: agbox review --sandbox %s", opts.Sandbox)
 	} else {
-		_ = a.cleanupGuestProxy(runCtx, opts.Sandbox)
+		if cErr := a.cleanupGuestProxy(runCtx, opts.Sandbox); cErr != nil {
+			a.warnf("Could not remove stale guest proxy settings in %s: %v", opts.Sandbox, cErr)
+		}
 	}
 	hasRulesMount := meta.RulesMounted && !effNoRules && hasRules
 	includeRemoteInstr := meta.RemoteBridge && !effNoRules

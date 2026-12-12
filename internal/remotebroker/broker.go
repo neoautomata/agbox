@@ -112,6 +112,8 @@ type Broker struct {
 
 	// Remote TLS link state.
 	remoteMu    sync.Mutex
+	remoteAddr  string
+	noRemote    bool
 	remoteConn  *tls.Conn
 	remoteHello remoteproto.HelloPayload
 	pinnedSrvFP [32]byte
@@ -199,11 +201,15 @@ func (b *Broker) logAudit(entry AuditEntry) {
 
 // New checks policy and flags before dialing the remote daemon.
 func New(cfg Config) (*Broker, error) {
-	if strings.TrimSpace(cfg.RemoteAddr) == "" {
-		return nil, errors.New("remote address <HOST:PORT> must not be empty")
-	}
-	if _, _, err := net.SplitHostPort(cfg.RemoteAddr); err != nil {
-		return nil, fmt.Errorf("invalid remote address %q (expected HOST:PORT): %w", cfg.RemoteAddr, err)
+	cfg.RemoteAddr = strings.TrimSpace(cfg.RemoteAddr)
+	if cfg.RemoteAddr == "" {
+		if cfg.NoProxy {
+			return nil, errors.New("remote address <HOST:PORT> must not be empty")
+		}
+	} else {
+		if _, _, err := net.SplitHostPort(cfg.RemoteAddr); err != nil {
+			return nil, fmt.Errorf("invalid remote address %q (expected HOST:PORT): %w", cfg.RemoteAddr, err)
+		}
 	}
 	if cfg.MaxOutputBytes > remoteproto.MaxOutputBytes {
 		return nil, fmt.Errorf("--max-output %d exceeds hard limit %d bytes", cfg.MaxOutputBytes, remoteproto.MaxOutputBytes)
@@ -277,6 +283,8 @@ func New(cfg Config) (*Broker, error) {
 		reloader:       reloader,
 		audit:          audit,
 		cliRedactRules: cliRedactRules,
+		remoteAddr:     cfg.RemoteAddr,
+		noRemote:       cfg.NoRemote || cfg.RemoteAddr == "",
 		respWaiters:    make(map[string]chan remoteproto.ExecResponse),
 		switchReqCh:    make(chan switchRequest, 1),
 		outputReview:   cfg.OutputReview,
@@ -465,18 +473,18 @@ func (b *Broker) Run(ctx context.Context) error {
 		b.outf("[agbox-remote] Audit log: %s\n", b.audit.Path())
 	}
 
-	if b.cfg.RemoteAddr != "" && !b.cfg.NoRemote {
+	defer b.sendByeAndClose()
+	defer b.detachProxyBridge()
+	if b.getRemoteAddr() != "" && !b.isNoRemote() {
 		pairCtx, stopPairSig := signal.NotifyContext(ctx, syscall.SIGINT)
 		err = b.pairRemote(pairCtx)
 		stopPairSig()
 		if err != nil {
 			return err
 		}
-		defer b.sendByeAndClose()
 	} else {
 		b.outln("[agbox-review] Running in proxy review mode (press [n] when idle to connect a remote daemon).")
 	}
-	defer b.detachProxyBridge()
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -512,7 +520,7 @@ func (b *Broker) Run(ctx context.Context) error {
 	go b.policyWatchLoop(runCtx)
 
 	// Background remote reader + automatic reconnect loop when paired.
-	if b.cfg.RemoteAddr != "" && !b.cfg.NoRemote {
+	if b.getRemoteAddr() != "" && !b.isNoRemote() {
 		go b.remoteSupervisorLoop(runCtx, cancelRun)
 	}
 
@@ -522,12 +530,27 @@ func (b *Broker) Run(ctx context.Context) error {
 	return b.ttyActorLoop(runCtx, cancelRun)
 }
 
+func (b *Broker) getRemoteAddr() string {
+	b.remoteMu.Lock()
+	addr := b.remoteAddr
+	b.remoteMu.Unlock()
+	return addr
+}
+
+func (b *Broker) isNoRemote() bool {
+	b.remoteMu.Lock()
+	nr := b.noRemote
+	b.remoteMu.Unlock()
+	return nr
+}
+
 func (b *Broker) pairRemote(ctx context.Context) error {
-	b.outf("[agbox-remote] Connecting to %s...\n", b.cfg.RemoteAddr)
+	addr := b.getRemoteAddr()
+	b.outf("[agbox-remote] Connecting to %s...\n", addr)
 	dialer := &net.Dialer{Timeout: remoteproto.HandshakeTimeout}
-	rawConn, err := dialer.DialContext(ctx, "tcp", b.cfg.RemoteAddr)
+	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return fmt.Errorf("connect to %s: %w", b.cfg.RemoteAddr, err)
+		return fmt.Errorf("connect to %s: %w", addr, err)
 	}
 	tlsConn := tls.Client(rawConn, remoteproto.ClientTLSConfig(b.id, nil))
 	closeOnErr := true
@@ -540,7 +563,7 @@ func (b *Broker) pairRemote(ctx context.Context) error {
 	// Ignore deadline error because the TLS handshake fails closed on a broken socket.
 	_ = tlsConn.SetDeadline(time.Now().Add(remoteproto.HandshakeTimeout))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return fmt.Errorf("TLS 1.3 handshake with %s: %w", b.cfg.RemoteAddr, err)
+		return fmt.Errorf("TLS 1.3 handshake with %s: %w", addr, err)
 	}
 	st := tlsConn.ConnectionState()
 	if len(st.PeerCertificates) != 1 {
@@ -634,7 +657,7 @@ func (b *Broker) pairRemote(ctx context.Context) error {
 		}
 	}()
 
-	confirmed, err := b.confirmPairing(promptCtx, b.cfg.RemoteAddr, helloR, sas)
+	confirmed, err := b.confirmPairing(promptCtx, addr, helloR, sas)
 	if err != nil || !confirmed {
 		// Send best-effort rejection frame before closing the connection.
 		_, _ = remoteproto.WriteFrame(tlsConn, remoteproto.FramePairReject, remoteproto.PairDecisionPayload{Reason: "rejected"}, remoteproto.PreAuthMaxFrameBytes)
@@ -686,7 +709,7 @@ func (b *Broker) pairRemote(ctx context.Context) error {
 		remoteproto.SanitizeLine(helloR.User),
 		remoteproto.SanitizeLine(helloR.Host),
 		helloR.UID,
-		remoteproto.SanitizeLine(b.cfg.RemoteAddr),
+		remoteproto.SanitizeLine(addr),
 		remoteproto.SanitizeLine(helloR.DefaultCWD))
 	return nil
 }
@@ -724,8 +747,9 @@ func (b *Broker) sendByeAndClose() {
 	b.remoteMu.Unlock()
 	if conn != nil {
 		b.remoteWrite.Lock()
-		// Ignore deadline and BYE frame write errors during best-effort shutdown.
+		// Ignore deadline error during best-effort shutdown.
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		// Ignore BYE frame write error during best-effort shutdown.
 		_, _ = remoteproto.WriteFrame(conn, remoteproto.FrameBye, nil, remoteproto.PreAuthMaxFrameBytes)
 		b.remoteWrite.Unlock()
 		// Ignore close error during shutdown.
@@ -768,6 +792,7 @@ func (b *Broker) remoteSupervisorLoop(ctx context.Context, cancelRun context.Can
 		}
 		if remoteBye {
 			b.failAllRespWaiters()
+			b.cancelActiveStreamBySlot("")
 			b.queueLog("[agbox-remote] Remote daemon closed the session cleanly.")
 			cancelRun()
 			b.signalWake()
@@ -777,8 +802,9 @@ func (b *Broker) remoteSupervisorLoop(ctx context.Context, cancelRun context.Can
 			return
 		}
 
-		// Fail any in-flight exec waiter on unexpected TCP drop.
+		// Fail any in-flight exec waiter and cancel any active stream on unexpected TCP drop.
 		b.failAllRespWaiters()
+		b.cancelActiveStreamBySlot("")
 		b.queueLog("[agbox-remote] Remote TCP connection lost. Attempting reconnect with pinned certificate...")
 		b.signalWake()
 
@@ -879,12 +905,13 @@ func (b *Broker) readRemoteUntilDrop(ctx context.Context, conn *tls.Conn) bool {
 
 func (b *Broker) reconnectOnce(ctx context.Context) error {
 	b.remoteMu.Lock()
+	addr := b.remoteAddr
 	pinned := b.pinnedSrvFP
 	sid := b.sessionID
 	b.remoteMu.Unlock()
 
 	dialer := &net.Dialer{Timeout: remoteproto.HandshakeTimeout}
-	rawConn, err := dialer.DialContext(ctx, "tcp", b.cfg.RemoteAddr)
+	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return err
 	}
@@ -1081,6 +1108,7 @@ func (b *Broker) sandboxAttachLoop(ctx context.Context) {
 
 		waitState = ""
 		b.remoteMu.Lock()
+		remoteAddr := b.remoteAddr
 		remoteID := fmt.Sprintf("%s@%s",
 			remoteproto.SanitizeLine(b.remoteHello.User),
 			remoteproto.SanitizeLine(b.remoteHello.Host))
@@ -1092,7 +1120,7 @@ func (b *Broker) sandboxAttachLoop(ctx context.Context) {
 		}
 
 		// Proxy-only sandbox or --no-remote: stay attached to proxy.sock until disconnect or switch.
-		if !chosen.HasBridge || b.cfg.NoRemote {
+		if !chosen.HasBridge || b.isNoRemote() {
 			b.sbMu.Lock()
 			if b.switchSeq == mySeq {
 				b.activeSB = chosen.Name
@@ -1114,7 +1142,7 @@ func (b *Broker) sandboxAttachLoop(ctx context.Context) {
 			continue
 		}
 
-		conn, err := remotebridge.DialAttach(chosen.SockPath, b.cfg.RemoteAddr, remoteID, b.reloader.Path())
+		conn, err := remotebridge.DialAttach(chosen.SockPath, remoteAddr, remoteID, b.reloader.Path())
 		if err != nil {
 			b.queueLog(fmt.Sprintf("[agbox-remote] Could not attach to %s (%v). Retrying...", chosen.Name, err))
 			b.signalWake()
@@ -1235,7 +1263,7 @@ func (b *Broker) candidateEligible(c SandboxCandidate) bool {
 	if !b.cfg.NoProxy && c.HasProxyBridge {
 		return true
 	}
-	if !b.cfg.NoRemote && c.HasBridge {
+	if !b.isNoRemote() && c.HasBridge {
 		return true
 	}
 	return false
@@ -1280,6 +1308,7 @@ func (b *Broker) writeBridgeMessage(msg remoteproto.BridgeMessage) error {
 	}
 	b.bridgeWrite.Lock()
 	defer b.bridgeWrite.Unlock()
+	// Ignore deadline error because WriteFrame returns any socket failure.
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, err := remoteproto.WriteFrame(conn, "bridge", msg, remoteproto.PostAuthMaxFrameBytes)
 	return err
@@ -1385,6 +1414,25 @@ func (b *Broker) cancelSandboxRequests(sandbox string) {
 		_ = b.writeRemoteFrame(remoteproto.FrameCancel, remoteproto.CancelPayload{ReqID: reqID})
 	}
 	b.signalWake()
+}
+
+func (b *Broker) triggerSandboxReattach() {
+	b.sbMu.Lock()
+	if b.targetSB == "" && b.activeSB != "" {
+		b.targetSB = b.activeSB
+	}
+	target := b.targetSB
+	b.switchSeq++
+	req := switchRequest{name: target, seq: b.switchSeq}
+	select {
+	case <-b.switchReqCh:
+	default:
+	}
+	select {
+	case b.switchReqCh <- req:
+	default:
+	}
+	b.sbMu.Unlock()
 }
 
 func (b *Broker) requestSwitchSandbox(name string) {
@@ -1622,8 +1670,11 @@ func (b *Broker) printIdlePrompt() {
 		streamInfo = fmt.Sprintf(", streaming=%s", b.activeStream.reqID)
 	}
 	b.streamMu.Unlock()
+	b.queueMu.Lock()
+	proxyRuleCount := len(b.proxySessions)
+	b.queueMu.Unlock()
 	b.outf("\n[agbox-remote] Idle (sandbox=%s, output-review=%s, session-grants=%d, proxy-rules=%d%s) | [w] switch  [n] remote  [t] review  [c] rules  [k] cancel-stream  [q] quit: ",
-		sb, rev, len(b.sessionGrants), len(b.proxySessions), streamInfo)
+		sb, rev, len(b.sessionGrants), proxyRuleCount, streamInfo)
 }
 
 func (b *Broker) handleSwitchSandboxPrompt(ctx context.Context) {
@@ -1661,7 +1712,10 @@ func (b *Broker) handleSwitchSandboxPrompt(ctx context.Context) {
 }
 
 func (b *Broker) handleSessionGrantsPrompt(ctx context.Context) {
-	if len(b.sessionGrants) == 0 && len(b.proxySessions) == 0 {
+	b.queueMu.Lock()
+	proxySnap := append([]proxypolicy.SessionRule(nil), b.proxySessions...)
+	b.queueMu.Unlock()
+	if len(b.sessionGrants) == 0 && len(proxySnap) == 0 {
 		b.outln("[agbox-remote] No active exact-match session approvals.")
 		return
 	}
@@ -1672,9 +1726,9 @@ func (b *Broker) handleSessionGrantsPrompt(ctx context.Context) {
 				i+1, remoteproto.FormatShellPreview(g.Executable, g.Args), remoteproto.SanitizeLine(g.CWD), g.OutputReview)
 		}
 	}
-	if len(b.proxySessions) > 0 {
+	if len(proxySnap) > 0 {
 		b.outln("Active proxy session rules:")
-		for i, sr := range b.proxySessions {
+		for i, sr := range proxySnap {
 			b.outf("  [%d] %s %s %s:%d %s\n",
 				i+1, sr.Action, sr.Method, remoteproto.SanitizeLine(sr.Host), sr.Port, remoteproto.SanitizeLine(sr.PathPrefix))
 		}
@@ -1686,8 +1740,10 @@ func (b *Broker) handleSessionGrantsPrompt(ctx context.Context) {
 	}
 	if strings.ToLower(strings.TrimSpace(line)) == "y" {
 		b.sessionGrants = nil
+		b.queueMu.Lock()
 		b.proxySessions = nil
-		_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+		b.queueMu.Unlock()
+		b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 			Op:          "session_rule",
 			SessionRule: &remoteproto.ProxySessionRulePayload{Action: "clear"},
 		})
@@ -1709,6 +1765,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 	pol, denyAll, denyErr := b.reloader.Current()
 	b.remoteMu.Lock()
 	helloR := b.remoteHello
+	remoteAddr := b.remoteAddr
 	b.remoteMu.Unlock()
 	remoteID := fmt.Sprintf("%s@%s",
 		remoteproto.SanitizeLine(helloR.User),
@@ -1731,7 +1788,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 		b.errf("[agbox-remote] DENIED [%s] (policy in DENY-ALL: %v)\n", item.sandbox, denyErr)
 		b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
 		b.logAudit(AuditEntry{
-			Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
+			Sandbox: item.sandbox, RemotePeer: remoteAddr, RemoteID: remoteID,
 			ReqID: item.slotID, Executable: item.req.Executable, Args: item.req.Args,
 			CWD: item.req.CWD, StdinSize: len(stdinBytes), StdinSHA256: stdinSHA,
 			PolicyAction: "deny", OperatorEvent: "policy_deny_all", Status: remoteproto.StatusDenied, ExitCode: remoteproto.DenyExitCode,
@@ -1755,6 +1812,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 		StdinSize:      len(stdinBytes),
 		ExecTimeoutSec: item.req.ExecTimeoutSec,
 		MaxOutputBytes: 0,
+		Stream:         item.req.Stream,
 	}
 	dec := remotepolicy.Evaluate(pol, evalIn, b.sessionGrants)
 
@@ -1763,7 +1821,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 			item.sandbox, remoteproto.FormatShellPreview(item.req.Executable, item.req.Args), dec.Reason)
 		b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
 		b.logAudit(AuditEntry{
-			Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
+			Sandbox: item.sandbox, RemotePeer: remoteAddr, RemoteID: remoteID,
 			ReqID: item.slotID, Executable: item.req.Executable, Args: item.req.Args,
 			CWD: item.req.CWD, StdinSize: len(stdinBytes), StdinSHA256: stdinSHA,
 			PolicyAction: string(dec.Action), PolicyRuleID: dec.RuleID,
@@ -1813,7 +1871,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 		if !approved {
 			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, note))
 			b.logAudit(AuditEntry{
-				Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
+				Sandbox: item.sandbox, RemotePeer: remoteAddr, RemoteID: remoteID,
 				ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 				CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
 				PolicyAction: string(dec.Action), PolicyRuleID: dec.RuleID,
@@ -1837,7 +1895,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 			b.errf("[agbox-remote] DENIED [%s] (policy in DENY-ALL after Phase 1: %v)\n", item.sandbox, denyErrAfter)
 			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
 			b.logAudit(AuditEntry{
-				Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
+				Sandbox: item.sandbox, RemotePeer: remoteAddr, RemoteID: remoteID,
 				ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 				CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
 				PolicyAction: "deny", OperatorEvent: "policy_deny_all", Edited: edited,
@@ -1853,13 +1911,14 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 			StdinSize:      staged.StdinSize,
 			ExecTimeoutSec: staged.ExecTimeoutSec,
 			MaxOutputBytes: staged.MaxOutputBytes,
+			Stream:         useStream,
 		}, nil)
 		if reEval.Action == remotepolicy.ActionDeny {
 			b.outf("[agbox-remote] DENIED [%s] after policy reload: %s (%s)\n",
 				item.sandbox, remoteproto.FormatShellPreview(staged.Executable, staged.Args), reEval.Reason)
 			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
 			b.logAudit(AuditEntry{
-				Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
+				Sandbox: item.sandbox, RemotePeer: remoteAddr, RemoteID: remoteID,
 				ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 				CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
 				PolicyAction: string(reEval.Action), PolicyRuleID: reEval.RuleID,
@@ -1925,7 +1984,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 	if !ok {
 		b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
 		b.logAudit(AuditEntry{
-			Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
+			Sandbox: item.sandbox, RemotePeer: remoteAddr, RemoteID: remoteID,
 			ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 			CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
 			PolicyAction: string(dec.Action), PolicyRuleID: dec.RuleID,
@@ -1959,7 +2018,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 		b.errf("[agbox-remote] ERROR: remote daemon returned invalid base64 output for %s. Denying.\n", staged.ReqID)
 		b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, ""))
 		b.logAudit(AuditEntry{
-			Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
+			Sandbox: item.sandbox, RemotePeer: remoteAddr, RemoteID: remoteID,
 			ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 			CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
 			PolicyAction: string(dec.Action), PolicyRuleID: dec.RuleID,
@@ -1982,7 +2041,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 		if !approved {
 			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(item.slotID, note))
 			b.logAudit(AuditEntry{
-				Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
+				Sandbox: item.sandbox, RemotePeer: remoteAddr, RemoteID: remoteID,
 				ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 				CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
 				PolicyAction: string(dec.Action), PolicyRuleID: dec.RuleID,
@@ -2009,7 +2068,7 @@ func (b *Broker) processOneRequest(ctx context.Context, item *queuedRequest, que
 	}
 	b.sendBridgeResp(item.sandbox, item.slotID, resp)
 	b.logAudit(AuditEntry{
-		Sandbox: item.sandbox, RemotePeer: b.cfg.RemoteAddr, RemoteID: remoteID,
+		Sandbox: item.sandbox, RemotePeer: remoteAddr, RemoteID: remoteID,
 		ReqID: staged.ReqID, Executable: staged.Executable, Args: staged.Args,
 		CWD: staged.CWD, StdinSize: staged.StdinSize, StdinSHA256: staged.StdinSHA256,
 		PolicyAction: string(dec.Action), PolicyRuleID: dec.RuleID,
@@ -2273,7 +2332,7 @@ func (b *Broker) printPhase1Card(
 	b.outf("\n================ PHASE 1: REMOTE COMMAND REVIEW%s%s ================\n", tag, qStr)
 	b.outf("Sandbox:       %s\n", remoteproto.SanitizeLine(item.sandbox))
 	b.outf("Target:        %s@%s (uid=%d) [%s]\n",
-		remoteproto.SanitizeLine(helloR.User), remoteproto.SanitizeLine(helloR.Host), helloR.UID, remoteproto.SanitizeLine(b.cfg.RemoteAddr))
+		remoteproto.SanitizeLine(helloR.User), remoteproto.SanitizeLine(helloR.Host), helloR.UID, remoteproto.SanitizeLine(b.getRemoteAddr()))
 	if helloR.UID == 0 {
 		b.outln("WARNING:       REMOTE DAEMON IS RUNNING AS ROOT (uid=0)")
 	}
@@ -2662,7 +2721,7 @@ func (b *Broker) nonFileLineChan() <-chan lineReadResult {
 
 func (b *Broker) hasPendingWakeEvents() bool {
 	b.queueMu.Lock()
-	hasQ := len(b.queue) > 0
+	hasQ := len(b.queue) > 0 || len(b.proxyQueue) > 0
 	b.queueMu.Unlock()
 	if hasQ {
 		return true

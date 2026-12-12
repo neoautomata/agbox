@@ -164,8 +164,10 @@ type brokerSession struct {
 func (s *brokerSession) close() {
 	s.closeOne.Do(func() {
 		close(s.closed)
-		// Ignore close error because the broker session is shutting down.
-		_ = s.conn.Close()
+		if s.conn != nil {
+			// Ignore close error because the broker session is shutting down.
+			_ = s.conn.Close()
+		}
 	})
 }
 
@@ -407,7 +409,7 @@ func (b *Bridge) reaperLoop() {
 	}
 }
 
-// ReapExpired revokes and removes stale draft and unread completed slots.
+// ReapExpired revokes and removes stale draft, unread completed, and finished streaming slots.
 func (b *Bridge) ReapExpired(now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -415,6 +417,10 @@ func (b *Bridge) ReapExpired(now time.Time) {
 		switch sl.state {
 		case slotDraft:
 			if now.Sub(sl.createdAt) >= b.opts.DraftTTL {
+				b.deleteSlotLocked(id, sl)
+			}
+		case slotStreaming:
+			if !sl.doneAt.IsZero() && now.Sub(sl.doneAt) >= b.opts.DoneTTL {
 				b.deleteSlotLocked(id, sl)
 			}
 		case slotDone:
@@ -850,7 +856,7 @@ func (n *bridgeRootNode) Readdir(_ context.Context) (fs.DirStream, syscall.Errno
 		{Name: "req", Mode: fuse.S_IFDIR, Ino: 4},
 		{Name: "done", Mode: fuse.S_IFDIR, Ino: 5},
 		{Name: "resp", Mode: fuse.S_IFDIR, Ino: 6},
-		{Name: "stream", Mode: fuse.S_IFDIR, Ino: 7},
+		{Name: "stream", Mode: fuse.S_IFDIR, Ino: 8},
 	}), 0
 }
 
@@ -916,7 +922,7 @@ func (n *bridgeRootNode) Lookup(ctx context.Context, name string, out *fuse.Entr
 		out.SetTimes(nil, &mt, &mt)
 		out.SetEntryTimeout(0)
 		out.SetAttrTimeout(0)
-		return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFDIR, Ino: 7}), 0
+		return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFDIR, Ino: 8}), 0
 	default:
 		out.SetEntryTimeout(0)
 		return nil, syscall.ENOENT

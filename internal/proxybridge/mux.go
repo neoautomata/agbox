@@ -177,7 +177,7 @@ func (s *MuxSession) FeedTx(data []byte) error {
 		return net.ErrClosed
 	}
 	s.txParseBuf = append(s.txParseBuf, data...)
-	for len(s.txParseBuf) >= MuxHeaderBytes {
+	for !s.closed && len(s.txParseBuf) >= MuxHeaderBytes {
 		streamID := binary.BigEndian.Uint32(s.txParseBuf[0:4])
 		frameType := s.txParseBuf[4]
 		payloadLen := binary.BigEndian.Uint32(s.txParseBuf[5:9])
@@ -206,6 +206,11 @@ func (s *MuxSession) FeedTx(data []byte) error {
 			s.Close()
 			return err
 		}
+		if s.closed {
+			s.txParseBuf = nil
+			s.mu.Unlock()
+			return net.ErrClosed
+		}
 	}
 	s.mu.Unlock()
 	return nil
@@ -224,10 +229,12 @@ func (s *MuxSession) dispatchFrameLocked(streamID uint32, frameType uint8, paylo
 			return errors.New("invalid OPEN frame")
 		}
 		if _, exists := s.streams[streamID]; exists || s.reaping[streamID] {
+			// Ignore RST enqueue error when the session is closed or over the memory cap.
 			_ = s.enqueueFrameLocked(streamID, MuxFrameRst, nil)
 			return nil
 		}
 		if len(s.streams) >= s.maxStreams {
+			// Ignore RST enqueue error when the session is closed or over the memory cap.
 			_ = s.enqueueFrameLocked(streamID, MuxFrameRst, nil)
 			return nil
 		}
@@ -237,6 +244,7 @@ func (s *MuxSession) dispatchFrameLocked(streamID uint32, frameType uint8, paylo
 		case s.acceptCh <- st:
 		default:
 			delete(s.streams, streamID)
+			// Ignore RST enqueue error when the session is closed or over the memory cap.
 			_ = s.enqueueFrameLocked(streamID, MuxFrameRst, nil)
 		}
 		return nil
@@ -250,7 +258,10 @@ func (s *MuxSession) dispatchFrameLocked(streamID uint32, frameType uint8, paylo
 		err := st.pushReadData(payload)
 		s.mu.Lock()
 		if err != nil {
-			st.closeLocal(true)
+			delete(s.streams, streamID)
+			delete(s.reaping, streamID)
+			st.closeLocalNoRelease(true)
+			// Ignore RST enqueue error when the session is closed or over the memory cap.
 			_ = s.enqueueFrameLocked(streamID, MuxFrameRst, nil)
 		}
 		return nil
@@ -274,9 +285,8 @@ func (s *MuxSession) dispatchFrameLocked(streamID uint32, frameType uint8, paylo
 	case MuxFrameRst:
 		if st, ok := s.streams[streamID]; ok {
 			delete(s.streams, streamID)
-			s.mu.Unlock()
-			st.closeLocal(true)
-			s.mu.Lock()
+			delete(s.reaping, streamID)
+			st.closeLocalNoRelease(true)
 		}
 		return nil
 
@@ -334,6 +344,7 @@ func (s *MuxSession) ReadRx(dst []byte, waitDur time.Duration) (int, error) {
 	}
 	if len(s.rxQueue) == 0 {
 		if len(dst) >= MuxHeaderBytes {
+			// Empty keepalive payload never exceeds MuxMaxFramePayload, so encoding cannot fail.
 			ka, _ := EncodeMuxFrame(0, MuxFrameKeepalive, nil)
 			copy(dst, ka)
 			return MuxHeaderBytes, nil
@@ -427,7 +438,7 @@ func (st *MuxStream) addSendWindow(delta int64) {
 	st.mu.Unlock()
 }
 
-func (st *MuxStream) closeLocal(isReset bool) {
+func (st *MuxStream) closeLocalNoRelease(isReset bool) bool {
 	st.mu.Lock()
 	already := st.localClose
 	st.localClose = true
@@ -441,7 +452,11 @@ func (st *MuxStream) closeLocal(isReset bool) {
 	st.readCond.Broadcast()
 	st.writeCond.Broadcast()
 	st.mu.Unlock()
-	if !already {
+	return already
+}
+
+func (st *MuxStream) closeLocal(isReset bool) {
+	if !st.closeLocalNoRelease(isReset) {
 		st.sess.releaseStream(st.id)
 	}
 }
@@ -483,6 +498,7 @@ func (st *MuxStream) Read(p []byte) (int, error) {
 
 	var win [4]byte
 	binary.BigEndian.PutUint32(win[:], uint32(n))
+	// Ignore window update error when the session is already closed.
 	_ = st.sess.enqueueFrame(st.id, MuxFrameWindow, win[:])
 	return n, nil
 }
@@ -539,6 +555,7 @@ func (st *MuxStream) CloseWrite() error {
 
 // Close closes the stream and sends FIN to the peer.
 func (st *MuxStream) Close() error {
+	// Ignore FIN enqueue error when the session is already closed.
 	_ = st.sess.enqueueFrame(st.id, MuxFrameFin, nil)
 	st.closeLocal(false)
 	return nil

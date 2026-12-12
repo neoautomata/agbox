@@ -5,12 +5,16 @@
 ```mermaid
 flowchart TD
     CLI["Host CLI (agbox)"] --> HUB["vcsfuse Workspace Hub (1000:1000)"]
-    CLI --> BRIDGE["In-Memory Remote FUSE Bridge"]
+    CLI --> BRIDGE["In-Memory Remote FUSE Bridge (remotebridge)"]
+    CLI --> PROXY["In-Memory Proxy FUSE Bridge (proxybridge)"]
     CLI --> CACHE["Read-Only Caches (skills, rules, agents)"]
     CLI --> DISK["Profile ext4 Disk (disk.raw)"]
     HUB --> VM["msb microVM (agent 1000:1000)"]
     BRIDGE --> VM
-    BRIDGE -.-> REMOTE["agbox remote connect / serve (optional)"]
+    PROXY --> VM
+    BRIDGE -.-> REVIEW["agbox review / remote connect (optional)"]
+    PROXY -.-> REVIEW
+    REVIEW -.-> DAEMON["agbox remote serve (optional)"]
     CACHE --> VM
     DISK --> VM
 ```
@@ -115,7 +119,7 @@ The [User Guide](USER_GUIDE.md) covers live shares (`agbox share`), remote comma
 - **Safe-by-Default.** `agbox` masks VCS metadata and blocks local, private, multicast, and cloud metadata ranges. Each override needs an explicit flag or environment variable.
 - **Fail closed.** If a check fails, `agbox` stops. It never falls back to weaker isolation. Two overrides can weaken isolation: `--no-mask` and `AGBOX_MASK_VCS=auto`.
 - **Snapshots.** `agbox create-base` builds `agbox:v1`. `agbox edit-base` saves `agbox:v<N+1>`. `agbox run` restores a snapshot into `agbox-<name>` or `agbox-run-<pid>`. It deletes that sandbox on exit unless you pass `--persist`, detach, or suspend.
-- **One binary.** One static binary serves the CLI, `agbox __filter` (`vcsfuse` and `remotebridge`), and in-VM `agbox-remote`. It also runs the host broker (`agbox remote connect`) and remote daemon (`agbox remote serve`).
+- **One binary.** One static binary serves the CLI, `agbox __filter` (`vcsfuse`, `remotebridge`, and `-proxy` for `proxybridge`), and in-VM `agbox-remote` and `agbox-proxy`. It also runs `agbox review`, `agbox proxy`, `agbox remote connect`, and `agbox remote serve`.
 - **Non-root guest.** The guest user is `agent` (`1000:1000`) with passwordless `sudo`. The FUSE Workspace Hub shows shared files as `1000:1000` (`stat-virt=off`). `agbox` mounts read-only caches with `uid=1000,gid=1000`.
 - **Secrets on stdin.** `agbox` never stores API keys in a snapshot. It never puts secrets in CLI arguments, where `/proc/<pid>/cmdline` exposes them. It streams them over `stdin` into `/home/agent/.agbox-keys.sh` (mode `0600`).
 
@@ -134,6 +138,8 @@ The [User Guide](USER_GUIDE.md) covers live shares (`agbox share`), remote comma
 1. `allow@public` permits outbound public traffic for model APIs and package mirrors.
 
 With `--serve`, `agbox` also adds `--net-rule allow:ingress@loopback:tcp:3000` and forwards a host port bound to `127.0.0.1`.
+
+Pass `--net proxy` to enforce proxy-only egress through the host proxy bridge (`127.0.0.1:18080` in the guest). Pass `--proxy` to add the proxy on top of another `--net` profile. Pass `--proxy-opt-in` to export `AGBOX_PROXY_URL` and CA trust without global `HTTP_PROXY` variables.
 
 > [!WARNING]
 > `--net all` permits all outbound traffic.
@@ -191,6 +197,7 @@ With `--serve`, `agbox` also adds `--net-rule allow:ingress@loopback:tcp:3000` a
 | Resume checks | `cli`, `install.sh` | Checks FUSE, KVM, and an offline sandbox during setup. Checks shares, caches, and profiles again on resume. |
 | User services | `service`, `cli` | Saves mode `0600` specs. Requires a regular `--env-file` (mode `0600` or stricter, no symlinks). Keeps secrets out of `agbox@.service`. Stops the microVM before FUSE unmount (`KillMode=mixed`). |
 | Remote command broker | `remoteproto`, `remotepolicy`, `remotebridge`, `remoteclient`, `remotedaemon`, `remotebroker` | Pairs over TLS 1.3 mTLS and Vaudenay 60-bit SAS. Uses an in-memory bridge (`remote.sock` with `SO_PEERCRED`) and returns uniform `exit 126` on deny. Enforces `deny > ask > allow`, fail-closed hot-reload, two-phase review, baseline redaction, `PR_SET_NO_NEW_PRIVS`, and pinned `cwd`. |
+| HTTP/HTTPS proxy | `proxypolicy`, `proxybridge`, `proxyclient`, `remotebroker` | Uses an ephemeral per-sandbox ECDSA CA and `proxy.sock` with `SO_PEERCRED`. Runs pre-DNS policy checks, SSRF-safe dialing, and fail-closed hot-reload. Disables redirect auto-follow and supports Phase 2 response review. |
 
 </details>
 
@@ -198,7 +205,7 @@ With `--serve`, `agbox` also adds `--net-rule allow:ingress@loopback:tcp:3000` a
 
 ```text
 agbox/
-├── cmd/agbox/         Entrypoint. Routes agbox-remote, __filter (vcsfuse/remotebridge), and cli.
+├── cmd/agbox/         Entrypoint. Routes agbox-remote, agbox-proxy, __filter (vcsfuse/remotebridge/proxybridge), and cli.
 ├── internal/
 │   ├── cli/           Argument parsers and mode execution. Main is the only export.
 │   ├── complete/      Shell completion engine and bash script generator.
@@ -207,6 +214,9 @@ agbox/
 │   ├── msb/           Argument builders, network rules, categories, Runner interface.
 │   ├── pathsec/       Path validation, share parsing, blocklists, alias checks.
 │   ├── persist/       Credential capture, agent cache, skills, rules, profiles.
+│   ├── proxybridge/   In-memory proxy FUSE bridge, ephemeral CA, MITM proxy, proxy.sock.
+│   ├── proxyclient/   Stateless guest TCP-to-FUSE forwarder (agbox-proxy on 127.0.0.1:18080).
+│   ├── proxypolicy/   Strict JSON HTTP/HTTPS proxy policy evaluator and fail-closed hot-reloader.
 │   ├── remotebridge/  In-memory FUSE virtual bridge and remote.sock control server.
 │   ├── remotebroker/  Host interactive approval broker, editor, and redacted audit log.
 │   ├── remoteclient/  In-VM agbox-remote CLI client.

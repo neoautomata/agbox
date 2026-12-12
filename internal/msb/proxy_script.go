@@ -1,13 +1,10 @@
 package msb
 
-import (
-	"fmt"
-	"strings"
-)
+import "strings"
 
-// BuildGuestProxySetupScript returns a root shell script that installs the sandbox's
-// ephemeral proxy CA certificate, configures proxy environment files, and starts
-// the guest agbox-proxy forwarder under a lightweight restart supervisor.
+// BuildGuestProxySetupScript returns a root shell script that installs the proxy CA
+// certificate and writes proxy environment files. It also starts the guest
+// agbox-proxy forwarder under a restart supervisor.
 func BuildGuestProxySetupScript(optIn bool) string {
 	var b strings.Builder
 	b.WriteString("set -eu\n")
@@ -76,11 +73,11 @@ func BuildGuestProxySetupScript(optIn bool) string {
 // BuildGuestProxyCleanupScript removes guest proxy env, apt, sudoers, and CA files
 // when a persistent sandbox resumes without --proxy.
 func BuildGuestProxyCleanupScript() string {
-	return fmt.Sprintf(`set -eu
+	return `set -eu
 rm -f /etc/agbox-env.d/05-proxy.sh /etc/apt/apt.conf.d/99agbox-proxy /etc/sudoers.d/agbox-proxy /usr/local/bin/agbox-proxy
 if [ -f /usr/local/share/ca-certificates/agbox-proxy.crt ]; then
   rm -f /usr/local/share/ca-certificates/agbox-proxy.crt
   update-ca-certificates --fresh >/dev/null 2>&1 || true
 fi
-`)
+`
 }

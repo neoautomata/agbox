@@ -750,6 +750,19 @@ func (a *appRuntime) resumeFromRunPersist(ctx context.Context, runSandbox, dirID
 		metaLock.unlock()
 		return fmt.Errorf("cannot change --remote or --no-remote when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
 	}
+	wantExplicitProxy := opts.Proxy || opts.ProxyPolicy != "" || opts.ProxyOptIn || msb.HasNetProxySpec(opts.NetSpecs)
+	if (wantExplicitProxy && !meta.ProxyBridge) || (opts.NoProxy && meta.ProxyBridge) {
+		metaLock.unlock()
+		return fmt.Errorf("cannot change --proxy or --no-proxy when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
+	}
+	if opts.ProxyPolicy != "" && (meta.ProxyPolicy == "" || filepath.Clean(opts.ProxyPolicy) != filepath.Clean(meta.ProxyPolicy)) {
+		metaLock.unlock()
+		return fmt.Errorf("cannot change --proxy-policy when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
+	}
+	if (opts.ProxyOptIn && !meta.ProxyOptIn) || (opts.Proxy && !opts.ProxyOptIn && meta.ProxyOptIn) {
+		metaLock.unlock()
+		return fmt.Errorf("cannot change --proxy-opt-in when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
+	}
 	if opts.Port != 0 && opts.Port != meta.Port {
 		metaLock.unlock()
 		return fmt.Errorf("persistent sandbox %q uses port %d, not %d. Run 'agbox stop %s' to recreate it", runSandbox, meta.Port, opts.Port, runSandbox)

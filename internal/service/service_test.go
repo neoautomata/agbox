@@ -539,6 +539,32 @@ func TestSpecValidationAndListSpecsEdgeCases(t *testing.T) {
 		t.Fatal("validateSpec accepted Remote=true with NoRemote=true")
 	}
 
+	// Proxy fields round-trip cleanly through SaveSpec and LoadSpec.
+	proxyDataDir := t.TempDir()
+	proxySpec := Spec{
+		Name:        "proxyon",
+		Mode:        config.RunModeCmd,
+		Cmd:         "true",
+		Proxy:       true,
+		ProxyPolicy: "/tmp/proxy-policy.json",
+		ProxyOptIn:  true,
+	}
+	if err := SaveSpec(proxyDataDir, proxySpec); err != nil {
+		t.Fatalf("SaveSpec(proxyon) failed: %v", err)
+	}
+	gotProxy, err := LoadSpec(proxyDataDir, "proxyon")
+	if err != nil || !gotProxy.Proxy || gotProxy.NoProxy || gotProxy.ProxyPolicy != "/tmp/proxy-policy.json" || !gotProxy.ProxyOptIn {
+		t.Fatalf("LoadSpec(proxyon) = (%+v, %v), want Proxy=true ProxyPolicy=/tmp/proxy-policy.json ProxyOptIn=true", gotProxy, err)
+	}
+	noProxySpec := Spec{Name: "proxyoff", Mode: config.RunModeCmd, Cmd: "true", NoProxy: true}
+	if err := SaveSpec(proxyDataDir, noProxySpec); err != nil {
+		t.Fatalf("SaveSpec(proxyoff) failed: %v", err)
+	}
+	gotNoProxy, err := LoadSpec(proxyDataDir, "proxyoff")
+	if err != nil || gotNoProxy.Proxy || !gotNoProxy.NoProxy {
+		t.Fatalf("LoadSpec(proxyoff) = (%+v, %v), want Proxy=false NoProxy=true", gotNoProxy, err)
+	}
+
 	// Invalid specs rejected by SaveSpec.
 	invalidSpecs := []struct {
 		name string
@@ -565,6 +591,11 @@ func TestSpecValidationAndListSpecsEdgeCases(t *testing.T) {
 		{"persist-and-profile", Spec{Name: "persprof", Mode: config.RunModeCmd, Cmd: "true", Persist: true, Profile: "work"}},
 		{"nonet-and-netspecs", Spec{Name: "nonetspec", Mode: config.RunModeCmd, Cmd: "true", NoNet: true, NetSpecs: []string{"public"}}},
 		{"remote-and-no-remote", Spec{Name: "bothrem", Mode: config.RunModeCmd, Cmd: "true", Remote: true, NoRemote: true}},
+		{"proxy-and-no-proxy", Spec{Name: "bothproxy", Mode: config.RunModeCmd, Cmd: "true", Proxy: true, NoProxy: true}},
+		{"no-proxy-and-policy", Spec{Name: "noproxypol", Mode: config.RunModeCmd, Cmd: "true", NoProxy: true, ProxyPolicy: "/tmp/p.json"}},
+		{"no-proxy-and-opt-in", Spec{Name: "noproxyopt", Mode: config.RunModeCmd, Cmd: "true", NoProxy: true, ProxyOptIn: true}},
+		{"net-proxy-and-no-proxy", Spec{Name: "netproxynoproxy", Mode: config.RunModeCmd, Cmd: "true", NetSpecs: []string{"proxy"}, NoProxy: true}},
+		{"ctrl-proxy-policy", Spec{Name: "ctrlpol", Mode: config.RunModeCmd, Cmd: "true", ProxyPolicy: "/tmp/bad\n.json"}},
 		{"relative-envfile", Spec{Name: "relenv", Mode: config.RunModeCmd, Cmd: "true", EnvFile: "relative/secrets.env"}},
 		{"ctrl-envfile", Spec{Name: "ctrlenv", Mode: config.RunModeCmd, Cmd: "true", EnvFile: "/tmp/bad\n.env"}},
 	}

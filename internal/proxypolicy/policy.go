@@ -98,7 +98,7 @@ const (
 	ResponseReviewAlways  ResponseReviewMode = "always"
 )
 
-// TLSMode controls how HTTPS CONNECT requests are handled.
+// TLSMode controls how the proxy handles HTTPS CONNECT requests.
 type TLSMode string
 
 const (
@@ -196,7 +196,7 @@ type SessionRule struct {
 	Port       int    // 0 means default for scheme
 	Method     string // uppercase HTTP method, or "" (any)
 	PathPrefix string // canonical segment prefix, or "" (any path)
-	AllowIP    string // optional confirmed private/loopback IP
+	AllowIP    string // optional approved private or loopback IP
 }
 
 // EvalInput holds the structured request fields for Evaluate.
@@ -248,7 +248,7 @@ func DefaultPolicy() *Policy {
 	}
 }
 
-// CanonicalizeHost validates and canonicalizes a requested hostname or IP literal.
+// CanonicalizeHost checks and canonicalizes a requested hostname or IP literal.
 // It rejects wildcards, userinfo, control characters, IPv6 zone IDs, and
 // non-canonical IPv4 forms (octal, hex, integer, or short-form).
 func CanonicalizeHost(raw string) (string, bool, error) {
@@ -331,7 +331,7 @@ func looksLikeNonCanonicalIPv4(h string) bool {
 	return allNumeric
 }
 
-// NormalizePath validates and canonicalizes a URL path to prevent parser differentials.
+// NormalizePath checks and canonicalizes a URL path to prevent parser differentials.
 func NormalizePath(rawPath string) (string, error) {
 	if rawPath == "" {
 		return "/", nil
@@ -539,7 +539,10 @@ func parseHostPattern(raw string, action Action) (hostPattern, error) {
 		return hostPattern{}, err
 	}
 	if isIP {
-		addr, _ := netip.ParseAddr(canon)
+		addr, err := netip.ParseAddr(canon)
+		if err != nil {
+			return hostPattern{}, fmt.Errorf("parse canonical IP %q: %w", canon, err)
+		}
 		return hostPattern{raw: s, exact: canon, hasIP: true, ip: addr.Unmap()}, nil
 	}
 	return hostPattern{raw: s, exact: canon}, nil
@@ -698,7 +701,11 @@ func EvaluateConnect(p *Policy, rawHost string, port int, sessionRules []Session
 	}
 	var parsedIP netip.Addr
 	if isIP {
-		parsedIP, _ = netip.ParseAddr(canonHost)
+		var parseErr error
+		parsedIP, parseErr = netip.ParseAddr(canonHost)
+		if parseErr != nil {
+			return Decision{Action: ActionDeny, Reason: fmt.Sprintf("invalid IP %q", canonHost)}
+		}
 	}
 
 	// 1. Check unconditional host-level deny rules (no path/method restrictions).
@@ -842,7 +849,11 @@ func Evaluate(p *Policy, req EvalInput, sessionRules []SessionRule) Decision {
 	decodedQuery := decodeQueryForForbid(req.RawQuery)
 	var parsedIP netip.Addr
 	if isIP {
-		parsedIP, _ = netip.ParseAddr(canonHost)
+		var parseErr error
+		parsedIP, parseErr = netip.ParseAddr(canonHost)
+		if parseErr != nil {
+			return Decision{Action: ActionDeny, Reason: fmt.Sprintf("invalid IP %q", canonHost)}
+		}
 	}
 
 	// 1. Policy deny rules.
@@ -1187,7 +1198,7 @@ func ClassifyIP(addr netip.Addr) IPClass {
 	return IPClassPublic
 }
 
-// IsDialIPAllowed checks whether a resolved IP may be dialed under dec and confirmed session IPs.
+// IsDialIPAllowed checks whether the proxy may dial a resolved IP under dec and approved session IPs.
 func IsDialIPAllowed(addr netip.Addr, dec Decision, confirmedIPs map[string]bool) (bool, IPClass) {
 	u := addr.Unmap()
 	cls := ClassifyIP(u)
@@ -1254,7 +1265,10 @@ func StarterPolicyJSON() []byte {
 			},
 		},
 	}
-	raw, _ := json.MarshalIndent(p, "", "  ")
+	raw, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		panic(fmt.Sprintf("proxypolicy: marshal starter policy: %v", err))
+	}
 	return append(raw, '\n')
 }
 
@@ -1431,7 +1445,7 @@ func LoadCheckedFile(path string, allowRoot bool) (*Policy, []string, error) {
 }
 
 // AppendLiteralRule safely appends a literal allow rule to path with O_NOFOLLOW,
-// SHA-256 concurrency check, re-validation, fsync, and atomic rename.
+// SHA-256 concurrency check, re-check, fsync, and atomic rename.
 // When createIfMissing is true and path does not exist, it creates a new standalone policy file.
 func AppendLiteralRule(path, expectedHashHex string, rule Rule, createIfMissing bool) (string, error) {
 	if path == "" {
@@ -1510,7 +1524,7 @@ func AppendLiteralRule(path, expectedHashHex string, rule Rule, createIfMissing 
 	rule.ID = candID
 	p.Rules = append(p.Rules, rule)
 
-	// Re-validate full document before writing.
+	// Check the full document before writing.
 	proxyBytes, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		return "", err
@@ -1553,8 +1567,8 @@ func atomicWritePolicyFile(path string, data []byte) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = f.Close()
-			_ = os.Remove(tmpPath)
+			_ = f.Close()          // Ignore close error during error-path cleanup.
+			_ = os.Remove(tmpPath) // Ignore remove error during error-path cleanup.
 		}
 	}()
 	if _, err := f.Write(data); err != nil {
@@ -1568,7 +1582,7 @@ func atomicWritePolicyFile(path string, data []byte) error {
 	}
 	cleanup = false
 	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
+		_ = os.Remove(tmpPath) // Ignore remove error after a failed rename.
 		return fmt.Errorf("replace policy file: %w", err)
 	}
 	return nil
@@ -1587,7 +1601,7 @@ func readCheckedPolicyFile(path string, euid int) ([]byte, error) {
 	}
 	f := os.NewFile(uintptr(fd), path)
 	defer func() {
-		_ = f.Close()
+		_ = f.Close() // Ignore close error on a read-only descriptor.
 	}()
 
 	var st syscall.Stat_t

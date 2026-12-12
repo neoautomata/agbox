@@ -39,27 +39,35 @@ func (b *Broker) attachProxyBridge(ctx context.Context, sbName, proxySockPath st
 	if err != nil {
 		return
 	}
+	// Ignore deadline error because WriteFrame fails closed on a broken socket.
 	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if _, err := remoteproto.WriteFrame(conn, "proxy", &remoteproto.ProxyBridgeMessage{Op: "attach"}, 16*1024*1024); err != nil {
+		// Ignore close error on failed proxy attach socket.
 		_ = conn.Close()
 		return
 	}
+	// Ignore deadline error because ReadFrame fails closed on a broken socket.
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	typ, payload, _, err := remoteproto.ReadFrame(conn, 16*1024*1024)
 	if err != nil || typ != "proxy" {
+		// Ignore close error on failed proxy attach socket.
 		_ = conn.Close()
 		return
 	}
 	var reply remoteproto.ProxyBridgeMessage
 	if err := remoteproto.DecodeStrict(payload, &reply); err != nil || reply.Op != "attach_ok" {
+		// Ignore close error on rejected proxy attach socket.
 		_ = conn.Close()
 		return
 	}
+	// Ignore deadline reset errors because the read loop detects socket disconnect.
 	_ = conn.SetReadDeadline(time.Time{})
+	// Ignore write deadline reset error because writeProxyMsg sets a per-frame deadline.
 	_ = conn.SetWriteDeadline(time.Time{})
 
 	b.sbMu.Lock()
 	old := b.proxyConn
+	oldSB := b.activeProxySB
 	b.proxyConn = conn
 	b.activeProxySB = sbName
 	if reply.Status != nil {
@@ -67,6 +75,10 @@ func (b *Broker) attachProxyBridge(ctx context.Context, sbName, proxySockPath st
 	}
 	b.sbMu.Unlock()
 	if old != nil {
+		if oldSB != "" && oldSB != sbName {
+			b.clearProxyStateForSandbox(oldSB)
+		}
+		// Ignore close error on superseded proxy control socket.
 		_ = old.Close()
 	}
 
@@ -90,12 +102,33 @@ func (b *Broker) attachProxyBridge(ctx context.Context, sbName, proxySockPath st
 func (b *Broker) detachProxyBridge() {
 	b.sbMu.Lock()
 	conn := b.proxyConn
+	sbName := b.activeProxySB
 	b.proxyConn = nil
 	b.activeProxySB = ""
 	b.sbMu.Unlock()
 	if conn != nil {
+		// Ignore close error on detached proxy control socket.
 		_ = conn.Close()
 	}
+	b.clearProxyStateForSandbox(sbName)
+}
+
+func (b *Broker) clearProxyStateForSandbox(sbName string) {
+	b.queueMu.Lock()
+	b.proxySessions = nil
+	if sbName == "" {
+		b.proxyQueue = nil
+	} else if len(b.proxyQueue) > 0 {
+		kept := b.proxyQueue[:0]
+		for _, it := range b.proxyQueue {
+			if it.sandbox == sbName {
+				continue
+			}
+			kept = append(kept, it)
+		}
+		b.proxyQueue = kept
+	}
+	b.queueMu.Unlock()
 }
 
 func (b *Broker) writeProxyMsg(msg *remoteproto.ProxyBridgeMessage) error {
@@ -107,19 +140,31 @@ func (b *Broker) writeProxyMsg(msg *remoteproto.ProxyBridgeMessage) error {
 	}
 	b.proxyWrite.Lock()
 	defer b.proxyWrite.Unlock()
+	// Ignore deadline error because WriteFrame returns any socket failure.
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, err := remoteproto.WriteFrame(conn, "proxy", msg, 16*1024*1024)
 	return err
 }
 
+func (b *Broker) sendProxyMsg(msg *remoteproto.ProxyBridgeMessage) {
+	if err := b.writeProxyMsg(msg); err != nil && !errors.Is(err, net.ErrClosed) {
+		b.errf("[agbox-review] WARN: failed to send proxy message %q: %v\n", msg.Op, err)
+	}
+}
+
 func (b *Broker) readProxyLoop(ctx context.Context, sbName string, conn *net.UnixConn) {
 	defer func() {
 		b.sbMu.Lock()
-		if b.proxyConn == conn {
+		wasActive := b.proxyConn == conn
+		if wasActive {
 			b.proxyConn = nil
 			b.activeProxySB = ""
 		}
 		b.sbMu.Unlock()
+		if wasActive {
+			b.clearProxyStateForSandbox(sbName)
+		}
+		// Ignore close error on closed proxy control socket.
 		_ = conn.Close()
 		b.queueLog(fmt.Sprintf("[agbox-review] Proxy bridge detached for %s.", sbName))
 		b.signalWake()
@@ -209,7 +254,7 @@ func (b *Broker) drainQueuedProxyAsksWithSession() {
 			kept = append(kept, it)
 			continue
 		}
-		matched, allow := b.matchLocalProxySession(it.ask)
+		matched, allow := b.matchLocalProxySessionLocked(it.ask)
 		if matched {
 			resolved = append(resolved, struct {
 				reqID  string
@@ -224,7 +269,7 @@ func (b *Broker) drainQueuedProxyAsksWithSession() {
 	b.queueMu.Unlock()
 
 	for _, r := range resolved {
-		_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+		b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 			Op: "decision",
 			Decision: &remoteproto.ProxyDecisionPayload{
 				ReqID:          r.reqID,
@@ -236,6 +281,12 @@ func (b *Broker) drainQueuedProxyAsksWithSession() {
 }
 
 func (b *Broker) matchLocalProxySession(ask *remoteproto.ProxyAskPayload) (matched bool, allow bool) {
+	b.queueMu.Lock()
+	defer b.queueMu.Unlock()
+	return b.matchLocalProxySessionLocked(ask)
+}
+
+func (b *Broker) matchLocalProxySessionLocked(ask *remoteproto.ProxyAskPayload) (matched bool, allow bool) {
 	if ask.ExplicitAskRule {
 		return false, false
 	}
@@ -296,7 +347,7 @@ func (b *Broker) processProxyItem(ctx context.Context, item *proxyQueueItem) {
 func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 	ask := item.ask
 	if matched, allow := b.matchLocalProxySession(ask); matched {
-		_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+		b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 			Op: "decision",
 			Decision: &remoteproto.ProxyDecisionPayload{
 				ReqID:          ask.ReqID,
@@ -362,7 +413,7 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 		remaining -= time.Since(start)
 		if err != nil {
 			b.outln("\n[agbox-review] Proxy approval timed out. Denying.")
-			_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:       "decision",
 				Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: false},
 			})
@@ -372,21 +423,21 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 		choice := strings.ToLower(strings.TrimSpace(line))
 		switch choice {
 		case "", "d", "deny":
-			_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:       "decision",
 				Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: false},
 			})
 			return
 
 		case "a", "allow":
-			_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:       "decision",
 				Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: true, ReviewResponse: reviewResp},
 			})
 			return
 
 		case "o":
-			_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:       "decision",
 				Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: true, ReviewResponse: true},
 			})
@@ -405,7 +456,7 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 				PathPrefix: ask.Path,
 			}
 			b.addProxySessionRule(sr)
-			_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:       "decision",
 				Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: true, ReviewResponse: reviewResp},
 			})
@@ -428,7 +479,7 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 				Port:   ask.Port,
 			}
 			b.addProxySessionRule(sr)
-			_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:       "decision",
 				Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: true, ReviewResponse: reviewResp},
 			})
@@ -446,7 +497,7 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 				Port:   ask.Port,
 			}
 			b.addProxySessionRule(sr)
-			_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:       "decision",
 				Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: false},
 			})
@@ -458,7 +509,7 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 				continue
 			}
 			if b.handleSaveProxyPolicyRule(ctx, ask) {
-				_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+				b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 					Op:       "decision",
 					Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: true, ReviewResponse: reviewResp},
 				})
@@ -473,8 +524,10 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 }
 
 func (b *Broker) addProxySessionRule(sr proxypolicy.SessionRule) {
+	b.queueMu.Lock()
 	b.proxySessions = append(b.proxySessions, sr)
-	_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+	b.queueMu.Unlock()
+	b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 		Op: "session_rule",
 		SessionRule: &remoteproto.ProxySessionRulePayload{
 			Action:     string(sr.Action),
@@ -574,7 +627,7 @@ func (b *Broker) processProxyPrivateIP(ctx context.Context, item *proxyQueueItem
 	line, err := b.readLinePoll(pCtx)
 	cancel()
 	if err != nil {
-		_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+		b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 			Op:       "private_ip_decision",
 			Decision: &remoteproto.ProxyDecisionPayload{ReqID: p.ReqID, Allow: false},
 		})
@@ -582,17 +635,17 @@ func (b *Broker) processProxyPrivateIP(ctx context.Context, item *proxyQueueItem
 	}
 	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "a", "allow":
-		_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+		b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 			Op:       "private_ip_decision",
 			Decision: &remoteproto.ProxyDecisionPayload{ReqID: p.ReqID, Allow: true},
 		})
 	case "s":
-		_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+		b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 			Op:       "private_ip_decision",
 			Decision: &remoteproto.ProxyDecisionPayload{ReqID: p.ReqID, Allow: true, Reason: "session"},
 		})
 	default:
-		_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+		b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 			Op:       "private_ip_decision",
 			Decision: &remoteproto.ProxyDecisionPayload{ReqID: p.ReqID, Allow: false},
 		})
@@ -603,7 +656,11 @@ func (b *Broker) processProxyRespReview(ctx context.Context, item *proxyQueueIte
 	rv := item.respReview
 	b.flushStdinTTY()
 
-	curBody, _ := base64.StdEncoding.DecodeString(rv.BodyB64)
+	curBody, decErr := base64.StdEncoding.DecodeString(rv.BodyB64)
+	if decErr != nil {
+		b.errf("[agbox-review] WARN: failed to decode response body preview: %v\n", decErr)
+		curBody = nil
+	}
 	bodyEdited := false
 	remaining := b.askTimeoutDuration(nil)
 
@@ -648,7 +705,7 @@ func (b *Broker) processProxyRespReview(ctx context.Context, item *proxyQueueIte
 		remaining -= time.Since(start)
 		if err != nil {
 			b.outln("\n[agbox-review] Response review timed out. Denying.")
-			_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:               "resp_decision",
 				ResponseDecision: &remoteproto.ProxyResponseDecisionPayload{ReqID: rv.ReqID, Approve: false},
 			})
@@ -658,7 +715,7 @@ func (b *Broker) processProxyRespReview(ctx context.Context, item *proxyQueueIte
 		choice := strings.ToLower(strings.TrimSpace(line))
 		switch choice {
 		case "", "d", "deny":
-			_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:               "resp_decision",
 				ResponseDecision: &remoteproto.ProxyResponseDecisionPayload{ReqID: rv.ReqID, Approve: false},
 			})
@@ -674,7 +731,7 @@ func (b *Broker) processProxyRespReview(ctx context.Context, item *proxyQueueIte
 			if bodyEdited {
 				dec.EditedBodyB64 = base64.StdEncoding.EncodeToString(curBody)
 			}
-			_ = b.writeProxyMsg(&remoteproto.ProxyBridgeMessage{
+			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:               "resp_decision",
 				ResponseDecision: dec,
 			})
@@ -727,9 +784,11 @@ func formatProxyAskDetail(ask *remoteproto.ProxyAskPayload) string {
 		}
 	}
 	if ask.BodySize > 0 {
-		body, _ := base64.StdEncoding.DecodeString(ask.BodyPreviewB64)
+		body, err := base64.StdEncoding.DecodeString(ask.BodyPreviewB64)
 		fmt.Fprintf(&sb, "\nBody (%d bytes):\n", ask.BodySize)
-		if remoteproto.IsBinary(body) {
+		if err != nil {
+			sb.WriteString("  <invalid base64 body preview>\n")
+		} else if remoteproto.IsBinary(body) {
 			sb.WriteString("  <binary body>\n")
 		} else {
 			sb.WriteString(remoteproto.SanitizeMultiline(string(body), "  ", 0, 0))

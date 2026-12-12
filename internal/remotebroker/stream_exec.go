@@ -3,7 +3,9 @@ package remotebroker
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +28,12 @@ type activeStreamJob struct {
 	outSeq   uint64
 	errSeq   uint64
 	finished bool
+}
+
+func (b *Broker) sendBridgeStreamMsg(msg remoteproto.BridgeMessage) {
+	if err := b.writeBridgeMessage(msg); err != nil && !errors.Is(err, net.ErrClosed) {
+		b.errf("[agbox-review] WARN: failed to send stream message %q: %v\n", msg.Op, err)
+	}
 }
 
 func (b *Broker) remoteSupportsStream() bool {
@@ -96,7 +104,7 @@ func (b *Broker) startStreamingExec(
 	if err := b.writeRemoteFrame(remoteproto.FrameExecReq, staged); err != nil {
 		b.clearActiveStream(job)
 		cancel()
-		_ = b.writeBridgeMessage(remoteproto.BridgeMessage{
+		b.sendBridgeStreamMsg(remoteproto.BridgeMessage{
 			Op:     "stream_exit",
 			SlotID: item.slotID,
 			Exit: &remoteproto.ExecExitPayload{
@@ -122,6 +130,7 @@ func (b *Broker) startStreamingExec(
 		for {
 			select {
 			case <-jobCtx.Done():
+				// Ignore cancel frame error because the remote reader handles socket disconnect.
 				_ = b.writeRemoteFrame(remoteproto.FrameCancel, remoteproto.CancelPayload{ReqID: staged.ReqID})
 				b.finishStreamJob(job, remoteproto.ExecExitPayload{
 					ReqID:    staged.ReqID,
@@ -169,7 +178,7 @@ func (b *Broker) flushStreamRedactors(job *activeStreamJob, eof bool) {
 	job.mu.Unlock()
 
 	if len(outBytes) > 0 {
-		_ = b.writeBridgeMessage(remoteproto.BridgeMessage{
+		b.sendBridgeStreamMsg(remoteproto.BridgeMessage{
 			Op:     "stream_stdout",
 			SlotID: job.slotID,
 			Chunk: &remoteproto.StreamChunkPayload{
@@ -180,7 +189,7 @@ func (b *Broker) flushStreamRedactors(job *activeStreamJob, eof bool) {
 		})
 	}
 	if len(errBytes) > 0 {
-		_ = b.writeBridgeMessage(remoteproto.BridgeMessage{
+		b.sendBridgeStreamMsg(remoteproto.BridgeMessage{
 			Op:     "stream_stderr",
 			SlotID: job.slotID,
 			Chunk: &remoteproto.StreamChunkPayload{
@@ -201,7 +210,7 @@ func (b *Broker) finishStreamJob(job *activeStreamJob, ep remoteproto.ExecExitPa
 	job.finished = true
 	job.mu.Unlock()
 
-	_ = b.writeBridgeMessage(remoteproto.BridgeMessage{
+	b.sendBridgeStreamMsg(remoteproto.BridgeMessage{
 		Op:     "stream_exit",
 		SlotID: job.slotID,
 		Exit:   &ep,
@@ -270,7 +279,7 @@ func (b *Broker) handleRemoteStreamChunk(isStderr bool, chunk remoteproto.Stream
 	if isStderr {
 		op = "stream_stderr"
 	}
-	_ = b.writeBridgeMessage(remoteproto.BridgeMessage{
+	b.sendBridgeStreamMsg(remoteproto.BridgeMessage{
 		Op:     op,
 		SlotID: job.slotID,
 		Chunk: &remoteproto.StreamChunkPayload{
@@ -302,6 +311,7 @@ func (b *Broker) handleBridgeStreamStdin(slotID string, chunk remoteproto.Stream
 		return
 	}
 	chunk.ReqID = job.reqID
+	// Ignore stdin frame error because the remote reader handles socket disconnect.
 	_ = b.writeRemoteFrame(remoteproto.FrameExecStdin, chunk)
 }
 
@@ -336,7 +346,7 @@ func (b *Broker) handleCancelStreamPrompt(ctx context.Context) {
 func (b *Broker) handleConnectRemotePrompt(ctx context.Context, runCtx context.Context, cancelRun context.CancelFunc) {
 	b.remoteMu.Lock()
 	paired := b.paired
-	addr := b.cfg.RemoteAddr
+	addr := b.remoteAddr
 	b.remoteMu.Unlock()
 	if paired {
 		b.outf("Connected to remote %s. Disconnect remote daemon? [y/N]: ", remoteproto.SanitizeLine(addr))
@@ -348,6 +358,8 @@ func (b *Broker) handleConnectRemotePrompt(ctx context.Context, runCtx context.C
 		b.sendByeAndClose()
 		b.remoteMu.Lock()
 		b.paired = false
+		b.remoteAddr = ""
+		b.noRemote = true
 		b.remoteMu.Unlock()
 		b.outln("[agbox-review] Disconnected from remote daemon.")
 		return
@@ -361,12 +373,24 @@ func (b *Broker) handleConnectRemotePrompt(ctx context.Context, runCtx context.C
 	if target == "" {
 		return
 	}
-	b.cfg.RemoteAddr = target
-	if err := b.pairRemote(ctx); err != nil {
-		b.errf("[agbox-review] Remote pairing failed: %v\n", err)
-		b.cfg.RemoteAddr = ""
+	if _, _, err := net.SplitHostPort(target); err != nil {
+		b.errf("[agbox-review] Invalid remote address %q (expected HOST:PORT): %v\n", remoteproto.SanitizeLine(target), err)
 		return
 	}
+	b.remoteMu.Lock()
+	b.remoteAddr = target
+	b.remoteMu.Unlock()
+	if err := b.pairRemote(ctx); err != nil {
+		b.errf("[agbox-review] Remote pairing failed: %v\n", err)
+		b.remoteMu.Lock()
+		b.remoteAddr = ""
+		b.remoteMu.Unlock()
+		return
+	}
+	b.remoteMu.Lock()
+	b.noRemote = false
+	b.remoteMu.Unlock()
 	go b.remoteSupervisorLoop(runCtx, cancelRun)
+	b.triggerSandboxReattach()
 	b.outf("[agbox-review] Connected to remote %s.\n", remoteproto.SanitizeLine(target))
 }

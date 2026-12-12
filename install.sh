@@ -69,19 +69,19 @@ check_safe_target_file() {
 
 cleanup() {
   if [[ -n "${MSB_INSTALLER_TMP}" && -e "${MSB_INSTALLER_TMP}" ]]; then
-    rm -f "${MSB_INSTALLER_TMP}"
+    rm -f -- "${MSB_INSTALLER_TMP}"
   fi
   MSB_INSTALLER_TMP=""
   if [[ -n "${INSTALL_STAGE_BIN}" && -e "${INSTALL_STAGE_BIN}" ]]; then
-    rm -f "${INSTALL_STAGE_BIN}"
+    rm -f -- "${INSTALL_STAGE_BIN}"
   fi
   INSTALL_STAGE_BIN=""
   if [[ -n "${INSTALL_STAGE_COMP}" && -e "${INSTALL_STAGE_COMP}" ]]; then
-    rm -f "${INSTALL_STAGE_COMP}"
+    rm -f -- "${INSTALL_STAGE_COMP}"
   fi
   INSTALL_STAGE_COMP=""
   if [[ -n "${BUILD_TMP_DIR}" && -d "${BUILD_TMP_DIR}" ]]; then
-    rm -rf "${BUILD_TMP_DIR}"
+    rm -rf -- "${BUILD_TMP_DIR}"
   fi
   BUILD_TMP_DIR=""
 }
@@ -217,7 +217,11 @@ main() {
   log "Go toolchain: $(go version)"
 
   local orig_path="${PATH}"
-  export PATH="${HOME}/.local/bin:/usr/local/bin:${PATH}"
+  if [[ "${euid}" -eq 0 ]]; then
+    export PATH="${PATH}:/usr/local/bin"
+  else
+    export PATH="${PATH}:${HOME}/.local/bin:/usr/local/bin"
+  fi
 
   if [[ "${remote_only}" -eq 0 ]]; then
     # 2. Check glibc 2.28 or newer (required by microsandbox).
@@ -243,7 +247,7 @@ main() {
       curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 -fsSL https://install.microsandbox.dev -o "${MSB_INSTALLER_TMP}" || die "curl failed to download the msb installer."
       [[ -s "${MSB_INSTALLER_TMP}" ]] || die "The downloaded msb installer is empty."
       sh "${MSB_INSTALLER_TMP}" || die "The msb installer failed."
-      rm -f "${MSB_INSTALLER_TMP}"
+      rm -f -- "${MSB_INSTALLER_TMP}"
       MSB_INSTALLER_TMP=""
       command -v msb >/dev/null 2>&1 || die "msb is not on PATH."
     fi
@@ -260,13 +264,27 @@ main() {
   log "Building agbox from ${SCRIPT_DIR}..."
   (
     CDPATH="" cd -- "${SCRIPT_DIR}"
+    if [[ "${euid}" -eq 0 && -z "${GOCACHE:-}" ]]; then
+      local home_uid=""
+      home_uid="$(stat -c '%u' -- "${HOME}" 2>/dev/null || true)"
+      if [[ -n "${home_uid}" && "${home_uid}" != "0" ]]; then
+        export GOCACHE="${BUILD_TMP_DIR}/gocache"
+        if [[ -z "${GOMODCACHE:-}" && -n "${SUDO_USER:-}" ]]; then
+          local sudo_home=""
+          sudo_home="$(getent passwd "${SUDO_USER}" | cut -d: -f6 || true)"
+          if [[ -n "${sudo_home}" && -d "${sudo_home}/go/pkg/mod" ]]; then
+            export GOMODCACHE="${sudo_home}/go/pkg/mod"
+          fi
+        fi
+      fi
+    fi
     CGO_ENABLED=0 go build -o "${BUILD_TMP_DIR}/agbox" -buildvcs=false -trimpath ./cmd/agbox
   )
   check_safe_dir_ancestors "${install_dir}"
   mkdir -p -- "${install_dir}"
   check_safe_target_file "${install_bin}"
-  INSTALL_STAGE_BIN="$(mktemp "${install_dir}/.agbox.tmp.XXXXXX")"
-  install -m 0755 "${BUILD_TMP_DIR}/agbox" "${INSTALL_STAGE_BIN}"
+  INSTALL_STAGE_BIN="$(mktemp -- "${install_dir}/.agbox.tmp.XXXXXX")"
+  install -m 0755 -- "${BUILD_TMP_DIR}/agbox" "${INSTALL_STAGE_BIN}"
   mv -fT -- "${INSTALL_STAGE_BIN}" "${install_bin}"
   INSTALL_STAGE_BIN=""
   log "Installed binary: ${install_bin}"
@@ -287,13 +305,13 @@ main() {
     check_safe_dir_ancestors "${comp_dir}"
     mkdir -p -- "${comp_dir}"
     check_safe_target_file "${comp_file}"
-    INSTALL_STAGE_COMP="$(mktemp "${comp_dir}/.agbox.tmp.XXXXXX")"
+    INSTALL_STAGE_COMP="$(mktemp -- "${comp_dir}/.agbox.tmp.XXXXXX")"
     if [[ "${euid}" -eq 0 ]]; then
       "${install_bin}" completion --allow-root bash > "${INSTALL_STAGE_COMP}"
     else
       "${install_bin}" completion bash > "${INSTALL_STAGE_COMP}"
     fi
-    chmod 0644 "${INSTALL_STAGE_COMP}"
+    chmod 0644 -- "${INSTALL_STAGE_COMP}"
     mv -fT -- "${INSTALL_STAGE_COMP}" "${comp_file}"
     INSTALL_STAGE_COMP=""
     log "Installed bash completion: ${comp_file}"

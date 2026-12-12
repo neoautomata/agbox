@@ -97,10 +97,10 @@ func newSlotStream() *slotStream {
 func (ss *slotStream) enqueueOut(frame []byte) bool {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	if ss.revoked || ss.eof {
-		return false
+	for !ss.revoked && !ss.eof && ss.outBytes > 0 && ss.outBytes+int64(len(frame)) > streamOutQueueCapBytes {
+		ss.cond.Wait()
 	}
-	if ss.outBytes+int64(len(frame)) > streamOutQueueCapBytes {
+	if ss.revoked || ss.eof {
 		return false
 	}
 	ss.outQueue = append(ss.outQueue, frame)
@@ -110,7 +110,10 @@ func (ss *slotStream) enqueueOut(frame []byte) bool {
 }
 
 func (ss *slotStream) finishWithExit(exitPayload remoteproto.ExecExitPayload) {
-	raw, _ := json.Marshal(exitPayload)
+	raw, err := json.Marshal(exitPayload)
+	if err != nil {
+		raw = []byte(`{"status":"denied","exit_code":126}`)
+	}
 	frame := EncodeStreamFrame(StreamFrameExit, raw)
 	ss.mu.Lock()
 	if !ss.eof {
@@ -172,6 +175,9 @@ func (ss *slotStream) readOut(dest []byte) (int, error) {
 			break
 		}
 		ss.outQueue = ss.outQueue[1:]
+	}
+	if written > 0 {
+		ss.cond.Broadcast()
 	}
 	return written, nil
 }
@@ -344,8 +350,7 @@ func (n *streamFileNode) Setattr(_ context.Context, _ fs.FileHandle, in *fuse.Se
 	if mode, ok := in.GetMode(); ok && mode&(syscall.S_ISUID|syscall.S_ISGID) != 0 {
 		return syscall.EPERM
 	}
-	n.Getattr(context.Background(), nil, out)
-	return 0
+	return n.Getattr(context.Background(), nil, out)
 }
 
 func (n *streamFileNode) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
@@ -406,13 +411,15 @@ func (h *streamFileHandle) Write(_ context.Context, data []byte, _ int64) (uint3
 		h.ss.mu.Unlock()
 		return 0, syscall.EFBIG
 	}
+	chunkCount := uint64((len(data) + remoteproto.MaxStreamChunkBytes - 1) / remoteproto.MaxStreamChunkBytes)
 	h.ss.inBytes += int64(len(data))
-	h.ss.inSeq++
-	seq := h.ss.inSeq
+	firstSeq := h.ss.inSeq + 1
+	h.ss.inSeq += chunkCount
 	h.ss.mu.Unlock()
 
-	// Split into <= MaxStreamChunkBytes chunks.
+	// Split into <= MaxStreamChunkBytes chunks with unique monotonic sequence numbers.
 	off := 0
+	seq := firstSeq
 	for off < len(data) {
 		end := off + remoteproto.MaxStreamChunkBytes
 		if end > len(data) {
@@ -423,6 +430,7 @@ func (h *streamFileHandle) Write(_ context.Context, data []byte, _ int64) (uint3
 			Seq:     seq,
 			DataB64: base64.StdEncoding.EncodeToString(data[off:end]),
 		}
+		seq++
 		h.b.mu.Lock()
 		sess := h.b.broker
 		ok := sess != nil && sess.enqueue(remoteproto.BridgeMessage{

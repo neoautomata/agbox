@@ -452,9 +452,11 @@ func NewAgentBinaryCaptureWriter(agentsDir, agent string) (*AgentBinaryCaptureWr
 	}
 	if err := tmp.Chmod(0o600); err != nil {
 		tmpName := tmp.Name()
-		// Close and delete temporary staging files before returning the chmod error.
+		// Close the staging file before returning the chmod error.
 		_ = tmp.Close()
+		// Delete the temporary file on chmod failure. RemoveAll deletes the parent too.
 		_ = os.Remove(tmpName)
+		// Delete the temporary staging directory on chmod failure.
 		_ = os.RemoveAll(stageDir)
 		return nil, err
 	}
@@ -884,6 +886,7 @@ func buildGuestAgentsMountScriptForHome(guestHome, agentsMount string) string {
 		localDir,
 		localBin,
 	})
+	qLocalDir := msb.ShellQuote(localDir)
 	qLocalBin := msb.ShellQuote(localBin)
 	qAgyDst := msb.ShellQuote(agyDst)
 	return fmt.Sprintf(`set -eu
@@ -909,7 +912,7 @@ fi
 
 if [ -f "$src/bin/agy" ] && [ ! -L "$src/bin/agy" ]; then
   mkdir -p %s
-  chown 1000:1000 %s
+  chown 1000:1000 %s %s
   if [ -L %s ] || [ ! -f %s ]; then
     rm -f %s
     install -m 0755 -o 1000 -g 1000 /dev/null %s
@@ -933,7 +936,7 @@ fi
 		qAgyDst,
 		qAgyDst, qAgyDst, qAgyDst, qAgyDst,
 		qLocalBin,
-		qLocalBin,
+		qLocalDir, qLocalBin,
 		qAgyDst, qAgyDst, qAgyDst, qAgyDst,
 		qAgyDst,
 		qAgyDst,

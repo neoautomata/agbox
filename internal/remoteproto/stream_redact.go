@@ -85,8 +85,8 @@ func (s *StreamRedactor) Write(chunk []byte) []byte {
 	return s.drain(false)
 }
 
-// FlushIdle flushes buffered partial-line bytes after an idle interval unless
-// the buffer is inside a PEM private key block or ends with a partial secret prefix.
+// FlushIdle flushes buffered partial-line bytes after an idle interval.
+// It holds bytes inside a PEM private key block or ending with a partial secret prefix.
 func (s *StreamRedactor) FlushIdle() []byte {
 	if s.redactor == nil || !s.redactor.enabled || len(s.buf) == 0 {
 		return nil

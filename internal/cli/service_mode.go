@@ -269,12 +269,12 @@ func parseServiceArgs(args []string) (serviceOpts, error) {
 func isRunValueFlag(arg string) (exact bool, withEquals bool) {
 	switch arg {
 	case "--name", "--share", "--profile", "--session", "--conversation", "-s",
-		"--port", "--cmd", "--net", "--net-rule", "--cpus", "--memory":
+		"--port", "--cmd", "--net", "--net-rule", "--cpus", "--memory", "--proxy-policy":
 		return true, false
 	}
 	for _, prefix := range []string{
 		"--name=", "--share=", "--profile=", "--session=", "--conversation=",
-		"--port=", "--cmd=", "--net=", "--net-rule=", "--cpus=", "--memory=",
+		"--port=", "--cmd=", "--net=", "--net-rule=", "--cpus=", "--memory=", "--proxy-policy=",
 	} {
 		if strings.HasPrefix(arg, prefix) {
 			return false, true
@@ -635,6 +635,10 @@ func (a *appRuntime) serviceAdd(ctx context.Context, opts serviceOpts) error {
 		NoAgentCache: runOpts.NoAgentCache,
 		Remote:       runOpts.Remote,
 		NoRemote:     runOpts.NoRemote || (!runOpts.Remote && !a.Env.RemoteDefault),
+		Proxy:        runOpts.Proxy || msb.HasNetProxySpec(runOpts.NetSpecs) || (a.Env.ProxyDefault && !runOpts.NoProxy && !runOpts.NoNet && !hasNetNoneOrDenySpec(runOpts.NetSpecs)),
+		NoProxy:      runOpts.NoProxy,
+		ProxyPolicy:  runOpts.ProxyPolicy,
+		ProxyOptIn:   runOpts.ProxyOptIn,
 		EnvFile:      envFilePath,
 	}
 
@@ -1363,6 +1367,10 @@ func runOptsFromSpec(spec service.Spec, allowRoot bool) runOpts {
 		NoAgentCache:  spec.NoAgentCache,
 		Remote:        spec.Remote,
 		NoRemote:      spec.NoRemote,
+		Proxy:         spec.Proxy,
+		NoProxy:       spec.NoProxy,
+		ProxyPolicy:   spec.ProxyPolicy,
+		ProxyOptIn:    spec.ProxyOptIn,
 		Supervised:    true,
 	}
 }

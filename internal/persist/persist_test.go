@@ -2243,3 +2243,11 @@ func TestAgentsDirErrorPathsAndFirstUpdateLock(t *testing.T) {
 		t.Errorf("expected corrupt manifest.json deleted by RemoveCachedAgent(all), got err=%v", err)
 	}
 }
+
+func TestBuildGuestAgentsMountScriptChownsLocalDir(t *testing.T) {
+	script := BuildGuestAgentsMountScript()
+	want := "chown 1000:1000 '/home/agent/.local' '/home/agent/.local/bin'"
+	if !strings.Contains(script, want) {
+		t.Errorf("BuildGuestAgentsMountScript() missing %q", want)
+	}
+}

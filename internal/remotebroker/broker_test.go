@@ -2512,7 +2512,7 @@ func TestBrokerNewValidationErrorsAndConfirmPairing(t *testing.T) {
 		cfg  Config
 		want string
 	}{
-		{"empty_addr", Config{RemoteAddr: "  ", NoPolicy: true}, "must not be empty"},
+		{"empty_addr_no_proxy", Config{RemoteAddr: "  ", NoProxy: true, NoPolicy: true}, "must not be empty"},
 		{"invalid_addr", Config{RemoteAddr: "no-port", NoPolicy: true}, "invalid remote address"},
 		{"max_output_exceeded", Config{RemoteAddr: "127.0.0.1:9999", MaxOutputBytes: remoteproto.MaxOutputBytes + 1, NoPolicy: true}, "--max-output"},
 		{"bad_redact_pattern", Config{RemoteAddr: "127.0.0.1:9999", ExtraRedactPatterns: []string{"[unclosed"}, NoPolicy: true}, "--redact-pattern"},

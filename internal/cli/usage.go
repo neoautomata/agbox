@@ -93,7 +93,7 @@ Modes:
         -d, --detach         Keep --remote-control or --serve running in the background
         --cmd "shell"        Run one command in the sandbox and exit
         --no-net             Disable guest network access
-        --net SPEC           Set network profile (public|none|private|host|all) or rule
+        --net SPEC           Set network profile (public|none|proxy|private|host|all) or rule
         --cpus N             Override vCPU count for this run
         --memory SIZE        Override RAM size for this run (for example, 4G)
 
@@ -129,6 +129,10 @@ func runUsageText() string {
   --no-agent-cache     Skip cached agent binaries from $DATA_DIR/agents
   --remote             Require the remote FUSE bridge at /home/agent/.agbox-remote (default: enabled)
   --no-remote          Disable the remote FUSE bridge at /home/agent/.agbox-remote (not --remote-control)
+  --proxy              Enable the in-VM HTTP/HTTPS proxy (127.0.0.1:18080) on top of configured --net
+  --no-proxy           Disable the in-VM HTTP/HTTPS proxy
+  --proxy-policy PATH  Use PATH as the host proxy policy or unified policy file
+  --proxy-opt-in       Export AGBOX_PROXY_URL and CA trust without setting global HTTP_PROXY/HTTPS_PROXY
   --allow-root         Allow agbox to run as the root user
   --share PATH[:OPTS]  Share a host path with modifiers (ro,rw,mask,vcs,vcs-hooks,as=NAME)
   --share-hub          Mount an empty /workspace FUSE hub to add shares live
@@ -144,7 +148,7 @@ func runUsageText() string {
   -d, --detach         Keep --remote-control or --serve running in the background
   --cmd 'shell'        Run one command in the sandbox and exit
   --no-net             Disable guest network access
-  --net SPEC           Set network profile (public|none|private|host|all) or rule
+  --net SPEC           Set network profile (public|none|proxy|private|host|all) or rule
   --cpus N / --memory S   Override vCPU count or RAM size for this run
   agent                opencode | antigravity (default: the base agent)
   path[:opts]...       Host directories or files mounted at /workspace/<name>

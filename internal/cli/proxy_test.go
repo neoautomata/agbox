@@ -9,7 +9,10 @@ import (
 	"testing"
 
 	"agbox/internal/config"
+	"agbox/internal/mounttab"
 	"agbox/internal/msb"
+	"agbox/internal/proxypolicy"
+	"agbox/internal/service"
 )
 
 func TestProxyPolicyCLISubcommands(t *testing.T) {
@@ -28,8 +31,12 @@ func TestProxyPolicyCLISubcommands(t *testing.T) {
 	if err := app.proxyMode([]string{"policy", "init", "-o", polPath}); err != nil {
 		t.Fatalf("proxy policy init failed: %v", err)
 	}
-	if _, err := os.Stat(polPath); err != nil {
+	info, err := os.Stat(polPath)
+	if err != nil {
 		t.Fatalf("expected starter policy file at %s: %v", polPath, err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected policy file mode 0600, got %04o", info.Mode().Perm())
 	}
 
 	// check
@@ -48,6 +55,408 @@ func TestProxyPolicyCLISubcommands(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Decision: deny") {
 		t.Fatalf("expected deny decision for metadata host, got %q", out.String())
+	}
+}
+
+func TestProxyPolicyInitSecurityAndAllowRoot(t *testing.T) {
+	dataDir := t.TempDir()
+	outsideDir := filepath.Join(t.TempDir(), "nested", "dir")
+	outsidePath := filepath.Join(outsideDir, "custom.json")
+
+	var out, errBuf bytes.Buffer
+	rootApp := &appRuntime{
+		Env:     config.Env{DataDir: dataDir},
+		Stdout:  &out,
+		Stderr:  &errBuf,
+		GetEUID: func() int { return 0 },
+	}
+
+	// --allow-root after the subcommand must be accepted.
+	if err := rootApp.proxyMode([]string{"policy", "init", "--allow-root", "-o", outsidePath}); err != nil {
+		t.Fatalf("proxy policy init --allow-root outside DATA_DIR failed: %v", err)
+	}
+	if _, err := os.Stat(outsidePath); err != nil {
+		t.Fatalf("expected policy file outside DATA_DIR: %v", err)
+	}
+
+	// Symlink target must be rejected even with --force.
+	target := filepath.Join(dataDir, "real.json")
+	if err := os.WriteFile(target, []byte("{}"), 0o600); err != nil {
+		t.Fatalf("write target file: %v", err)
+	}
+	symPath := filepath.Join(dataDir, "symlink.json")
+	if err := os.Symlink(target, symPath); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	app := &appRuntime{
+		Env:     config.Env{DataDir: dataDir},
+		Stdout:  &out,
+		Stderr:  &errBuf,
+		GetEUID: func() int { return 1000 },
+	}
+	err := app.proxyMode([]string{"policy", "init", "--force", "-o", symPath})
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink rejection with --force, got %v", err)
+	}
+
+	// Non-regular directory target must be rejected even with --force.
+	dirTarget := filepath.Join(dataDir, "subdir")
+	if err := os.Mkdir(dirTarget, 0o700); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	err = app.proxyMode([]string{"policy", "init", "--force", "-o", dirTarget})
+	if err == nil || !strings.Contains(err.Error(), "non-regular") {
+		t.Fatalf("expected non-regular rejection with --force, got %v", err)
+	}
+}
+
+func TestProxyPolicyUnifiedFileResolution(t *testing.T) {
+	dataDir := t.TempDir()
+	unifiedPath := filepath.Join(dataDir, "policy.json")
+	if err := os.WriteFile(unifiedPath, proxypolicy.StarterPolicyJSON(), 0o600); err != nil {
+		t.Fatalf("write unified policy: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	app := &appRuntime{
+		Env:     config.Env{DataDir: dataDir},
+		Stdout:  &out,
+		Stderr:  &errBuf,
+		GetEUID: func() int { return 1000 },
+	}
+
+	if err := app.proxyMode([]string{"policy", "check"}); err != nil {
+		t.Fatalf("proxy policy check with unified policy.json failed: %v", err)
+	}
+	if !strings.Contains(out.String(), unifiedPath) {
+		t.Fatalf("expected check output to reference %s, got %q", unifiedPath, out.String())
+	}
+
+	out.Reset()
+	if err := app.proxyMode([]string{"policy", "test", "http://metadata.google.internal/computeMetadata/v1/"}); err != nil {
+		t.Fatalf("proxy policy test with unified policy.json failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Decision: deny") {
+		t.Fatalf("expected deny decision from unified policy.json, got %q", out.String())
+	}
+}
+
+func TestParseReviewArgsValidation(t *testing.T) {
+	if _, err := parseReviewArgs([]string{"--sandbox", "base"}, false); err == nil {
+		t.Fatal("expected --sandbox base to fail")
+	}
+	if _, err := parseReviewArgs([]string{"--sandbox", "agbox-base"}, false); err == nil {
+		t.Fatal("expected --sandbox agbox-base to fail")
+	}
+	if _, err := parseReviewArgs([]string{"--no-proxy"}, false); err == nil || !strings.Contains(err.Error(), "--no-proxy") {
+		t.Fatalf("expected --no-proxy without HOST:PORT to fail, got %v", err)
+	}
+	if _, err := parseReviewArgs([]string{"badhost"}, false); err == nil {
+		t.Fatal("expected invalid host:port to fail")
+	}
+	if _, err := parseReviewArgs([]string{":8080"}, false); err == nil {
+		t.Fatal("expected empty host in :8080 to fail")
+	}
+	if _, err := parseReviewArgs([]string{"example.com:+80"}, false); err == nil {
+		t.Fatal("expected non-digit port +80 to fail")
+	}
+
+	opts, err := parseReviewArgs([]string{"--sandbox", "dev", "[::1]:9000"}, false)
+	if err != nil {
+		t.Fatalf("expected valid review args with IPv6 and short sandbox name, got %v", err)
+	}
+	if opts.SandboxName != "agbox-dev" {
+		t.Fatalf("expected normalized sandbox agbox-dev, got %q", opts.SandboxName)
+	}
+	if opts.RemoteAddr != "[::1]:9000" {
+		t.Fatalf("expected RemoteAddr [::1]:9000, got %q", opts.RemoteAddr)
+	}
+}
+
+func TestServiceAddProxyFlagsAndRoundTrip(t *testing.T) {
+	home := t.TempDir()
+	dataDir := filepath.Join(home, ".local", "share", "agbox")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatalf("mkdir dataDir: %v", err)
+	}
+	polPath := filepath.Join(dataDir, "custom-proxy.json")
+	if err := os.WriteFile(polPath, proxypolicy.StarterPolicyJSON(), 0o600); err != nil {
+		t.Fatalf("write proxy policy: %v", err)
+	}
+
+	ctl := &fakeServiceCtl{}
+	var out, errBuf bytes.Buffer
+	app := &appRuntime{
+		Env: config.Env{
+			HomeReal:      home,
+			DataDir:       dataDir,
+			ConfigFile:    filepath.Join(dataDir, "config"),
+			MSBHome:       filepath.Join(home, ".microsandbox"),
+			MaskVCS:       config.MaskStrict,
+			RemoteDefault: true,
+		},
+		ExePath:    "/usr/local/bin/agbox",
+		ServiceCtl: ctl,
+		Stdout:     &out,
+		Stderr:     &errBuf,
+		Getenv:     func(string) string { return "" },
+		GetEUID:    func() int { return 1000 },
+	}
+
+	// Case 1: --proxy, --proxy-policy, --proxy-opt-in
+	err := app.serviceMode(context.Background(), []string{
+		"add", "web-proxy", "--proxy", "--proxy-policy", polPath, "--proxy-opt-in", "--cmd", "sleep 60",
+	})
+	if err != nil {
+		t.Fatalf("service add with --proxy flags failed: %v", err)
+	}
+	spec, err := service.LoadSpec(dataDir, "web-proxy")
+	if err != nil {
+		t.Fatalf("LoadSpec(web-proxy) failed: %v", err)
+	}
+	if !spec.Proxy || spec.NoProxy || spec.ProxyPolicy != polPath || !spec.ProxyOptIn {
+		t.Fatalf("unexpected saved proxy spec: %+v", spec)
+	}
+	restored := runOptsFromSpec(spec, false)
+	if !restored.Proxy || restored.NoProxy || restored.ProxyPolicy != polPath || !restored.ProxyOptIn {
+		t.Fatalf("unexpected runOptsFromSpec result: %+v", restored)
+	}
+
+	// Case 2: --net proxy saves Proxy=true
+	err = app.serviceMode(context.Background(), []string{
+		"add", "net-proxy", "--net", "proxy", "--cmd", "sleep 60",
+	})
+	if err != nil {
+		t.Fatalf("service add with --net proxy failed: %v", err)
+	}
+	specNet, err := service.LoadSpec(dataDir, "net-proxy")
+	if err != nil {
+		t.Fatalf("LoadSpec(net-proxy) failed: %v", err)
+	}
+	if !specNet.Proxy || !msb.HasNetProxySpec(specNet.NetSpecs) {
+		t.Fatalf("expected Proxy=true and NetSpecs=[proxy], got %+v", specNet)
+	}
+}
+
+func TestServiceAddProxyDefaultAndNoNetInteraction(t *testing.T) {
+	home := t.TempDir()
+	dataDir := filepath.Join(home, ".local", "share", "agbox")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatalf("mkdir dataDir: %v", err)
+	}
+
+	ctl := &fakeServiceCtl{}
+	var out, errBuf bytes.Buffer
+	app := &appRuntime{
+		Env: config.Env{
+			HomeReal:      home,
+			DataDir:       dataDir,
+			ConfigFile:    filepath.Join(dataDir, "config"),
+			MSBHome:       filepath.Join(home, ".microsandbox"),
+			MaskVCS:       config.MaskStrict,
+			RemoteDefault: true,
+			ProxyDefault:  true,
+		},
+		ExePath:    "/usr/local/bin/agbox",
+		ServiceCtl: ctl,
+		Stdout:     &out,
+		Stderr:     &errBuf,
+		Getenv:     func(string) string { return "" },
+		GetEUID:    func() int { return 1000 },
+	}
+
+	// AGBOX_PROXY=1 persists spec.Proxy = true by default.
+	if err := app.serviceMode(context.Background(), []string{
+		"add", "env-proxy", "--cmd", "sleep 60",
+	}); err != nil {
+		t.Fatalf("service add with AGBOX_PROXY=1 failed: %v", err)
+	}
+	specDefault, err := service.LoadSpec(dataDir, "env-proxy")
+	if err != nil {
+		t.Fatalf("LoadSpec(env-proxy) failed: %v", err)
+	}
+	if !specDefault.Proxy || specDefault.NoProxy {
+		t.Fatalf("expected Proxy=true and NoProxy=false when AGBOX_PROXY=1, got %+v", specDefault)
+	}
+
+	// AGBOX_PROXY=1 with --no-net must keep spec.Proxy = false.
+	if err := app.serviceMode(context.Background(), []string{
+		"add", "env-proxy-nonet", "--no-net", "--cmd", "sleep 60",
+	}); err != nil {
+		t.Fatalf("service add with AGBOX_PROXY=1 and --no-net failed: %v", err)
+	}
+	specNoNet, err := service.LoadSpec(dataDir, "env-proxy-nonet")
+	if err != nil {
+		t.Fatalf("LoadSpec(env-proxy-nonet) failed: %v", err)
+	}
+	if specNoNet.Proxy || !specNoNet.NoNet {
+		t.Fatalf("expected Proxy=false and NoNet=true when --no-net is passed, got %+v", specNoNet)
+	}
+
+	// AGBOX_PROXY=1 with --net none must keep spec.Proxy = false.
+	if err := app.serviceMode(context.Background(), []string{
+		"add", "env-proxy-netnone", "--net", "none", "--cmd", "sleep 60",
+	}); err != nil {
+		t.Fatalf("service add with AGBOX_PROXY=1 and --net none failed: %v", err)
+	}
+	specNetNone, err := service.LoadSpec(dataDir, "env-proxy-netnone")
+	if err != nil {
+		t.Fatalf("LoadSpec(env-proxy-netnone) failed: %v", err)
+	}
+	if specNetNone.Proxy {
+		t.Fatalf("expected Proxy=false when --net none is passed, got %+v", specNetNone)
+	}
+
+	// AGBOX_PROXY=1 with --no-proxy must keep spec.Proxy = false and NoProxy = true.
+	if err := app.serviceMode(context.Background(), []string{
+		"add", "env-proxy-noproxy", "--no-proxy", "--cmd", "sleep 60",
+	}); err != nil {
+		t.Fatalf("service add with AGBOX_PROXY=1 and --no-proxy failed: %v", err)
+	}
+	specNoProxy, err := service.LoadSpec(dataDir, "env-proxy-noproxy")
+	if err != nil {
+		t.Fatalf("LoadSpec(env-proxy-noproxy) failed: %v", err)
+	}
+	if specNoProxy.Proxy || !specNoProxy.NoProxy {
+		t.Fatalf("expected Proxy=false and NoProxy=true when --no-proxy is passed, got %+v", specNoProxy)
+	}
+}
+
+func TestRunProxyDefaultAndNoNetInteraction(t *testing.T) {
+	runCase := func(t *testing.T, envProxyDefault bool, args []string) (proxyStarted bool, dieWithParent bool) {
+		t.Helper()
+		home := t.TempDir()
+		dataDir := filepath.Join(home, ".local", "share", "agbox")
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			t.Fatalf("mkdir dataDir: %v", err)
+		}
+		cfgFile := filepath.Join(dataDir, "config")
+		if err := config.SaveFile(cfgFile, config.State{Snapshot: "agbox:v1", Agent: "opencode"}); err != nil {
+			t.Fatalf("save base config: %v", err)
+		}
+
+		fakeMSB := &fakeMSBRunner{
+			snapshots: "agbox:v1",
+			sandboxes: "",
+		}
+		var out, errBuf bytes.Buffer
+		app := &appRuntime{
+			Env: config.Env{
+				HomeReal:      home,
+				DataDir:       dataDir,
+				ConfigFile:    cfgFile,
+				MSBHome:       filepath.Join(home, ".microsandbox"),
+				MaskVCS:       config.MaskStrict,
+				CPUs:          "2",
+				Memory:        "2G",
+				RemoteDefault: false,
+				ProxyDefault:  envProxyDefault,
+			},
+			MSB:      fakeMSB,
+			MountCtl: mounttab.OSController{},
+			Stdout:   &out,
+			Stderr:   &errBuf,
+			Getenv:   func(string) string { return "" },
+			IsTTY:    func() bool { return false },
+			GetEUID:  func() int { return 1000 },
+			GetEGID:  func() int { return 1000 },
+			CheckKVM: func() error { return nil },
+			PID:      4242,
+			StartProxyBridge: func(mntDir, sockPath, policyPath, netMode string, dwp bool) (int, error) {
+				proxyStarted = true
+				dieWithParent = dwp
+				return 9999, nil
+			},
+		}
+		if err := app.run(context.Background(), args); err != nil {
+			t.Fatalf("run(%v) failed: %v (stderr=%s)", args, err, errBuf.String())
+		}
+		return proxyStarted, dieWithParent
+	}
+
+	// AGBOX_PROXY=1 with --no-net must not start the proxy.
+	if started, _ := runCase(t, true, []string{"--no-net", "--cmd", "true"}); started {
+		t.Fatal("expected AGBOX_PROXY=1 + --no-net to skip proxy startup")
+	}
+
+	// AGBOX_PROXY=1 with --net none must not start the proxy.
+	if started, _ := runCase(t, true, []string{"--net", "none", "--cmd", "true"}); started {
+		t.Fatal("expected AGBOX_PROXY=1 + --net none to skip proxy startup")
+	}
+
+	// AGBOX_PROXY=1 with --no-net --proxy must start the proxy because --proxy is explicit.
+	started, dwp := runCase(t, true, []string{"--no-net", "--proxy", "--cmd", "true"})
+	if !started {
+		t.Fatal("expected explicit --proxy to override --no-net")
+	}
+	if !dwp {
+		t.Fatal("expected dieWithParent=true for foreground --cmd run")
+	}
+
+	// --net proxy enables proxy even when AGBOX_PROXY=0.
+	if started, _ := runCase(t, false, []string{"--net", "proxy", "--cmd", "true"}); !started {
+		t.Fatal("expected --net proxy to start proxy bridge")
+	}
+}
+
+func TestResumeFromRunPersistRejectsProxyConflicts(t *testing.T) {
+	cases := []struct {
+		name      string
+		meta      config.RunMeta
+		opts      runOpts
+		wantError string
+	}{
+		{
+			name:      "enable-proxy-on-non-proxy-sandbox",
+			meta:      config.RunMeta{Sandbox: "agbox-dev", Agent: "opencode", Mode: config.RunModeCmd, Cmd: "true", ProxyBridge: false},
+			opts:      runOpts{Name: "dev", Persist: true, Proxy: true, Cmd: "true"},
+			wantError: "cannot change --proxy or --no-proxy",
+		},
+		{
+			name:      "disable-proxy-on-proxy-sandbox",
+			meta:      config.RunMeta{Sandbox: "agbox-dev", Agent: "opencode", Mode: config.RunModeCmd, Cmd: "true", ProxyBridge: true},
+			opts:      runOpts{Name: "dev", Persist: true, NoProxy: true, Cmd: "true"},
+			wantError: "cannot change --proxy or --no-proxy",
+		},
+		{
+			name:      "change-proxy-policy-path",
+			meta:      config.RunMeta{Sandbox: "agbox-dev", Agent: "opencode", Mode: config.RunModeCmd, Cmd: "true", ProxyBridge: true, ProxyPolicy: "/tmp/old.json"},
+			opts:      runOpts{Name: "dev", Persist: true, Proxy: true, ProxyPolicy: "/tmp/new.json", Cmd: "true"},
+			wantError: "cannot change --proxy-policy",
+		},
+		{
+			name:      "enable-proxy-opt-in-on-global-proxy-sandbox",
+			meta:      config.RunMeta{Sandbox: "agbox-dev", Agent: "opencode", Mode: config.RunModeCmd, Cmd: "true", ProxyBridge: true, ProxyOptIn: false},
+			opts:      runOpts{Name: "dev", Persist: true, Proxy: true, ProxyOptIn: true, Cmd: "true"},
+			wantError: "cannot change --proxy-opt-in",
+		},
+		{
+			name:      "disable-proxy-opt-in-on-opt-in-sandbox",
+			meta:      config.RunMeta{Sandbox: "agbox-dev", Agent: "opencode", Mode: config.RunModeCmd, Cmd: "true", ProxyBridge: true, ProxyOptIn: true},
+			opts:      runOpts{Name: "dev", Persist: true, Proxy: true, ProxyOptIn: false, Cmd: "true"},
+			wantError: "cannot change --proxy-opt-in",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			runDir := filepath.Join(dataDir, "run", "dev")
+			if err := os.MkdirAll(runDir, 0o700); err != nil {
+				t.Fatalf("mkdir runDir: %v", err)
+			}
+			if err := config.SaveRunMeta(filepath.Join(runDir, "suspended"), tc.meta); err != nil {
+				t.Fatalf("save suspended meta: %v", err)
+			}
+			app := &appRuntime{
+				Env:     config.Env{DataDir: dataDir, MaskVCS: config.MaskStrict},
+				GetEUID: func() int { return 1000 },
+			}
+			err := app.resumeFromRunPersist(context.Background(), "agbox-dev", "dev", config.State{Snapshot: "agbox:v1", Agent: "opencode"}, tc.opts, true)
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantError, err)
+			}
+		})
 	}
 }
 
@@ -105,5 +514,8 @@ func TestRunProxyAndNetComposition(t *testing.T) {
 	}
 	if code := app.dispatchParsed(context.Background(), globalOpts{Mode: "proxy", Rest: []string{"--help"}}); code != 0 {
 		t.Fatalf("proxy --help exit code %d", code)
+	}
+	if !strings.Contains(runUsageText(), "--proxy-policy") || !strings.Contains(runUsageText(), "public|none|proxy|private|host|all") {
+		t.Fatalf("expected runUsageText to document proxy flags and --net proxy")
 	}
 }

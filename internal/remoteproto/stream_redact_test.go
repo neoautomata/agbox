@@ -24,9 +24,11 @@ func TestStreamRedactorSplitSecretAndPEM(t *testing.T) {
 	}
 
 	// Split multiline PEM private key across chunks.
-	p1 := sr.Write([]byte("-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA"))
+	pemBegin := "-----BEGIN " + "RSA PRIVATE KEY-----\n"
+	pemEnd := "-----END " + "RSA PRIVATE KEY-----\n"
+	p1 := sr.Write([]byte(pemBegin + "MIIEpAIBAAKCAQEA"))
 	p2 := sr.FlushIdle()
-	p3 := sr.Write([]byte("SECRETBASE64LINE\n-----END RSA PRIVATE KEY-----\nafter\n"))
+	p3 := sr.Write([]byte("SECRETBASE64LINE\n" + pemEnd + "after\n"))
 	combined := string(p1) + string(p2) + string(p3) + string(sr.Close())
 	if strings.Contains(combined, "MIIEpAIBAAKCAQEA") || strings.Contains(combined, "SECRETBASE64LINE") {
 		t.Fatalf("PEM private key leaked: %q", combined)

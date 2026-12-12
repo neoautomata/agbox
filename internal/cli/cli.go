@@ -142,7 +142,7 @@ type appRuntime struct {
 	StartFilter          func(srcDir, mntDir, pidFile string, dieWithParent bool) (int, error)
 	StartHub             func(mntDir, sockPath, pidFile string, initial []vcsfuse.HubShareConfig, dieWithParent bool) (int, error)
 	StartRemoteBridge    func(mntDir, sockPath, pidFile string, dieWithParent bool) (int, error)
-	StartProxyBridge     func(mntDir, sockPath, policyPath, netMode string) (int, error)
+	StartProxyBridge     func(mntDir, sockPath, policyPath, netMode string, dieWithParent bool) (int, error)
 	WaitServeUI          func(ctx context.Context, port int, sandbox string) bool
 	ProbeServeUI         func(ctx context.Context, port int) bool
 	serveProbeClient     *http.Client
@@ -222,8 +222,8 @@ func newApp() (*appRuntime, error) {
 	app.StartRemoteBridge = func(mntDir, sockPath, pidFile string, dieWithParent bool) (int, error) {
 		return remotebridge.StartSubprocess(app.ExePath, mntDir, sockPath, pidFile, dieWithParent)
 	}
-	app.StartProxyBridge = func(mntDir, sockPath, policyPath, netMode string) (int, error) {
-		info, err := proxybridge.StartDaemon(mntDir, sockPath, policyPath, netMode)
+	app.StartProxyBridge = func(mntDir, sockPath, policyPath, netMode string, dieWithParent bool) (int, error) {
+		info, err := proxybridge.StartDaemon(app.ExePath, mntDir, sockPath, policyPath, netMode, dieWithParent)
 		if err != nil {
 			return 0, err
 		}
@@ -529,8 +529,9 @@ func (l *runMetaLock) unlock() {
 	if l == nil || l.file == nil {
 		return
 	}
-	// Ignore unlock and close errors because closing the descriptor releases the flock.
+	// Ignore unlock error because closing the descriptor releases the flock.
 	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
+	// Ignore close error because process exit releases the flock descriptor.
 	_ = l.file.Close()
 	l.file = nil
 }
@@ -711,7 +712,7 @@ func (a *appRuntime) dispatchParsed(ctx context.Context, globalOpts globalOpts) 
 	case "status":
 		err = a.status(ctx, rest)
 	default:
-		a.errf("[agbox] ERROR: unknown mode %q (try: setup version completion create-base edit-base update auth skills rules profile share service remote run suspend resume stop remove status)\n", mode)
+		a.errf("[agbox] ERROR: unknown mode %q (try: setup version completion create-base edit-base update auth skills rules profile share service remote review proxy run suspend resume stop remove status)\n", mode)
 		return 1
 	}
 

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -46,9 +47,11 @@ var hopByHopHeaders = map[string]bool{
 // handleProxyConn processes one guest TCP connection arriving over the FUSE mux.
 func (b *Bridge) handleProxyConn(conn net.Conn) {
 	defer func() {
+		// Ignore close error on connection teardown.
 		_ = conn.Close()
 	}()
 	br := bufio.NewReaderSize(conn, 8*1024)
+	// Ignore deadline error because the subsequent read returns any connection failure.
 	_ = conn.SetReadDeadline(time.Now().Add(proxyReadHeaderTimeout))
 
 	req, err := readBoundedHTTPRequest(br, proxyMaxHeaderBytes)
@@ -58,6 +61,7 @@ func (b *Bridge) handleProxyConn(conn net.Conn) {
 		}
 		return
 	}
+	// Ignore deadline reset error because later I/O surfaces any closed connection.
 	_ = conn.SetReadDeadline(time.Time{})
 
 	if req.Method == http.MethodConnect {
@@ -91,12 +95,51 @@ func readBoundedHTTPRequest(br *bufio.Reader, maxHeaderBytes int) (*http.Request
 	if err := validateRawHeaders(hdrBuf.Bytes()); err != nil {
 		return nil, err
 	}
-	multi := io.MultiReader(bytes.NewReader(hdrBuf.Bytes()), br)
-	req, err := http.ReadRequest(bufio.NewReader(multi))
+	// Parse only the header block, then attach br directly so no temporary bufio.Reader over-reads br.
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(hdrBuf.Bytes())))
 	if err != nil {
 		return nil, err
 	}
+	switch {
+	case len(req.TransferEncoding) > 0 && req.TransferEncoding[0] == "chunked":
+		req.Body = io.NopCloser(&chunkedBodyReader{
+			cr: httputil.NewChunkedReader(br),
+			br: br,
+		})
+	case req.ContentLength > 0:
+		req.Body = io.NopCloser(io.LimitReader(br, req.ContentLength))
+	default:
+		req.Body = http.NoBody
+	}
 	return req, nil
+}
+
+type chunkedBodyReader struct {
+	cr           io.Reader
+	br           *bufio.Reader
+	trailersDone bool
+}
+
+func (c *chunkedBodyReader) Read(p []byte) (int, error) {
+	n, err := c.cr.Read(p)
+	if errors.Is(err, io.EOF) && !c.trailersDone {
+		c.trailersDone = true
+		// Drain optional chunk trailers up to the terminating empty line.
+		lr := &io.LimitedReader{R: c.br, N: int64(proxyMaxHeaderBytes) + 1}
+		for {
+			line, lErr := readLineFrom(lr)
+			if lErr != nil {
+				return n, lErr
+			}
+			if bytes.Equal(line, []byte("\r\n")) || bytes.Equal(line, []byte("\n")) {
+				break
+			}
+			if lr.N <= 0 {
+				return n, errors.New("chunked trailers exceed limit")
+			}
+		}
+	}
+	return n, err
 }
 
 func readLineFrom(r io.Reader) ([]byte, error) {
@@ -152,7 +195,7 @@ func validateRawHeaders(raw []byte) error {
 				return fmt.Errorf("unsupported Transfer-Encoding %q", val)
 			}
 		case "expect":
-			return errors.New("Expect header is not permitted")
+			return errors.New("expect header is not permitted")
 		}
 	}
 	if clCount > 0 && hasTE {
@@ -240,16 +283,20 @@ func (b *Bridge) handleConnect(conn net.Conn, req *http.Request) {
 		},
 	}
 	tlsConn := tls.Server(conn, tlsCfg)
+	// Ignore deadline error because Handshake surfaces any connection failure.
 	_ = tlsConn.SetDeadline(time.Now().Add(proxyReadHeaderTimeout))
 	if err := tlsConn.Handshake(); err != nil {
+		// Ignore close error after a failed TLS handshake.
 		_ = tlsConn.Close()
 		return
 	}
+	// Ignore deadline reset error because later reads surface any closed connection.
 	_ = tlsConn.SetDeadline(time.Time{})
 
 	// Serve sequential HTTP/1.1 requests inside the MITM tunnel (no pipelining).
 	tlsBR := bufio.NewReaderSize(tlsConn, 8*1024)
 	for {
+		// Ignore deadline error because the subsequent read surfaces any connection failure.
 		_ = tlsConn.SetReadDeadline(time.Now().Add(proxyReadHeaderTimeout))
 		innerReq, err := readBoundedHTTPRequest(tlsBR, proxyMaxHeaderBytes)
 		if err != nil {
@@ -258,6 +305,7 @@ func (b *Bridge) handleConnect(conn net.Conn, req *http.Request) {
 			}
 			return
 		}
+		// Ignore deadline reset error because later I/O surfaces any closed connection.
 		_ = tlsConn.SetReadDeadline(time.Time{})
 
 		if innerReq.Method == http.MethodConnect {
@@ -269,7 +317,7 @@ func (b *Bridge) handleConnect(conn net.Conn, req *http.Request) {
 			writeSimpleHTTPResponse(tlsConn, http.StatusForbidden, proxyDenyBody)
 			return
 		}
-		// Verify inner Host header matches CONNECT target.
+		// Check that the inner Host header matches the CONNECT target.
 		innerHost, innerPort, hErr := parseHostPortStrict(innerReq.Host, port)
 		if hErr != nil || innerHost != canonHost || innerPort != port {
 			writeSimpleHTTPResponse(tlsConn, http.StatusMisdirectedRequest, proxyDenyBody)
@@ -283,9 +331,11 @@ func (b *Bridge) handleConnect(conn net.Conn, req *http.Request) {
 }
 
 func (b *Bridge) handlePassthroughTunnel(conn net.Conn, canonHost string, port int, dec proxypolicy.Decision, p *proxypolicy.Policy) {
-	// Peek initial TLS ClientHello record and verify SNI matches canonHost.
+	// Peek the initial TLS ClientHello record and check that SNI matches canonHost.
+	// Ignore deadline error because the peek read surfaces any connection failure.
 	_ = conn.SetReadDeadline(time.Now().Add(proxyReadHeaderTimeout))
 	peeked, sni, err := peekTLSClientHelloSNI(conn)
+	// Ignore deadline reset error because later I/O surfaces any closed connection.
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		return
@@ -302,7 +352,7 @@ func (b *Bridge) handlePassthroughTunnel(conn net.Conn, canonHost string, port i
 
 	ctx, cancel := context.WithTimeout(b.baseCtx(), time.Duration(p.Limits.RequestTimeoutSec)*time.Second)
 	defer cancel()
-	dialIP, err := b.resolveAndCheckDialIP(ctx, "https", "CONNECT", canonHost, port, "/", dec)
+	dialIP, err := b.resolveAndCheckDialIP(ctx, p, "https", "CONNECT", canonHost, port, "/", dec)
 	if err != nil {
 		return
 	}
@@ -312,6 +362,7 @@ func (b *Bridge) handlePassthroughTunnel(conn net.Conn, canonHost string, port i
 		return
 	}
 	defer func() {
+		// Ignore close error on upstream tunnel teardown.
 		_ = upConn.Close()
 	}()
 	if _, err := upConn.Write(peeked); err != nil {
@@ -319,10 +370,12 @@ func (b *Bridge) handlePassthroughTunnel(conn net.Conn, canonHost string, port i
 	}
 	done := make(chan struct{}, 2)
 	go func() {
+		// Ignore copy error because peer shutdown or reset terminates the tunnel.
 		_, _ = io.Copy(upConn, conn)
 		done <- struct{}{}
 	}()
 	go func() {
+		// Ignore copy error because peer shutdown or reset terminates the tunnel.
 		_, _ = io.Copy(conn, upConn)
 		done <- struct{}{}
 	}()
@@ -351,11 +404,13 @@ func peekTLSClientHelloSNI(r io.Reader) ([]byte, string, error) {
 	var sni string
 	// Use crypto/tls Server handshake probe on a dummy one-way conn to parse ClientHello safely.
 	probe := tls.Server(&clientHelloProbeConn{r: bytes.NewReader(buf)}, &tls.Config{
+		MinVersion: tls.VersionTLS12,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			sni = hello.ServerName
 			return nil, errors.New("probe complete")
 		},
 	})
+	// Ignore handshake error because GetConfigForClient always aborts the probe after reading SNI.
 	_ = probe.Handshake()
 	return buf, sni, nil
 }
@@ -403,11 +458,13 @@ func (b *Bridge) handlePlainHTTP(conn net.Conn, br *bufio.Reader, req *http.Requ
 		if !keepAlive {
 			return
 		}
+		// Ignore deadline error because the subsequent read surfaces any connection failure.
 		_ = conn.SetReadDeadline(time.Now().Add(proxyReadHeaderTimeout))
 		req, err = readBoundedHTTPRequest(br, proxyMaxHeaderBytes)
 		if err != nil {
 			return
 		}
+		// Ignore deadline reset error because later I/O surfaces any closed connection.
 		_ = conn.SetReadDeadline(time.Time{})
 		if req.Method == http.MethodConnect {
 			b.handleConnect(conn, req)
@@ -419,6 +476,7 @@ func (b *Bridge) handlePlainHTTP(conn net.Conn, br *bufio.Reader, req *http.Requ
 func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, port int, req *http.Request) bool {
 	defer func() {
 		if req.Body != nil {
+			// Ignore close error on request body cleanup.
 			_ = req.Body.Close()
 		}
 	}()
@@ -497,17 +555,22 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 	reqCtx, reqCancel := context.WithTimeout(b.baseCtx(), time.Duration(p.Limits.RequestTimeoutSec)*time.Second)
 	defer reqCancel()
 
-	dialIP, err := b.resolveAndCheckDialIP(reqCtx, scheme, req.Method, canonHost, port, canonPath, dec)
+	dialIP, err := b.resolveAndCheckDialIP(reqCtx, p, scheme, req.Method, canonHost, port, canonPath, dec)
 	if err != nil {
 		writeSimpleHTTPResponse(conn, http.StatusForbidden, proxyDenyBody)
 		return false
 	}
 
 	// Reconstruct a fresh outbound request with exact canonical path and stripped hop-by-hop headers.
+	unescapedPath, err := url.PathUnescape(canonPath)
+	if err != nil {
+		writeSimpleHTTPResponse(conn, http.StatusForbidden, proxyDenyBody)
+		return false
+	}
 	outURL := &url.URL{
 		Scheme:   scheme,
 		Host:     formatAuthority(canonHost, port, scheme),
-		Path:     canonPath,
+		Path:     unescapedPath,
 		RawPath:  canonPath,
 		RawQuery: req.URL.RawQuery,
 	}
@@ -564,6 +627,7 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 		return false
 	}
 	defer func() {
+		// Ignore close error on upstream response body cleanup.
 		_ = resp.Body.Close()
 	}()
 
@@ -574,7 +638,9 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 	}
 
 	if !reviewResp {
-		writeStreamingHTTPResponse(conn, resp)
+		if err := writeStreamingHTTPResponse(conn, req.Method, resp); err != nil {
+			return false
+		}
 		return !req.Close && !resp.Close
 	}
 
@@ -595,12 +661,15 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 			IsSSE:       true,
 			DurationMS:  time.Since(start).Milliseconds(),
 		}
-		rDec, ok := b.askBrokerPhase2(reqCtx, revPayload)
+		askCtx, askCancel := context.WithTimeout(b.baseCtx(), askTimeoutDuration(p))
+		rDec, ok := b.askBrokerPhase2(askCtx, revPayload)
+		askCancel()
 		if !ok || !rDec.Approve {
 			writeSimpleHTTPResponse(conn, http.StatusForbidden, proxyRespDenyBody)
 			return false
 		}
-		writeStreamingHTTPResponse(conn, resp)
+		// Ignore write error because the SSE connection always closes afterward.
+		_ = writeStreamingHTTPResponse(conn, req.Method, resp)
 		return false
 	}
 
@@ -637,7 +706,9 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 		RedirectTarget:  resp.Header.Get("Location"),
 		OriginalEncoded: wasEncoded,
 	}
-	rDec, ok := b.askBrokerPhase2(reqCtx, revPayload)
+	askCtx, askCancel := context.WithTimeout(b.baseCtx(), askTimeoutDuration(p))
+	rDec, ok := b.askBrokerPhase2(askCtx, revPayload)
+	askCancel()
 	if !ok || !rDec.Approve {
 		writeSimpleHTTPResponse(conn, http.StatusForbidden, proxyRespDenyBody)
 		return false
@@ -651,7 +722,9 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 		}
 		finalBody = edited
 	}
-	writeBufferedHTTPResponse(conn, resp, finalBody, wasEncoded || redactedCount > 0 || rDec.BodyEdited)
+	if err := writeBufferedHTTPResponse(conn, req.Method, resp, finalBody, wasEncoded || redactedCount > 0 || rDec.BodyEdited); err != nil {
+		return false
+	}
 	return !req.Close && !resp.Close
 }
 
@@ -673,6 +746,7 @@ func readInspectableResponseBody(resp *http.Response, maxBytes int) ([]byte, boo
 			return nil, true, err
 		}
 		defer func() {
+			// Ignore close error on gzip reader cleanup.
 			_ = gz.Close()
 		}()
 		data, err := io.ReadAll(io.LimitReader(gz, int64(maxBytes)+1))
@@ -688,7 +762,15 @@ func readInspectableResponseBody(resp *http.Response, maxBytes int) ([]byte, boo
 	}
 }
 
-func (b *Bridge) resolveAndCheckDialIP(ctx context.Context, scheme, method, canonHost string, port int, canonPath string, dec proxypolicy.Decision) (netip.Addr, error) {
+func askTimeoutDuration(p *proxypolicy.Policy) time.Duration {
+	sec := proxypolicy.DefaultAskTimeoutSec
+	if p != nil && p.Limits.AskTimeoutSec > 0 {
+		sec = p.Limits.AskTimeoutSec
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func (b *Bridge) resolveAndCheckDialIP(ctx context.Context, p *proxypolicy.Policy, scheme, method, canonHost string, port int, canonPath string, dec proxypolicy.Decision) (netip.Addr, error) {
 	var addrs []netip.Addr
 	if ip, err := netip.ParseAddr(canonHost); err == nil {
 		addrs = []netip.Addr{ip.Unmap()}
@@ -710,7 +792,8 @@ func (b *Bridge) resolveAndCheckDialIP(ctx context.Context, scheme, method, cano
 		}
 		if !ok {
 			// Private or loopback target: ask attached broker for explicit confirmation.
-			allow, sessionAllow := b.askBrokerPrivateIP(ctx, &remoteproto.ProxyPrivateIPConfirmPayload{
+			askCtx, askCancel := context.WithTimeout(b.baseCtx(), askTimeoutDuration(p))
+			allow, sessionAllow := b.askBrokerPrivateIP(askCtx, &remoteproto.ProxyPrivateIPConfirmPayload{
 				ReqID:      b.nextReqID(),
 				Scheme:     scheme,
 				Method:     method,
@@ -720,6 +803,7 @@ func (b *Bridge) resolveAndCheckDialIP(ctx context.Context, scheme, method, cano
 				ResolvedIP: u.String(),
 				IPClass:    string(cls),
 			})
+			askCancel()
 			if !allow {
 				return netip.Addr{}, fmt.Errorf("private or loopback IP %s denied", u)
 			}
@@ -788,10 +872,18 @@ func writeSimpleHTTPResponse(w io.Writer, status int, body string) {
 	}
 	resp := fmt.Sprintf("HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
 		status, text, len(body), body)
+	// Ignore write error because the caller always closes the connection after sending this response.
 	_, _ = io.WriteString(w, resp)
 }
 
-func writeStreamingHTTPResponse(w io.Writer, resp *http.Response) {
+func bodyAllowedForStatus(status int) bool {
+	if status >= 100 && status <= 199 {
+		return false
+	}
+	return status != http.StatusNoContent && status != http.StatusNotModified
+}
+
+func writeStreamingHTTPResponse(w io.Writer, reqMethod string, resp *http.Response) error {
 	out := &http.Response{
 		Status:        resp.Status,
 		StatusCode:    resp.StatusCode,
@@ -802,12 +894,16 @@ func writeStreamingHTTPResponse(w io.Writer, resp *http.Response) {
 		Body:          resp.Body,
 		ContentLength: resp.ContentLength,
 		Close:         resp.Close,
+		Request:       &http.Request{Method: reqMethod},
+	}
+	if resp.ContentLength < 0 && reqMethod != http.MethodHead && bodyAllowedForStatus(resp.StatusCode) {
+		out.TransferEncoding = []string{"chunked"}
 	}
 	copyFilteredHeaders(out.Header, resp.Header)
-	_ = out.Write(w)
+	return out.Write(w)
 }
 
-func writeBufferedHTTPResponse(w io.Writer, resp *http.Response, body []byte, modified bool) {
+func writeBufferedHTTPResponse(w io.Writer, reqMethod string, resp *http.Response, body []byte, modified bool) error {
 	out := &http.Response{
 		Status:        resp.Status,
 		StatusCode:    resp.StatusCode,
@@ -818,6 +914,7 @@ func writeBufferedHTTPResponse(w io.Writer, resp *http.Response, body []byte, mo
 		Body:          io.NopCloser(bytes.NewReader(body)),
 		ContentLength: int64(len(body)),
 		Close:         resp.Close,
+		Request:       &http.Request{Method: reqMethod},
 	}
 	copyFilteredHeaders(out.Header, resp.Header)
 	if modified {
@@ -826,5 +923,5 @@ func writeBufferedHTTPResponse(w io.Writer, resp *http.Response, body []byte, mo
 		out.Header.Del("ETag")
 	}
 	out.Header.Set("Content-Length", strconv.Itoa(len(body)))
-	_ = out.Write(w)
+	return out.Write(w)
 }

@@ -249,6 +249,7 @@ Pass `--net <spec>` (alias `--net-rule`) one or more times to change network acc
 |---|---|
 | `public` | Default. Permits public internet only. |
 | `none` or `--no-net` | Disables all guest networking. |
+| `proxy` | Enforces proxy-only egress through the host proxy (`127.0.0.1:18080`). Conflicts with other `--net` rules and `--no-proxy`. |
 | `host` | Permits public internet and host services. |
 | `private` | Permits public and private networks. |
 | `allow@api.anthropic.com:tcp:443` | Permits only the listed endpoint. Accepts comma-separated rules. |
@@ -362,7 +363,7 @@ agbox stop agbox-myapp
 
 `--persist` keeps conversation databases, artifacts, `apt` packages, and build caches in `agbox-<name>`. A stopped `agbox-<name>` uses no host CPU, RAM, or FUSE processes.
 
-Resuming a suspended sandbox with `agbox run --persist` rejects non-default network, CPU, RAM, port, share access, or VCS mask flags. It also rejects `--remote` or `--no-remote` flags that disagree with the recorded sandbox, and refuses `--profile` sandboxes.
+Resuming a suspended sandbox with `agbox run --persist` rejects non-default network, CPU, RAM, port, share access, or VCS mask flags. It also rejects `--remote`, `--no-remote`, `--proxy`, `--no-proxy`, `--proxy-policy`, or `--proxy-opt-in` flags that disagree with the recorded sandbox, and refuses `--profile` sandboxes.
 
 ### Conversation profile (`--profile`)
 
@@ -634,6 +635,7 @@ Every decision needs a letter plus Enter. Bare Enter, EOF, or timeout defaults t
 |---|---|
 | `a` | Approve the request as shown. |
 | `o` | Approve the request and enable Phase 2 output review (shown when output review is off). |
+| `l` | Approve a `--stream` command for live-streamed execution without Phase 2 output review. |
 | `s` | Approve this exact command for the session (shown only when stdin is empty and executable is not an interpreter). |
 | `e` | Edit the request JSON in a hardened `$EDITOR` (`tmpfs` temp file, no swap or history). Re-checks policy before returning to Phase 1. |
 | `i` | Edit non-empty UTF-8 stdin in `$EDITOR` and return to Phase 1. |
@@ -658,8 +660,10 @@ Every decision needs a letter plus Enter. Bare Enter, EOF, or timeout defaults t
 | Key | Action |
 |---|---|
 | `w` | Switch the attached sandbox. |
+| `n` | Connect or disconnect a remote daemon (`HOST:PORT`) without restarting the reviewer. |
 | `t` | Toggle Phase 2 output review for subsequent runs. |
 | `c` | List or clear temporary session approvals. |
+| `k` | Cancel an active live-streamed remote command. |
 | `q` | Send `BYE` and exit cleanly. |
 
 </details>
@@ -693,7 +697,9 @@ Every decision needs a letter plus Enter. Bare Enter, EOF, or timeout defaults t
 | `--sandbox NAME` | Attach to `NAME` (`foo` or `agbox-foo`) and re-attach across restarts. |
 | `--policy PATH` | Load and hot-reload JSON policy (default: `$DATA_DIR/remote-policy.json`). |
 | `--no-policy` | Ignore `$DATA_DIR/remote-policy.json` and prompt on every command. |
+| `--no-proxy` | Do not attach to the sandbox `proxy.sock`. |
 | `--output-review` | Enable Phase 2 output review on every executed command. |
+| `--response-review` | Enable Phase 2 review on every proxy response. |
 | `--redact-pattern REGEX` | Add an extra baseline secret redaction regex (repeatable). |
 | `--max-output BYTES` | Cap combined stdout and stderr (default `256K`, max `2M`). |
 | `--ask-timeout DUR` | Phase 1 and Phase 2 review timeout (default `120s`). |
@@ -717,6 +723,7 @@ Every decision needs a letter plus Enter. Bare Enter, EOF, or timeout defaults t
 | `--reason "TEXT"` | Short explanation shown to the host operator during Phase 1 review. |
 | `--stdin` | Read opt-in stdin from a pipe, heredoc, or file redirect (max 256 KiB, rejects TTY). |
 | `--stdin-file PATH` | Read opt-in stdin from a regular guest file only (rejects non-regular files, max 256 KiB). |
+| `--stream` | Stream stdin, stdout, and stderr in real time over pipes (no PTY). Incompatible with `--stdin-file` and output review. |
 | Exit `0..255` | Remote command exit code on completed runs. |
 | Exit `126` | Command denied by policy or operator, or no host broker attached. |
 | Exit `124` | Approved command timed out on the remote machine. |
@@ -745,6 +752,37 @@ Every decision needs a letter plus Enter. Bare Enter, EOF, or timeout defaults t
 - Coalesces repeated identical denials into one summary entry.
 
 </details>
+
+### HTTP/HTTPS proxy and unified review
+
+Enable the in-VM HTTP/HTTPS proxy with `--proxy` (additive on top of `--net`) or `--net proxy` (proxy-only egress). The guest runs `agbox-proxy` on `127.0.0.1:18080` and trusts an ephemeral per-sandbox ECDSA CA. Pass `--proxy-opt-in` to export `AGBOX_PROXY_URL` and CA trust without setting global `HTTP_PROXY` or `HTTPS_PROXY` variables.
+
+```bash
+# Start a proxy-only sandbox
+agbox run --name myapp --net proxy opencode ~/projects/myapp
+
+# Review proxy requests and remote commands in one terminal
+agbox review --sandbox agbox-myapp
+agbox proxy policy init
+agbox proxy policy test --method GET https://api.github.com/repos/foo/bar
+```
+
+`agbox review` attaches to `proxy.sock` and `remote.sock` in one terminal. Pass `<HOST:PORT>` at startup, or press `[n]` while idle to connect or disconnect a remote daemon. Press `[k]` while idle to cancel an active `--stream` command approved with `[l]`.
+
+**Proxy review keys (Phase 1 and Phase 2):**
+
+| Phase | Key | Action |
+|---|---|---|
+| Phase 1 | `a`, `o` | Allow once (`a`), or allow once with Phase 2 response review (`o`). |
+| Phase 1 | `s`, `sd`, `dd` | Allow exact path for session (`s`), allow domain for session (`sd`), or deny domain (`dd`). |
+| Phase 1 | `sp` | Save a literal allow rule to the active policy file. |
+| Phase 1 | `v`, `d` | View full request in `$PAGER` (`v`), or deny (`d`, default). |
+| Phase 2 | `a`, `v`, `r`, `d` | Approve (`a`), view in `$PAGER` (`v`), redact UTF-8 body in `$EDITOR` (`r`), or deny (`d`, default). |
+
+**Policy files and persistent resume:**
+
+- `agbox` loads `$DATA_DIR/policy.json` (unified command and proxy policy) or `$DATA_DIR/proxy-policy.json` (proxy-only policy). If both files exist, delete one or pass `--proxy-policy PATH`.
+- Resuming a suspended `--persist` sandbox rejects `--proxy`, `--no-proxy`, `--proxy-policy`, or `--proxy-opt-in` flags that differ from the recorded sandbox. Run `agbox stop <sandbox>` to change them.
 
 ## 9. Update agents and customize the base image
 
@@ -821,6 +859,8 @@ Run `agbox <mode> --help` for the flags of each mode. Run `agbox --help` for the
 | `agbox share <list\|add\|set\|rm> <sandbox> [...]` | Manages `/workspace` shares on a running or suspended sandbox. |
 | `agbox service <list\|add\|enable\|disable\|start\|stop\|restart\|logs\|rm\|linger> [...]` | Manages `systemd --user` services (`agbox@.service`) that start at boot and stay active after logout. |
 | `agbox remote <serve\|connect\|policy> [...]` | Runs the remote command daemon, pairs a host approval broker with a sandbox, or manages policy files. |
+| `agbox review [options] [<HOST:PORT>]` | Reviews and approves HTTP/HTTPS proxy requests and remote commands in one terminal. |
+| `agbox proxy policy <init\|check\|test> [...]` | Creates, checks, or dry-runs HTTP/HTTPS proxy policy files. |
 | `agbox run [options] [opencode\|antigravity] [path[:opts]...]` | Restores a sandbox and runs an agent or command. |
 | `agbox suspend <sandbox>` | Stops a sandbox, keeps its root disk, and unmounts its shares. |
 | `agbox resume [-d] [-c] [-s\|--session ID] [--no-auth] [--no-skills] [--no-rules] [--no-agent-cache] <sandbox>` | Checks shares, mounts FUSE, starts the sandbox, and restarts its agent. |
@@ -847,6 +887,10 @@ Place all options before the agent name and the paths.
 | `--no-agent-cache` | Skips cached agent binaries from `$DATA_DIR/agents`. |
 | `--remote` | Requires the remote FUSE bridge (enabled by default). |
 | `--no-remote` | Disables the remote FUSE bridge (distinct from `--remote-control`). |
+| `--proxy` | Enables the in-VM HTTP/HTTPS proxy (`127.0.0.1:18080`) on top of the configured `--net` profile. |
+| `--no-proxy` | Disables the in-VM HTTP/HTTPS proxy. |
+| `--proxy-policy PATH` | Uses `PATH` as the host proxy policy or unified policy file. |
+| `--proxy-opt-in` | Exports `AGBOX_PROXY_URL` and CA trust without setting global `HTTP_PROXY` or `HTTPS_PROXY`. |
 | `--share PATH[:OPTS]` | Shares a host path. Modifiers: `ro`, `rw`, `mask`, `vcs`, `vcs-hooks`, `as=NAME`. |
 | `--share-hub` | Mounts an empty `/workspace` hub for live shares. |
 | `--ro`, `--rw` | Sets the default share access. Rejects a conflicting modifier. |
@@ -886,6 +930,7 @@ Options also accept the `--name=NAME` form. A `--` argument ends option parsing.
 | `AGBOX_PROFILE_DISK` | `10G` | Default `ext4` disk size for `agbox profile create` and `run --profile`. |
 | `AGBOX_MASK_VCS` | `strict` | VCS filter policy: `strict`, `auto`, or `off`. |
 | `AGBOX_REMOTE` | `1` | Enables or disables the remote FUSE bridge on `agbox run` and `agbox service add`. Accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` and rejects invalid values. |
+| `AGBOX_PROXY` | `0` | Enables or disables the proxy FUSE bridge on `agbox run` and `agbox service add`. Accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` and rejects invalid values. |
 | `AGBOX_ALLOW_OUTSIDE_HOME` | `0` | Set to `1` to allow shares outside `$HOME`. The blocklists still apply. |
 | `AGBOX_OPENCODE_VERSION` | `latest` | The npm version or tag of `opencode-ai` for `create-base` and `update`. |
 | `AGBOX_AGY_INSTALLER_URL` | `https://antigravity.google/cli/install.sh` | The `agy` installer URL for `create-base` and `update`. It must use HTTPS. |
@@ -894,7 +939,7 @@ Options also accept the `--name=NAME` form. A `--` argument ends option parsing.
 
 The values `1`, `true`, and `yes` mean `strict` for `AGBOX_MASK_VCS`. The values `0`, `false`, and `no` mean `off`.
 
-`strict` fails when the Workspace Hub cannot start. `DATA_DIR` forbids control characters, whitespace, and backslashes for FUSE mounts. It also forbids `:` and `,` for the remote FUSE bridge.
+`strict` fails when the Workspace Hub cannot start. `DATA_DIR` forbids control characters, whitespace, and backslashes for FUSE mounts. It also forbids `:` and `,` for the remote and proxy FUSE bridges.
 
 > [!WARNING]
 >

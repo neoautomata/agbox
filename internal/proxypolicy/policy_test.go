@@ -283,3 +283,239 @@ func TestUnifiedPolicyAndReloaderAndAppend(t *testing.T) {
 		t.Fatalf("expected DENY-ALL on corrupt policy, got %+v", res)
 	}
 }
+
+func TestDefaultPolicy(t *testing.T) {
+	p := DefaultPolicy()
+	if p.Version != PolicyVersion {
+		t.Errorf("Version = %d, want %d", p.Version, PolicyVersion)
+	}
+	if p.DefaultAction != ActionAsk {
+		t.Errorf("DefaultAction = %q, want %q", p.DefaultAction, ActionAsk)
+	}
+	if p.ResponseReview != ResponseReviewOff {
+		t.Errorf("ResponseReview = %q, want %q", p.ResponseReview, ResponseReviewOff)
+	}
+	if p.AllowPrivateIPs || p.AllowLoopback {
+		t.Errorf("expected private and loopback IPs disabled by default, got private=%v loopback=%v", p.AllowPrivateIPs, p.AllowLoopback)
+	}
+	if p.AutoRedact.Enabled == nil || !*p.AutoRedact.Enabled {
+		t.Errorf("expected AutoRedact.Enabled to default to true")
+	}
+	if p.Limits.MaxRequestBodyBytes != DefaultMaxRequestBodyBytes ||
+		p.Limits.MaxReviewResponseBytes != DefaultMaxReviewResponseBytes ||
+		p.Limits.RequestTimeoutSec != DefaultRequestTimeoutSec ||
+		p.Limits.AskTimeoutSec != DefaultAskTimeoutSec ||
+		p.Limits.DetachHoldSec != DefaultDetachHoldSec ||
+		p.Limits.MaxConcurrentStreams != DefaultMaxConcurrentStreams {
+		t.Errorf("unexpected default limits: %+v", p.Limits)
+	}
+}
+
+func TestStarterPolicyJSON(t *testing.T) {
+	raw := StarterPolicyJSON()
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+		t.Fatalf("expected trailing newline in StarterPolicyJSON")
+	}
+	p, warnings, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse(StarterPolicyJSON()) failed: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Errorf("unexpected warnings for starter policy: %v", warnings)
+	}
+	if p.Version != PolicyVersion || p.DefaultAction != ActionAsk {
+		t.Errorf("unexpected starter policy header: version=%d default=%q", p.Version, p.DefaultAction)
+	}
+	d := EvaluateConnect(p, "metadata.google.internal", 443, nil)
+	if d.Action != ActionDeny || d.RuleID != "deny-metadata-hostnames" {
+		t.Fatalf("expected starter policy to deny metadata.google.internal, got %+v", d)
+	}
+}
+
+func TestEvaluateConnect(t *testing.T) {
+	// Nil policy uses DefaultPolicy and routes to MITM inspection.
+	d := EvaluateConnect(nil, "example.com", 443, nil)
+	if d.Action != ActionAsk || d.TLSMode != TLSModeMITM {
+		t.Fatalf("nil policy CONNECT = %+v, want ask/mitm", d)
+	}
+
+	// Invalid host and out-of-range ports fail closed.
+	if d := EvaluateConnect(nil, "bad host", 443, nil); d.Action != ActionDeny {
+		t.Fatalf("invalid host CONNECT = %+v, want deny", d)
+	}
+	for _, port := range []int{0, -1, 65536} {
+		if d := EvaluateConnect(nil, "example.com", port, nil); d.Action != ActionDeny {
+			t.Fatalf("invalid port %d CONNECT = %+v, want deny", port, d)
+		}
+	}
+
+	raw := []byte(`{
+		"version": 1,
+		"default_action": "deny",
+		"rules": [
+			{
+				"id": "deny-blocked-host",
+				"action": "deny",
+				"hosts": ["blocked.example.com"],
+				"paths": {"allow_any_path": true}
+			},
+			{
+				"id": "passthrough-cdn",
+				"action": "allow",
+				"tls_mode": "passthrough",
+				"hosts": ["cdn.example.com", "93.184.216.34"],
+				"ports": [443],
+				"paths": {"allow_any_path": true}
+			},
+			{
+				"id": "ask-overlaps-passthrough",
+				"action": "ask",
+				"hosts": ["shared.example.com"],
+				"ports": [443],
+				"paths": {"allow_any_path": true}
+			},
+			{
+				"id": "passthrough-shared",
+				"action": "allow",
+				"tls_mode": "passthrough",
+				"hosts": ["shared.example.com"],
+				"ports": [443],
+				"paths": {"allow_any_path": true}
+			}
+		]
+	}`)
+	p, warnings, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if len(warnings) == 0 {
+		t.Errorf("expected passthrough warning from Parse")
+	}
+
+	// Unconditional host deny rule denies CONNECT immediately.
+	d = EvaluateConnect(p, "blocked.example.com", 443, nil)
+	if d.Action != ActionDeny || d.RuleID != "deny-blocked-host" {
+		t.Fatalf("expected deny-blocked-host, got %+v", d)
+	}
+
+	// Passthrough allow rule succeeds without MITM.
+	d = EvaluateConnect(p, "cdn.example.com", 443, nil)
+	if d.Action != ActionAllow || d.TLSMode != TLSModePassthrough || d.RuleID != "passthrough-cdn" {
+		t.Fatalf("expected passthrough allow, got %+v", d)
+	}
+
+	// Explicit IP match sets ExplicitHostIP on passthrough allow.
+	d = EvaluateConnect(p, "93.184.216.34", 443, nil)
+	if d.Action != ActionAllow || d.TLSMode != TLSModePassthrough || !d.ExplicitHostIP {
+		t.Fatalf("expected passthrough allow with ExplicitHostIP, got %+v", d)
+	}
+
+	// Overlapping ask rule forces MITM instead of passthrough.
+	d = EvaluateConnect(p, "shared.example.com", 443, nil)
+	if d.Action != ActionAsk || d.TLSMode != TLSModeMITM {
+		t.Fatalf("expected ask rule to force MITM, got %+v", d)
+	}
+
+	// Unconditional session deny denies CONNECT when no policy allow or ask rule matches.
+	sessionDeny := []SessionRule{
+		{Action: ActionDeny, Scheme: "https", Host: "session-denied.example.com", Port: 443},
+	}
+	d = EvaluateConnect(p, "session-denied.example.com", 443, sessionDeny)
+	if d.Action != ActionDeny || !d.SessionMatched {
+		t.Fatalf("expected session deny, got %+v", d)
+	}
+
+	// Default action deny rejects unmatched hosts before cert minting.
+	d = EvaluateConnect(p, "unmatched.example.com", 443, nil)
+	if d.Action != ActionDeny || d.Reason != "default_action=deny" {
+		t.Fatalf("expected default_action=deny, got %+v", d)
+	}
+
+	// Session allow overrides default_action=deny to proceed into MITM inspection.
+	sessionAllow := []SessionRule{
+		{Action: ActionAllow, Scheme: "https", Host: "unmatched.example.com", Port: 443},
+	}
+	d = EvaluateConnect(p, "unmatched.example.com", 443, sessionAllow)
+	if d.Action != ActionAsk || d.TLSMode != TLSModeMITM {
+		t.Fatalf("expected session allow to proceed to MITM, got %+v", d)
+	}
+}
+
+func TestNewReloaderPathHashAndLoadCheckedFile(t *testing.T) {
+	// Empty path uses DefaultPolicy with empty Path and HashHex.
+	relEmpty, warnings, err := NewReloader("", false)
+	if err != nil {
+		t.Fatalf("NewReloader empty path failed: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Errorf("unexpected warnings: %v", warnings)
+	}
+	if relEmpty.Path() != "" {
+		t.Errorf("Path() = %q, want empty", relEmpty.Path())
+	}
+	if relEmpty.HashHex() != "" || relEmpty.FullHashHex() != "" {
+		t.Errorf("expected empty hashes for in-memory default policy, got short=%q full=%q", relEmpty.HashHex(), relEmpty.FullHashHex())
+	}
+	if res := relEmpty.CheckReload(); res.Changed || res.DenyAll || res.Err != nil {
+		t.Errorf("unexpected CheckReload result for empty path: %+v", res)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "proxy-policy.json")
+	if err := os.WriteFile(path, StarterPolicyJSON(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rel, _, err := NewReloader(path, false)
+	if err != nil {
+		t.Fatalf("NewReloader(%q) failed: %v", path, err)
+	}
+	if rel.Path() != path {
+		t.Errorf("Path() = %q, want %q", rel.Path(), path)
+	}
+	shortHash := rel.HashHex()
+	fullHash := rel.FullHashHex()
+	if len(shortHash) != 12 || len(fullHash) != 64 || !strings.HasPrefix(fullHash, shortHash) {
+		t.Errorf("unexpected hashes: short=%q full=%q", shortHash, fullHash)
+	}
+
+	// Missing path fails.
+	if _, _, err := NewReloader(filepath.Join(dir, "missing.json"), false); err == nil {
+		t.Errorf("expected error for missing policy file")
+	}
+
+	// LoadCheckedFile succeeds on a valid 0600 file.
+	p, _, err := LoadCheckedFile(path, false)
+	if err != nil {
+		t.Fatalf("LoadCheckedFile(%q) failed: %v", path, err)
+	}
+	if p == nil || len(p.Rules) != 2 {
+		t.Fatalf("unexpected policy from LoadCheckedFile: %+v", p)
+	}
+
+	// LoadCheckedFile rejects empty path.
+	if _, _, err := LoadCheckedFile("", false); err == nil {
+		t.Errorf("expected error for empty path")
+	}
+
+	// LoadCheckedFile rejects symlinked policy file.
+	linkPath := filepath.Join(dir, "link-policy.json")
+	if err := os.Symlink(path, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadCheckedFile(linkPath, false); err == nil {
+		t.Errorf("expected error for symlinked policy file")
+	}
+
+	// LoadCheckedFile rejects group-writable permissions.
+	insecurePath := filepath.Join(dir, "insecure-policy.json")
+	if err := os.WriteFile(insecurePath, StarterPolicyJSON(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(insecurePath, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadCheckedFile(insecurePath, false); err == nil {
+		t.Errorf("expected error for group-writable policy file")
+	}
+}

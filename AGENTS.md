@@ -4,13 +4,13 @@ This file defines the architecture, the Safe-by-Default security rules, the upst
 
 ## 1. Project overview and architecture
 
-`agbox` runs AI coding agents (`opencode` and `agy`) in isolated Linux microVMs. A microVM runs on `msb` (`libkrun` and `/dev/kvm`). This file calls one microVM a sandbox. One binary (`cmd/agbox`) serves the user CLI and the guest remote client (`agbox-remote` or `__guest-remote`). It also runs three hidden subcommands: `__filter` (FUSE Workspace Hub and remote bridge), `__complete` (shell completion), and `__service-run` (systemd supervisor).
+`agbox` runs AI coding agents (`opencode` and `agy`) in isolated Linux microVMs. A microVM runs on `msb` (`libkrun` and `/dev/kvm`). This file calls one microVM a sandbox. One binary (`cmd/agbox`) serves the user CLI, the guest remote client (`agbox-remote` or `__guest-remote`), and the guest proxy forwarder (`agbox-proxy` or `__guest-proxy`). It also runs three hidden subcommands: `__filter` (FUSE Workspace Hub, remote bridge, and proxy bridge), `__complete` (shell completion), and `__service-run` (systemd supervisor).
 
 ### Repository map
 
 | Path | Responsibility |
 |---|---|
-| `cmd/agbox` | Entrypoint. Routes `agbox-remote` and `__guest-remote` to `remoteclient`, `__filter` (`-bridge` to `remotebridge`, else `vcsfuse`), and other commands to `cli.Main`. |
+| `cmd/agbox` | Entrypoint. Routes `agbox-remote` (`__guest-remote`) to `remoteclient` and `agbox-proxy` (`__guest-proxy`) to `proxyclient`. Routes `__filter` (`-bridge` to `remotebridge`, `-proxy` to `proxybridge`, else `vcsfuse`) and other commands to `cli.Main`. |
 | `internal/complete` | Pure shell completion engine and bash completion script generator. |
 | `internal/config` | Environment parsing, private state directories (`0700`, `0600`), snapshot numbers, and `run.meta` files. |
 | `internal/pathsec` | Path canonicalization, `$HOME` containment, blocklists, share modifiers, alias checks, and disjointness checks. |
@@ -23,7 +23,7 @@ This file defines the architecture, the Safe-by-Default security rules, the upst
 | `internal/remotebridge` | In-memory FUSE virtual bridge (`/home/agent/.agbox-remote`) serving pinned static ELF `bin/agbox-remote`, `INSTRUCTIONS.md`, bounded slots, and `SO_PEERCRED`-checked `remote.sock`. |
 | `internal/remoteclient` | In-VM `agbox-remote` CLI client with opt-in stdin caps, adaptive `done/` polling, close-before-unlink, and uniform deny exit `126`. |
 | `internal/remotedaemon` | Remote target daemon (`agbox remote serve`) with TLS 1.3 mTLS, `allow-from` CIDR checks, `PR_SET_NO_NEW_PRIVS`, `Setsid`, `openat2`-pinned `cwd`, and sanitized `PATH`. |
-| `internal/remotebroker` | Unified host interactive reviewer (`agbox review` and `agbox remote connect`) for commands and HTTP/HTTPS proxy requests, two-phase review, streaming command control, hardened editor editing, session rules, and redacted JSONL audit logging. |
+| `internal/remotebroker` | Unified host reviewer (`agbox review` and `agbox remote connect`) for commands and HTTP/HTTPS proxy requests. Handles two-phase review, streaming control, hardened editing, session rules, and redacted JSONL audit logging. |
 | `internal/proxypolicy` | Strict JSON HTTP/HTTPS proxy policy engine (`deny > ask > allow > session_deny > session_allow > default`), path canonicalization, SSRF IP classification, `O_NOFOLLOW` fail-closed hot-reloader, and safe literal rule persistence. |
 | `internal/proxybridge` | In-memory FUSE proxy bridge (`/home/agent/.agbox-proxy`), multiplexed binary streams, ephemeral per-sandbox ECDSA CA, HTTP/1.1 MITM and SNI-checked passthrough proxy, pre-DNS policy checks, SSRF-safe dialer, and `SO_PEERCRED`-checked `proxy.sock`. |
 | `internal/proxyclient` | Stateless guest-side TCP-to-FUSE forwarder (`agbox-proxy` on `127.0.0.1:18080`). |
@@ -36,7 +36,7 @@ This file defines the architecture, the Safe-by-Default security rules, the upst
 | `USER_GUIDE.md` | User workflows, categories, CLI reference, and environment variables. |
 | `AGENTS.md` | Onboarding, security rules, `msb` contracts, `test.sh` rules, and the verification checklist. |
 
-Write pure functions for parsing, validation, and command construction. Inject side effects through interfaces and function fields. For example, `msb.Runner`, `mounttab.Controller`, `service.Controller`, and the `StartFilter`, `StartHub`, and `StartRemoteBridge` fields of the `cli` runtime. Tests then run without root and without `/dev/kvm`.
+Write pure functions for parsing, validation, and command construction. Inject side effects through interfaces and function fields. For example, `msb.Runner`, `mounttab.Controller`, `service.Controller`, and the `StartFilter`, `StartHub`, `StartRemoteBridge`, and `StartProxyBridge` fields of the `cli` runtime. Tests then run without root and without `/dev/kvm`.
 
 `persist_test.go` asserts exact trimmed equality between `AGBOX_ENV_RULES.md` and `defaultEnvRuleMarkdown` in `internal/persist/persist.go`. Edit both files together.
 
@@ -63,7 +63,7 @@ Every default must choose the most restrictive behavior. Each privilege increase
 
 - Reject host `root` (`euid == 0`) in every CLI mode (including `version`) unless you pass `--allow-root` or set `AGBOX_ALLOW_ROOT=1`.
 - Create state directories with `config.EnsurePrivateDir`. It rejects symlinks and sets mode `0700`. Write metadata and secret files at mode `0600`.
-- Redirect `stderr` of each background FUSE daemon to a private `.err` file (`ws.err`, `remote.err`, or `m*.err`, mode `0600`). Never inherit `os.Stdout` or `os.Stderr`. This stops `$(agbox run -d ... 2>&1)` from hanging.
+- Redirect `stderr` of each background FUSE daemon to a mode `0600` `.err` file (`ws.err`, `remote.err`, `proxy.err`, or `m*.err`). Never inherit `os.Stdout` or `os.Stderr`. This stops `$(agbox run -d ... 2>&1)` from hanging.
 - Before a signal, check that `/proc/<pid>/cmdline` matches `agbox __filter` and the target directory (`mounttab.IsFilterCmdline`).
 - Before `os.RemoveAll` on a run directory, unmount the FUSE shares. Then check that zero mounts remain in `/proc/self/mountinfo` (`mounttab.TeardownFilterDir`).
 - Keep active FUSE mounts and `run.meta` intact if sandbox destroy or stop fails.
@@ -104,7 +104,7 @@ flowchart TD
   - Hooks: `.git/hooks`, `.git/**/hooks`, `.jj/**/hooks`, `.svn/**/hooks`, `.pijul/**/hooks`, and `_darcs/**/prefs`.
   - Git config files: `.git/config`, `.git/config.worktree`, `.git/commondir`, `.git/gitdir`, `.git/modules/**/config`, `.git/worktrees/**/config`, and `.git/worktrees/**/config.worktree`.
   - Nested Git submodules (including submodules under `refs`, `logs`, or `objects`) and non-colocated Jujutsu Git metadata under `.jj/.../git/` keep the same Git config protection.
-  - Other executable config files: `.jj/**/config.toml`, `.jj/**/config`, `.jj/repo/store/git_target`, `.sl/config`, `.sl/hgrc*`, `.bzr/**/branch.conf`, `.bzr/**/locations.conf`, and `.hg/hgrc*`.
+  - Other VCS config files: `.jj/**/config.toml`, `.jj/**/config`, `.jj/repo/store/git_target`, `.pijul/config`, `.bzr/**/branch.conf`, and `.bzr/**/locations.conf`. Also `.hg/hgrc*`, `.hg/sharedpath`, `.hg/requires`, `.sl/config`, `.sl/hgrc*`, `.sl/sharedpath`, and `.sl/requires`.
   - Admin entries named `.git`, `.jj`, `.hg`, `.svn`, `_darcs`, `.pijul`, `.fossil-settings`, `_fossil_`, `.bzr`, or `.sl`. Create, `mkdir`, link, delete, and rename fail. Writes to non-directory pointer files (such as worktree or submodule `.git` files and `_fossil_` files) also fail.
 - `Rename` rejects `RENAME_WHITEOUT` and unknown flags. It walks the moved subtree through pinned `openat2` descriptors. It checks symlink targets again at the new depth, in both directions of `RENAME_EXCHANGE`.
 - `Link` rejects hardlinks that cross a VCS or hook boundary with `EPERM`.
@@ -116,7 +116,7 @@ flowchart TD
   - Read-only shares use `:ro,stat-virt=relaxed,uid=1000,gid=1000`.
   - Writable shares use `:rw,stat-virt=off` when the host UID and GID are `1000:1000` or the filesystem has no `user.*` xattr support.
   - Other writable shares use `:rw,stat-virt=relaxed,host-perms=mirror,uid=1000,gid=1000`.
-- `AGBOX_MASK_VCS=strict` is the default. It never falls back to a direct mount. `AGBOX_MASK_VCS=auto` falls back to a direct mount with a warning in three cases. The cases are an unsupported `DATA_DIR`, a missing hub starter, and a failed hub start. `--share-hub` never falls back. Explicit `:mask`, `:vcs`, or `:vcs-hooks` share modifiers upgrade `AGBOX_MASK_VCS=auto` to `strict`. `DATA_DIR` forbids control characters, whitespace, and backslashes when masking is on. It also forbids `:` and `,` when the remote bridge is on.
+- `AGBOX_MASK_VCS=strict` is the default. It never falls back to a direct mount. `AGBOX_MASK_VCS=auto` falls back to a direct mount with a warning in three cases. The cases are an unsupported `DATA_DIR`, a missing hub starter, and a failed hub start. `--share-hub` never falls back. Explicit `:mask`, `:vcs`, or `:vcs-hooks` share modifiers upgrade `AGBOX_MASK_VCS=auto` to `strict`. `DATA_DIR` forbids control characters, whitespace, and backslashes when masking is on. It also forbids `:` and `,` when the remote bridge or proxy bridge is on.
 - `agbox share add` defaults to read-only with masked VCS. Only `--rw` or `:rw` makes a share writable. `--vcs` changes only the VCS policy.
 - Bind `$DATA_DIR/run/<id>/ws.sock` at mode `0600` in a `0700` directory. Check the peer UID with `SO_PEERCRED` on every connection.
 - `agbox share rm` and `agbox share set --ro` fail when open writable handles exist, unless you pass `--force`. Revoke open descriptors at once. Return `ESTALE` on detach, `EROFS` on a read-only downgrade, and a masked result on a VCS downgrade. Flush the guest VFS lookup caches.
@@ -153,6 +153,14 @@ flowchart TD
 - `agbox remote serve` runs commands directly without a shell, applies `PR_SET_NO_NEW_PRIVS` and `Setsid`, pins `cwd` with `openat2(RESOLVE_NO_SYMLINKS)`, and sanitizes `PATH` and environment variables.
 - Policy hot-reload opens files with `O_NOFOLLOW`, checks file type, owner UID, and permissions, and fails closed to DENY-ALL on any load or parse error.
 
+### Proxy bridge and unified reviewer
+
+- Enable the proxy bridge with `--proxy`, `--net proxy`, `--proxy-policy`, `--proxy-opt-in`, or `AGBOX_PROXY=1`. `--net proxy` enforces proxy-only egress and conflicts with other `--net` rules and `--no-proxy`.
+- `agbox` mounts the in-memory FUSE proxy bridge at `/home/agent/.agbox-proxy` (`:rw,stat-virt=off`). It runs stateless `agbox-proxy` on `127.0.0.1:18080` and trusts an ephemeral per-sandbox ECDSA CA.
+- `proxy.sock` binds at mode `0600` in a `0700` directory with `SO_PEERCRED` checks. `proxybridge` enforces pre-DNS policy checks, SSRF-safe dialing, and no redirect auto-follow.
+- Policy evaluation follows `deny > ask > allow > session_deny > session_allow > default`. Hot-reload opens files with `O_NOFOLLOW`, checks permissions and owner UID, and fails closed to `DENY-ALL`.
+- `agbox review` mediates proxy requests and remote commands in one terminal. Phase 2 response review supports `[a]`, `[v]`, `[r]`, and `[d]`, and pauses `--ask-timeout` during `$EDITOR` or `$PAGER`.
+
 ### Systemd user services
 
 - Store service specs in `$DATA_DIR/services/<name>.json` at mode `0600`.
@@ -171,7 +179,7 @@ flowchart TD
 
 ## 3. Upstream `msb` contracts
 
-Changes in `internal/msb`, `internal/cli`, `internal/vcsfuse`, or `internal/remotebridge` must respect these `msb` behaviors:
+Changes in `internal/msb`, `internal/cli`, `internal/vcsfuse`, `internal/remotebridge`, or `internal/proxybridge` must respect these `msb` behaviors:
 
 - **Streaming and user.** A non-TTY `msb exec` hides child output unless you pass `--stream`. `--stream` fails unless you pipe stdin or pass `--no-stdin`. Always pass `-u root` or `-u agent`.
 - **`stat-virt` modes.** `msb snap restore -v` defaults to `stat-virt=strict`. It probes mount roots with `setxattr` and fails with `EROFS` on `/workspace`. Mount `/workspace` with `:rw,stat-virt=off` and no `uid=` or `gid=`. Mount read-only caches with `:ro,stat-virt=relaxed,uid=1000,gid=1000`.
@@ -222,7 +230,7 @@ Every `test.sh` edit and every new user-visible feature must follow these rules.
 |---|---|
 | `01` | Static style: `bash -n`, `gofmt`, semicolons in Go comments, error strings, and Markdown prose, and `mdformat --check`. |
 | `02` to `04` | `go vet`, `go test -race`, and binary builds. |
-| `05` | `--help` output for 18 modes and `remote` subcommands, plus `version` and `--version`. Also checks `install.sh --help`, category listing, bash completion, and flag rejection. |
+| `05` | `--help` output for 20 modes plus `remote` and `proxy policy` subcommands, `version`, and `--version`. Also checks `install.sh --help`, category listing, bash completion, and flag rejection. |
 | `06` | Offline security checks cover share conflicts, empty paths, guest alias escapes, and hardlinked single files. They check `share set`/`rm` errors, `--share-hub` with `--no-mask`, `run --name run-123`, and `run -d --probe`. They also check `--net` conflicts, `service` env-file and network rules, `install.sh` symlink rejection, and tamper checks. |
 | `07` | Fake-`msb` error checks. Each non-zero `msb` exit shows diagnostics for `stop`, `profile`, and `remove`. |
 | `08` | Live Workspace Hub: VCS masking, `:ro`, single-file slots, `:vcs` config protection, rename escapes, hook downgrade, `rw` to `ro`, and `rm` with or without `force`. |

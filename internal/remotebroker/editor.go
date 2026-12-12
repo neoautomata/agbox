@@ -256,8 +256,9 @@ func zeroizeAndRemove(path string) {
 		f := os.NewFile(uintptr(fd), path)
 		if st, sErr := f.Stat(); sErr == nil && st.Mode().IsRegular() && st.Size() > 0 && st.Size() <= 8*1024*1024 {
 			zeros := make([]byte, st.Size())
-			// Ignore best-effort overwrite and sync errors before deleting the temporary file.
+			// Ignore best-effort overwrite error before deleting the temporary file.
 			_, _ = f.WriteAt(zeros, 0)
+			// Ignore best-effort sync error before deleting the temporary file.
 			_ = f.Sync()
 		}
 		// Ignore close error on temporary file before deletion.

@@ -43,6 +43,7 @@ func ExecuteCommandStream(
 	resolvedExe, err := LookPathIn(cfg.SanitizedPATH, req.Executable)
 	if err != nil {
 		if onStderr != nil {
+			// Ignore stderr callback error because executable lookup already failed.
 			_ = onStderr([]byte(err.Error() + "\n"))
 		}
 		return remoteproto.ExecExitPayload{
@@ -62,10 +63,16 @@ func ExecuteCommandStream(
 	if req.MaxStreamStdinBytes > 0 {
 		maxStdin = req.MaxStreamStdinBytes
 	}
+	if maxStdin > remoteproto.MaxStreamBytesLimit {
+		maxStdin = remoteproto.MaxStreamBytesLimit
+	}
 
 	maxOut := req.MaxStreamOutputBytes
 	if maxOut <= 0 {
 		maxOut = remoteproto.DefaultStreamOutputBytes
+	}
+	if maxOut > remoteproto.MaxStreamBytesLimit {
+		maxOut = remoteproto.MaxStreamBytesLimit
 	}
 
 	execTimeout := cfg.ExecTimeout
@@ -86,6 +93,7 @@ func ExecuteCommandStream(
 	dirFDClosed := false
 	closeDirFD := func() {
 		if !dirFDClosed {
+			// Ignore close error on pinned working directory descriptor.
 			_ = unix.Close(dirFD)
 			dirFDClosed = true
 		}
@@ -116,7 +124,13 @@ func ExecuteCommandStream(
 	var childPID atomic.Int32
 	killGroup := func() {
 		if pid := childPID.Load(); pid > 0 {
+			// Ignore kill error because the process group may have already exited.
 			_ = syscall.Kill(-int(pid), syscall.SIGKILL)
+			return
+		}
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			// Ignore kill error because the process group may have already exited.
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
 	}
 	cmd.Cancel = func() error {
@@ -130,20 +144,32 @@ func ExecuteCommandStream(
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
+		// Ignore close error because stdout pipe creation already failed.
 		_ = stdinPipe.Close()
 		return denyExit("")
 	}
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
+		// Ignore close error because stderr pipe creation already failed.
 		_ = stdinPipe.Close()
+		// Ignore close error because stderr pipe creation already failed.
 		_ = stdoutPipe.Close()
 		return denyExit("")
 	}
 
 	if err := startWithNoNewPrivs(cmd, !cfg.AllowNewPrivs); err != nil {
 		closeDirFD()
+		// Ignore close error because command startup already failed.
 		_ = stdinPipe.Close()
+		// Ignore close error because command startup already failed.
+		_ = stdoutPipe.Close()
+		// Ignore close error because command startup already failed.
+		_ = stderrPipe.Close()
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return denyExit("")
+		}
 		if onStderr != nil {
+			// Ignore stderr callback error because command startup already failed.
 			_ = onStderr([]byte(fmt.Sprintf("start command: %v\n", err)))
 		}
 		return remoteproto.ExecExitPayload{
@@ -169,6 +195,7 @@ func ExecuteCommandStream(
 	// Stdin pump goroutine.
 	go func() {
 		defer func() {
+			// Ignore close error because the stdin pump already finished.
 			_ = stdinPipe.Close()
 		}()
 		var written int64

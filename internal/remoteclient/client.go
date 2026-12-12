@@ -454,8 +454,9 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 		return remoteproto.DenyExitCode
 	}
 	if _, wErr := f.Write(rawReq); wErr != nil {
-		// Ignore cleanup errors because the request write already failed.
+		// Ignore close error because the request write already failed.
 		_ = f.Close()
+		// Ignore best-effort slot unlink error because the request write already failed.
 		_ = os.Remove(reqPath)
 		writeTextf(ro.Stderr, "%s\n", remoteproto.DenyErrorMessage)
 		return remoteproto.DenyExitCode
@@ -480,6 +481,7 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 
 	if isStream {
 		code := runStreamLoop(ctx, streamDir, slotID, parsed.Stream || parsed.UseStdin, ro)
+		// Ignore best-effort slot unlink error because the bridge also reaps expired slots.
 		_ = os.Remove(reqPath)
 		return code
 	}
@@ -554,6 +556,7 @@ func runStreamLoop(ctx context.Context, streamDir, slotID string, pumpStdin bool
 		return remoteproto.DenyExitCode
 	}
 	defer func() {
+		// Ignore close error on read-only stream output file.
 		_ = outFile.Close()
 	}()
 
@@ -562,6 +565,7 @@ func runStreamLoop(ctx context.Context, streamDir, slotID string, pumpStdin bool
 	go func() {
 		select {
 		case <-ctx.Done():
+			// Ignore close error because cancellation interrupts the blocked stream read.
 			_ = outFile.Close()
 		case <-stopCancel:
 		}
@@ -571,6 +575,7 @@ func runStreamLoop(ctx context.Context, streamDir, slotID string, pumpStdin bool
 		if inFile, iErr := os.OpenFile(inPath, os.O_WRONLY, 0); iErr == nil {
 			go func() {
 				defer func() {
+					// Ignore close error on stream stdin file because the stream already ended.
 					_ = inFile.Close()
 				}()
 				buf := make([]byte, 32*1024)

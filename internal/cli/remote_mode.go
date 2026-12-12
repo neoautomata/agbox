@@ -52,7 +52,9 @@ Subcommands:
         --sandbox <NAME>           Attach to sandbox NAME (waits and re-attaches automatically)
         --policy <PATH>            Load and hot-reload JSON policy file (default: $DATA_DIR/remote-policy.json)
         --no-policy                Ignore $DATA_DIR/remote-policy.json and ask on every command
+        --no-proxy                 Do not attach to the sandbox proxy.sock
         --output-review            Enable Phase 2 output review for every executed command
+        --response-review          Enable Phase 2 review for every proxy response
         --redact-pattern <REGEX>   Add an extra regex for secret redaction (repeatable)
         --max-output <BYTES>       Cap combined stdout and stderr (default: 256K, max: 2M)
         --ask-timeout <DUR>        Phase 1 and Phase 2 approval timeout (default: 120s)

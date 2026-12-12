@@ -104,6 +104,7 @@ func (s *brokerSession) enqueue(msg *remoteproto.ProxyBridgeMessage) bool {
 func (s *brokerSession) close() {
 	s.closeOne.Do(func() {
 		close(s.closeCh)
+		// Ignore close error on broker session teardown.
 		_ = s.conn.Close()
 	})
 }
@@ -215,10 +216,12 @@ func openStaticExe(path string) (*os.File, uint64, error) {
 	}
 	info, err := f.Stat()
 	if err != nil {
+		// Ignore close error because stat already failed.
 		_ = f.Close()
 		return nil, 0, fmt.Errorf("stat static binary %s: %w", path, err)
 	}
 	if err := remotebridge.CheckStaticELF(f); err != nil {
+		// Ignore close error because static ELF check already failed.
 		_ = f.Close()
 		return nil, 0, fmt.Errorf("proxy guest binary must be statically linked: %w", err)
 	}
@@ -263,6 +266,7 @@ func (b *Bridge) lookupIP(ctx context.Context, host string) ([]netip.Addr, error
 
 func (b *Bridge) snapshotPolicyAndSession() (*proxypolicy.Policy, bool, []proxypolicy.SessionRule) {
 	b.reloader.CheckReload()
+	// Ignore reloader warning slice because Status reports policy warnings separately.
 	p, denyAll, _ := b.reloader.Current()
 	b.mu.Lock()
 	sess := make([]proxypolicy.SessionRule, len(b.sessionRules))
@@ -295,9 +299,10 @@ func (b *Bridge) Status() remoteproto.ProxyStatus {
 	pending := len(b.pendingAsks) + len(b.pendingPrivs) + len(b.pendingRevs)
 	allows, denies := 0, 0
 	for _, sr := range b.sessionRules {
-		if sr.Action == proxypolicy.ActionAllow {
+		switch sr.Action {
+		case proxypolicy.ActionAllow:
 			allows++
-		} else if sr.Action == proxypolicy.ActionDeny {
+		case proxypolicy.ActionDeny:
 			denies++
 		}
 	}
@@ -371,6 +376,7 @@ func (b *Bridge) askBrokerPhase1(ctx context.Context, p *proxypolicy.Policy, eva
 			pa.sent = true
 		}
 	}
+	sent := pa.sent
 	b.mu.Unlock()
 
 	defer func() {
@@ -380,7 +386,7 @@ func (b *Bridge) askBrokerPhase1(ctx context.Context, p *proxypolicy.Policy, eva
 	}()
 
 	// Cold-start detach hold: wait up to detach_hold_sec for a reviewer to attach if none is attached yet.
-	if !pa.sent {
+	if !sent {
 		holdSec := p.Limits.DetachHoldSec
 		if holdSec <= 0 {
 			holdSec = proxypolicy.DefaultDetachHoldSec
@@ -559,7 +565,9 @@ func (b *Bridge) StartControlSocket() error {
 		return fmt.Errorf("listen on %s: %w", b.opts.SockPath, err)
 	}
 	if err := os.Chmod(b.opts.SockPath, 0o600); err != nil {
+		// Ignore cleanup errors because chmod already failed.
 		_ = ln.Close()
+		// Ignore cleanup errors because chmod already failed.
 		_ = os.Remove(b.opts.SockPath)
 		return fmt.Errorf("chmod %s: %w", b.opts.SockPath, err)
 	}
@@ -595,6 +603,7 @@ func (b *Bridge) acceptControlLoop(ln *net.UnixListener) {
 
 func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
 	defer func() {
+		// Ignore close error on control connection teardown.
 		_ = conn.Close()
 	}()
 	if err := remotebridge.VerifyUnixSocketOwner("", conn, wantUID); err != nil {
@@ -615,11 +624,14 @@ func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
 	switch msg.Op {
 	case "status":
 		st := b.Status()
+		// Ignore deadline and write errors because this one-shot status connection closes immediately.
 		_ = conn.SetWriteDeadline(time.Now().Add(proxyStatusQueryTimeout))
+		// Ignore write error because the peer closes after reading the status frame.
 		_, _ = remoteproto.WriteFrame(conn, "proxy_status", st, proxyStatusQueryMax)
 		return
 
 	case "attach":
+		// Ignore deadline reset error because later stream reads surface any closed connection.
 		_ = conn.SetReadDeadline(time.Time{})
 		sess := &brokerSession{
 			conn:    conn,
@@ -629,7 +641,9 @@ func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
 		b.mu.Lock()
 		if b.broker != nil {
 			b.mu.Unlock()
+			// Ignore deadline error because the rejection frame is best-effort before closing.
 			_ = conn.SetWriteDeadline(time.Now().Add(proxyStatusQueryTimeout))
+			// Ignore write error because the connection closes immediately after rejecting attach.
 			_, _ = remoteproto.WriteFrame(conn, "proxy", &remoteproto.ProxyBridgeMessage{
 				Op:    "attach_err",
 				Error: "another reviewer is already attached to this proxy",
@@ -640,6 +654,7 @@ func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
 		st := b.StatusLockedNoReloader()
 		b.mu.Unlock()
 
+		// Ignore deadline error because WriteFrame checks and returns any connection error.
 		_ = conn.SetWriteDeadline(time.Now().Add(proxyStatusQueryTimeout))
 		if _, err := remoteproto.WriteFrame(conn, "proxy", &remoteproto.ProxyBridgeMessage{
 			Op:     "attach_ok",
@@ -648,6 +663,7 @@ func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
 			b.detachBroker(sess)
 			return
 		}
+		// Ignore deadline reset error because serveBrokerStream sets per-write deadlines.
 		_ = conn.SetWriteDeadline(time.Time{})
 
 		b.mu.Lock()
@@ -665,9 +681,10 @@ func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
 func (b *Bridge) StatusLockedNoReloader() remoteproto.ProxyStatus {
 	allows, denies := 0, 0
 	for _, sr := range b.sessionRules {
-		if sr.Action == proxypolicy.ActionAllow {
+		switch sr.Action {
+		case proxypolicy.ActionAllow:
 			allows++
-		} else if sr.Action == proxypolicy.ActionDeny {
+		case proxypolicy.ActionDeny:
 			denies++
 		}
 	}
@@ -701,6 +718,7 @@ func (b *Bridge) serveBrokerStream(sess *brokerSession) {
 			case <-sess.closeCh:
 				return
 			case msg := <-sess.sendCh:
+				// Ignore deadline error because WriteFrame surfaces any connection failure.
 				_ = sess.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				if _, err := remoteproto.WriteFrame(sess.conn, "proxy", msg, proxyControlMaxFrame); err != nil {
 					sess.close()
@@ -818,6 +836,7 @@ func (b *Bridge) handleBrokerMessage(msg *remoteproto.ProxyBridgeMessage) {
 func (b *Bridge) Close() {
 	b.cancel()
 	if b.listener != nil {
+		// Ignore close error during bridge shutdown.
 		_ = b.listener.Close()
 	}
 	b.mu.Lock()
@@ -831,17 +850,21 @@ func (b *Bridge) Close() {
 	b.muxMu.Lock()
 	if b.mux != nil {
 		b.mux.Close()
+		b.mux = nil
 	}
 	b.muxMu.Unlock()
 	if b.server != nil {
+		// Ignore unmount error because the mount may already be detached on shutdown.
 		_ = b.server.Unmount()
 	}
 	if b.opts.SockPath != "" {
 		if info, err := os.Lstat(b.opts.SockPath); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode()&os.ModeSocket != 0 {
+			// Ignore remove error because the socket path may already be removed.
 			_ = os.Remove(b.opts.SockPath)
 		}
 	}
 	if b.exeFile != nil {
+		// Ignore close error on pinned executable teardown.
 		_ = b.exeFile.Close()
 	}
 	b.wg.Wait()
@@ -852,6 +875,7 @@ func (b *Bridge) resetMuxLocked(old *MuxSession) {
 	if old != nil {
 		old.Close()
 	}
+	// Ignore denyAll and warnings here because only the concurrency limit is needed.
 	p, _, _ := b.reloader.Current()
 	maxStreams := proxypolicy.DefaultMaxConcurrentStreams
 	if p != nil && p.Limits.MaxConcurrentStreams > 0 {
@@ -1117,13 +1141,17 @@ func (n *proxyMuxNode) Setattr(_ context.Context, _ fs.FileHandle, in *fuse.SetA
 			return syscall.EPERM
 		}
 	}
-	n.Getattr(context.Background(), nil, out)
+	// Ignore Getattr errno because proxyMuxNode.Getattr always populates out and returns 0.
+	_ = n.Getattr(context.Background(), nil, out)
 	return 0
 }
 
 func (n *proxyMuxNode) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	n.b.muxMu.Lock()
 	defer n.b.muxMu.Unlock()
+	if n.b.mux == nil || n.b.ctx.Err() != nil {
+		return nil, 0, syscall.EIO
+	}
 	if n.isTx {
 		if flags&syscall.O_ACCMODE != syscall.O_WRONLY {
 			return nil, 0, syscall.EACCES
@@ -1181,7 +1209,7 @@ func (h *proxyMuxHandle) Release(_ context.Context) syscall.Errno {
 	} else {
 		h.b.rxOpen = false
 	}
-	if h.b.mux == h.sess {
+	if h.b.ctx.Err() == nil && h.b.mux == h.sess {
 		h.b.resetMuxLocked(h.sess)
 	}
 	h.b.muxMu.Unlock()
@@ -1203,6 +1231,7 @@ func DialControl(sockPath string) (*net.UnixConn, error) {
 		return nil, err
 	}
 	if err := remotebridge.VerifyUnixSocketOwner("", conn, wantUID); err != nil {
+		// Ignore close error because peer UID verification already failed.
 		_ = conn.Close()
 		return nil, err
 	}
@@ -1216,8 +1245,10 @@ func QueryStatus(sockPath string) (*remoteproto.ProxyStatus, error) {
 		return nil, err
 	}
 	defer func() {
+		// Ignore close error after status query completes.
 		_ = conn.Close()
 	}()
+	// Ignore deadline error because WriteFrame and ReadFrame surface any socket error.
 	_ = conn.SetDeadline(time.Now().Add(proxyStatusQueryTimeout))
 	if _, err := remoteproto.WriteFrame(conn, "proxy", &remoteproto.ProxyBridgeMessage{Op: "status"}, proxyStatusQueryMax); err != nil {
 		return nil, err
@@ -1237,10 +1268,14 @@ func QueryStatus(sockPath string) (*remoteproto.ProxyStatus, error) {
 }
 
 // StartDaemon spawns `agbox __filter -proxy` in the background and waits until mounted and ready.
-func StartDaemon(mountDir, sockPath, policyPath, netMode string) (*DaemonInfo, error) {
-	selfExe, err := os.Executable()
-	if err != nil {
-		return nil, fmt.Errorf("resolve agbox executable: %w", err)
+func StartDaemon(exePath, mountDir, sockPath, policyPath, netMode string, dieWithParent bool) (*DaemonInfo, error) {
+	selfExe := exePath
+	if selfExe == "" {
+		var err error
+		selfExe, err = os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("resolve agbox executable: %w", err)
+		}
 	}
 	runDir := filepath.Dir(mountDir)
 	if err := config.EnsurePrivateDir(runDir); err != nil {
@@ -1270,19 +1305,29 @@ func StartDaemon(mountDir, sockPath, policyPath, netMode string) (*DaemonInfo, e
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = ef
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	sysAttr := &syscall.SysProcAttr{}
+	if dieWithParent {
+		sysAttr.Pdeathsig = syscall.SIGTERM
+	} else {
+		sysAttr.Setsid = true
+	}
+	cmd.SysProcAttr = sysAttr
 	if err := cmd.Start(); err != nil {
+		// Ignore close error because daemon startup already failed.
 		_ = ef.Close()
 		return nil, fmt.Errorf("start proxy bridge daemon: %w", err)
 	}
+	// Ignore parent close error because the child inherited the error log FD.
 	_ = ef.Close()
 	pid := cmd.Process.Pid
 	pidFile := filepath.Join(runDir, "proxy.pid")
 	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
+		// Ignore signal error because the child may have already exited.
 		_ = syscall.Kill(pid, syscall.SIGTERM)
 		return nil, fmt.Errorf("write proxy pid file: %w", err)
 	}
 	go func() {
+		// Ignore wait error because the background goroutine only reaps the child process.
 		_ = cmd.Wait()
 	}()
 
@@ -1304,6 +1349,7 @@ func StartDaemon(mountDir, sockPath, policyPath, netMode string) (*DaemonInfo, e
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	// Ignore signal error because the timed-out daemon may have already exited.
 	_ = syscall.Kill(pid, syscall.SIGTERM)
 	tail := readLogTail(errFile)
 	if tail != "" {
@@ -1337,11 +1383,13 @@ func RunMain(args []string) int {
 		return 2
 	}
 	if *mnt == "" || *sock == "" {
+		// Ignore stderr write error because the process exits with status 2 immediately.
 		_, _ = fmt.Fprintln(os.Stderr, "proxy bridge requires -mnt and -sock")
 		return 2
 	}
 	selfExe, err := os.Executable()
 	if err != nil {
+		// Ignore stderr write error because the process exits with status 1 immediately.
 		_, _ = fmt.Fprintf(os.Stderr, "resolve executable: %v\n", err)
 		return 1
 	}
@@ -1355,16 +1403,19 @@ func RunMain(args []string) int {
 		SelfExePath: selfExe,
 	})
 	if err != nil {
+		// Ignore stderr write error because the process exits with status 1 immediately.
 		_, _ = fmt.Fprintf(os.Stderr, "init proxy bridge: %v\n", err)
 		return 1
 	}
 	if err := b.StartControlSocket(); err != nil {
 		b.Close()
+		// Ignore stderr write error because the process exits with status 1 immediately.
 		_, _ = fmt.Fprintf(os.Stderr, "start proxy control socket: %v\n", err)
 		return 1
 	}
 	if err := b.Mount(); err != nil {
 		b.Close()
+		// Ignore stderr write error because the process exits with status 1 immediately.
 		_, _ = fmt.Fprintf(os.Stderr, "mount proxy FUSE: %v\n", err)
 		return 1
 	}

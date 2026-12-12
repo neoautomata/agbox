@@ -440,7 +440,7 @@ unmount_tree() {
   local pidf=""
   while IFS= read -r -d '' pidf; do
     stop_filter_pidfile "${pidf}" TERM
-  done < <(find "${root_dir}" -type f \( -name 'ws.pid' -o -name 'remote.pid' -o -name 'm*.pid' \) -print0 2>/dev/null)
+  done < <(find "${root_dir}" -type f \( -name 'ws.pid' -o -name 'remote.pid' -o -name 'proxy.pid' -o -name 'm*.pid' \) -print0 2>/dev/null)
 
   local fm=""
   fm="$(resolve_fusermount_bin 2>/dev/null || true)"
@@ -457,7 +457,7 @@ unmount_tree() {
   if [[ -n "$(list_active_mounts_under "${root_dir}")" ]]; then
     while IFS= read -r -d '' pidf; do
       stop_filter_pidfile "${pidf}" KILL
-    done < <(find "${root_dir}" -type f \( -name 'ws.pid' -o -name 'remote.pid' -o -name 'm*.pid' \) -print0 2>/dev/null)
+    done < <(find "${root_dir}" -type f \( -name 'ws.pid' -o -name 'remote.pid' -o -name 'proxy.pid' -o -name 'm*.pid' \) -print0 2>/dev/null)
     while IFS= read -r mp; do
       [[ -n "${mp}" ]] || continue
       if [[ -n "${fm}" ]]; then
@@ -1528,7 +1528,7 @@ check_05_cli_help_and_categories() {
   local help_out=""
   help_out="$(with_timeout 15 agbox_exec "${TEST_BIN}" --help)"
   assert_contains "${help_out}" "Usage: agbox" "global --help"
-  for sub in setup completion create-base edit-base update auth skills rules profile share service remote run suspend resume stop remove status; do
+  for sub in setup completion create-base edit-base update auth skills rules profile share service remote review proxy run suspend resume stop remove status; do
     help_out="$(with_timeout 15 agbox_exec "${TEST_BIN}" "${sub}" --help)"
     assert_contains "${help_out}" "Usage:" "${sub} --help"
     assert_contains "${help_out}" "agbox ${sub}" "${sub} --help command line"
@@ -1536,6 +1536,12 @@ check_05_cli_help_and_categories() {
   for sub in serve connect policy; do
     help_out="$(with_timeout 15 agbox_exec "${TEST_BIN}" remote "${sub}" --help)"
     assert_contains "${help_out}" "agbox remote" "remote ${sub} --help"
+  done
+  help_out="$(with_timeout 15 agbox_exec "${TEST_BIN}" proxy policy --help)"
+  assert_contains "${help_out}" "agbox proxy" "proxy policy --help"
+  for sub in init check test; do
+    help_out="$(with_timeout 15 agbox_exec "${TEST_BIN}" proxy policy "${sub}" --help)"
+    assert_contains "${help_out}" "agbox proxy" "proxy policy ${sub} --help"
   done
 
   local cats_out=""
@@ -1615,6 +1621,22 @@ check_05_cli_help_and_categories() {
       COMP_CWORD=2
       _agbox_completions
       printf "rem_act=%s\n" "${COMPREPLY[*]}"
+      COMP_WORDS=("$2" "review" "--no-")
+      COMP_CWORD=2
+      _agbox_completions
+      printf "rev_flags=%s\n" "${COMPREPLY[*]}"
+      COMP_WORDS=("$2" "proxy" "")
+      COMP_CWORD=2
+      _agbox_completions
+      printf "proxy_act=%s\n" "${COMPREPLY[*]}"
+      COMP_WORDS=("$2" "proxy" "policy" "")
+      COMP_CWORD=3
+      _agbox_completions
+      printf "proxy_pol_act=%s\n" "${COMPREPLY[*]}"
+      COMP_WORDS=("$2" "run" "--proxy")
+      COMP_CWORD=2
+      _agbox_completions
+      printf "run_proxy=%s\n" "${COMPREPLY[*]}"
     ' _ "${comp_script}" "${TEST_BIN}"
   )"
   assert_contains "${comp_check}" "mode=completion" "bash completion mode"
@@ -1639,6 +1661,22 @@ check_05_cli_help_and_categories() {
   assert_contains "${rem_act_line}" "serve" "bash completion remote actions (serve)"
   assert_contains "${rem_act_line}" "connect" "bash completion remote actions (connect)"
   assert_contains "${rem_act_line}" "policy" "bash completion remote actions (policy)"
+  local rev_flags_line=""
+  rev_flags_line="$(grep '^rev_flags=' <<< "${comp_check}" || true)"
+  assert_contains "${rev_flags_line}" "--no-policy" "bash completion review flags (--no-policy)"
+  assert_contains "${rev_flags_line}" "--no-proxy" "bash completion review flags (--no-proxy)"
+  assert_contains "${rev_flags_line}" "--no-remote" "bash completion review flags (--no-remote)"
+  assert_contains "${comp_check}" "proxy_act=policy" "bash completion proxy action"
+  local proxy_pol_line=""
+  proxy_pol_line="$(grep '^proxy_pol_act=' <<< "${comp_check}" || true)"
+  assert_contains "${proxy_pol_line}" "init" "bash completion proxy policy actions (init)"
+  assert_contains "${proxy_pol_line}" "check" "bash completion proxy policy actions (check)"
+  assert_contains "${proxy_pol_line}" "test" "bash completion proxy policy actions (test)"
+  local run_proxy_line=""
+  run_proxy_line="$(grep '^run_proxy=' <<< "${comp_check}" || true)"
+  assert_contains "${run_proxy_line}" "--proxy" "bash completion run --proxy"
+  assert_contains "${run_proxy_line}" "--proxy-policy" "bash completion run --proxy-policy"
+  assert_contains "${run_proxy_line}" "--proxy-opt-in" "bash completion run --proxy-opt-in"
 
   # Check agbox --version and agbox version.
   local ver_out=""
@@ -1727,6 +1765,16 @@ check_06_security_validation_and_tamper_checks() {
     "remote connect --policy /tmp/a --no-policy 127.0.0.1:9000|cannot combine --policy and --no-policy"
     "remote connect --sandbox agbox-base 127.0.0.1:9000|it is the base sandbox"
     "remote policy check --policy /tmp/a /tmp/b|conflicting policy path"
+    "run --proxy --no-proxy ${TEST_ROOT}/sec-src|cannot combine --proxy and --no-proxy"
+    "run --net proxy --no-proxy ${TEST_ROOT}/sec-src|cannot combine --net proxy and --no-proxy"
+    "run --proxy-policy /tmp/p --no-proxy ${TEST_ROOT}/sec-src|cannot combine --proxy-policy and --no-proxy"
+    "run --proxy-opt-in --no-proxy ${TEST_ROOT}/sec-src|cannot combine --proxy-opt-in and --no-proxy"
+    "run --net proxy --net public ${TEST_ROOT}/sec-src|cannot combine --net proxy with other network rules"
+    "review --no-proxy --no-remote|cannot combine --no-proxy and --no-remote"
+    "review --no-proxy|<HOST:PORT>"
+    "review --policy /tmp/a --no-policy|cannot combine --policy and --no-policy"
+    "review --sandbox agbox-base|it is the base sandbox"
+    "review --sandbox base|it is the base sandbox"
   )
   local spec=""
   local cmd_part=""
@@ -2154,6 +2202,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
     "AGBOX_AGY_INSTALLER_URL=https://example.com/install.sh;id|invalid AGBOX_AGY_INSTALLER_URL"
     "AGBOX_MASK_VCS=nope|invalid mask mode"
     "AGBOX_REMOTE=maybe|invalid AGBOX_REMOTE"
+    "AGBOX_PROXY=maybe|invalid AGBOX_PROXY"
     "AGBOX_DATA_DIR=relative/path|invalid AGBOX_DATA_DIR"
     "MSB_HOME=relative/path|invalid MSB_HOME"
   )
@@ -2286,6 +2335,50 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
   AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" update clear all >/dev/null
   out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" update status)"
   assert_contains "${out}" "No cached agent updates." "update clear all"
+
+  # Check proxy policy init/check/test and symlink/permission tamper rejection.
+  local proxy_pol="${sec_data}/proxy-policy.json"
+  rm -f "${proxy_pol}"
+  out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" proxy policy init)"
+  assert_contains "${out}" "Wrote starter proxy policy" "proxy policy init"
+  [[ -f "${proxy_pol}" && ! -L "${proxy_pol}" ]] || { echo "Expected regular proxy policy file at ${proxy_pol}" >&2; return 1; }
+  local proxy_pol_mode=""
+  proxy_pol_mode="$(stat -c '%a' -- "${proxy_pol}")"
+  [[ "${proxy_pol_mode}" == "600" ]] || { echo "Expected proxy policy mode 600, got ${proxy_pol_mode}" >&2; return 1; }
+
+  rc=0
+  err_out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" proxy policy init 2>&1)" || rc=$?
+  [[ "${rc}" -ne 0 ]] || { echo "Expected proxy policy init without --force to fail when file exists" >&2; return 1; }
+  assert_contains "${err_out}" "already exists" "proxy policy init duplicate refusal"
+
+  out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" proxy policy init --force)"
+  assert_contains "${out}" "Wrote starter proxy policy" "proxy policy init --force"
+
+  out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" proxy policy check)"
+  assert_contains "${out}" "OK:" "proxy policy check default"
+  out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" proxy policy check --policy "${proxy_pol}")"
+  assert_contains "${out}" "OK:" "proxy policy check --policy"
+
+  out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" proxy policy test https://api.github.com/repos/foo/bar)"
+  assert_contains "${out}" "Decision:" "proxy policy test GET"
+  out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" proxy policy test --method POST https://example.com/api)"
+  assert_contains "${out}" "Decision:" "proxy policy test POST"
+
+  chmod 0666 -- "${proxy_pol}"
+  rc=0
+  err_out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" proxy policy check 2>&1)" || rc=$?
+  [[ "${rc}" -ne 0 ]] || { echo "Expected mode-0666 proxy policy file to fail closed" >&2; return 1; }
+  assert_contains "${err_out}" "insecure permissions" "proxy policy permission tamper error"
+  chmod 0600 -- "${proxy_pol}"
+
+  local bad_proxy_link="${TEST_ROOT}/sec-src/evil-proxy-policy.json"
+  rm -f "${bad_proxy_link}"
+  ln -s "${proxy_pol}" "${bad_proxy_link}"
+  rc=0
+  err_out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" proxy policy check --policy "${bad_proxy_link}" 2>&1)" || rc=$?
+  [[ "${rc}" -ne 0 ]] || { echo "Expected symlinked proxy policy file to fail closed" >&2; return 1; }
+  assert_contains "${err_out}" "symlink" "proxy policy symlink tamper error"
+  rm -f "${bad_proxy_link}" "${proxy_pol}"
 }
 
 check_07_msb_error_diagnostics_not_swallowed() {
@@ -4879,7 +4972,7 @@ check_99_verify_disruptive_cleanup() {
 
 init_environment() {
   unset_passthrough_secrets
-  unset AGBOX_ALLOW_OUTSIDE_HOME AGBOX_MASK_VCS AGBOX_REMOTE AGBOX_REMOTE_DIR 2>/dev/null || true
+  unset AGBOX_ALLOW_OUTSIDE_HOME AGBOX_MASK_VCS AGBOX_REMOTE AGBOX_REMOTE_DIR AGBOX_PROXY 2>/dev/null || true
 
   if [[ "${EUID_VAL}" -eq 0 && "${ALLOW_ROOT}" -ne 1 ]]; then
     die_msg "Do not run ${SCRIPT_NAME} as root. Pass --allow-root or set AGBOX_ALLOW_ROOT=1."

@@ -536,6 +536,9 @@ func validateRunMeta(meta RunMeta, op string) error {
 	if meta.RemoteBridge && meta.NoRemote {
 		return fmt.Errorf("%s: conflicting remote_bridge and no_remote flags", op)
 	}
+	if meta.ProxyBridge && meta.NoProxy {
+		return fmt.Errorf("%s: conflicting proxy_bridge and no_proxy flags", op)
+	}
 	for _, sh := range meta.Shares {
 		if sh.Index < 0 {
 			return fmt.Errorf("%s: negative share index %d", op, sh.Index)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -90,8 +91,16 @@ func parseReviewArgs(args []string, requireRemoteAddr bool) (reviewOpts, error) 
 			if sawSandbox {
 				return reviewOpts{}, errors.New("duplicate --sandbox flag")
 			}
+			normalized := strings.TrimSpace(val)
+			if !strings.HasPrefix(normalized, sandboxPrefix) {
+				normalized = sandboxPrefix + normalized
+			}
+			validSB, vErr := validateTargetRunSandbox(normalized, "attach to")
+			if vErr != nil {
+				return reviewOpts{}, vErr
+			}
 			sawSandbox = true
-			opts.SandboxName = strings.TrimSpace(val)
+			opts.SandboxName = validSB
 			continue
 		}
 		if val, ok, err := consumeFlagValue(args, &i, "--policy"); ok {
@@ -186,33 +195,26 @@ func parseReviewArgs(args []string, requireRemoteAddr bool) (reviewOpts, error) 
 	if opts.NoProxy && opts.NoRemote {
 		return reviewOpts{}, errors.New("cannot combine --no-proxy and --no-remote")
 	}
+	if opts.NoProxy && opts.RemoteAddr == "" {
+		return reviewOpts{}, errors.New("cannot use --no-proxy without <HOST:PORT>")
+	}
 	if requireRemoteAddr && opts.RemoteAddr == "" {
 		return reviewOpts{}, errors.New("missing <HOST:PORT>")
 	}
 	if opts.RemoteAddr != "" {
-		if _, _, err := splitHostPortStrict(opts.RemoteAddr); err != nil {
-			return reviewOpts{}, fmt.Errorf("invalid remote address %q: %w", opts.RemoteAddr, err)
+		host, portStr, err := net.SplitHostPort(opts.RemoteAddr)
+		if err != nil {
+			return reviewOpts{}, fmt.Errorf("invalid remote address %q (expected HOST:PORT): %w", opts.RemoteAddr, err)
 		}
-	}
-	if opts.SandboxName != "" {
-		if opts.SandboxName == config.BaseSandbox {
-			return reviewOpts{}, fmt.Errorf("cannot target %s because it is the base sandbox", opts.SandboxName)
+		if strings.TrimSpace(host) == "" {
+			return reviewOpts{}, fmt.Errorf("invalid remote address %q: host must not be empty", opts.RemoteAddr)
+		}
+		p, pErr := strconv.Atoi(portStr)
+		if pErr != nil || !isDigits(portStr) || p < 1 || p > 65535 {
+			return reviewOpts{}, fmt.Errorf("invalid remote address %q: port must be an integer between 1 and 65535", opts.RemoteAddr)
 		}
 	}
 	return opts, nil
-}
-
-func splitHostPortStrict(addr string) (string, int, error) {
-	idx := strings.LastIndex(addr, ":")
-	if idx <= 0 || idx == len(addr)-1 {
-		return "", 0, errors.New("expected HOST:PORT")
-	}
-	host := addr[:idx]
-	port, err := strconv.Atoi(addr[idx+1:])
-	if err != nil || port < 1 || port > 65535 {
-		return "", 0, errors.New("port must be between 1 and 65535")
-	}
-	return host, port, nil
 }
 
 func (a *appRuntime) reviewMode(ctx context.Context, args []string) error {
@@ -225,6 +227,9 @@ func (a *appRuntime) reviewMode(ctx context.Context, args []string) error {
 	}
 	if a.IsTTY == nil || !a.IsTTY() {
 		return errors.New("agbox review requires an interactive terminal (TTY)")
+	}
+	if err := config.EnsurePrivateDir(a.Env.DataDir); err != nil {
+		return fmt.Errorf("prepare data dir: %w", err)
 	}
 	// When no remote address is given, default to proxy-only until the user connects with [n].
 	noRemote := opts.NoRemote
@@ -308,9 +313,6 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 	}
 	sub := rest[0]
 	tail := rest[1:]
-	if err := a.verifyUser(allowRoot); err != nil {
-		return err
-	}
 	defaultPath := filepath.Join(a.Env.DataDir, "proxy-policy.json")
 
 	switch sub {
@@ -339,16 +341,35 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 		if err := a.verifyUser(allowRoot); err != nil {
 			return err
 		}
-		if !force {
-			if _, err := os.Lstat(outPath); err == nil {
-				return fmt.Errorf("proxy policy file %s already exists (pass --force to overwrite)", outPath)
+		absOut, err := filepath.Abs(outPath)
+		if err != nil {
+			return fmt.Errorf("resolve output path %s: %w", outPath, err)
+		}
+		parent := filepath.Dir(absOut)
+		cleanDataDir := ""
+		if a.Env.DataDir != "" {
+			cleanDataDir = filepath.Clean(a.Env.DataDir)
+		}
+		if cleanDataDir != "" && (parent == cleanDataDir || strings.HasPrefix(parent, cleanDataDir+string(filepath.Separator))) {
+			if err := config.EnsurePrivateDir(cleanDataDir); err != nil {
+				return err
 			}
 		}
-		if err := config.EnsurePrivateDir(filepath.Dir(outPath)); err != nil {
-			return err
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			return fmt.Errorf("create policy directory %s: %w", parent, err)
 		}
-		if err := os.WriteFile(outPath, proxypolicy.StarterPolicyJSON(), 0o600); err != nil {
-			return err
+		if info, err := os.Lstat(outPath); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return fmt.Errorf("refusing to overwrite symlink or non-regular file %q", outPath)
+			}
+			if !force {
+				return fmt.Errorf("proxy policy file %s already exists (pass --force to overwrite)", outPath)
+			}
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("stat proxy policy file %s: %w", outPath, err)
+		}
+		if err := writePolicyFileAtomic(outPath, proxypolicy.StarterPolicyJSON()); err != nil {
+			return fmt.Errorf("write proxy policy file %s: %w", outPath, err)
 		}
 		a.outf("Wrote starter proxy policy to %s (mode 0600).\n", outPath)
 		return nil
@@ -383,6 +404,15 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 		}
 		if err := a.verifyUser(allowRoot); err != nil {
 			return err
+		}
+		if !sawPath {
+			resolved, rErr := resolveProxyPolicyPath("", a.Env.DataDir, allowRoot)
+			if rErr != nil {
+				return rErr
+			}
+			if resolved != "" {
+				polPath = resolved
+			}
 		}
 		p, warnings, err := proxypolicy.LoadCheckedFile(polPath, allowRoot)
 		if err != nil {
@@ -434,17 +464,19 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 		if targetURL == "" {
 			return errors.New("proxy policy test requires a <URL>")
 		}
+		resolvedPath, err := resolveProxyPolicyPath(polPath, a.Env.DataDir, allowRoot)
+		if err != nil {
+			return err
+		}
 		var p *proxypolicy.Policy
-		if polPath != "" {
-			var err error
-			p, _, err = proxypolicy.LoadCheckedFile(polPath, allowRoot)
+		if resolvedPath != "" {
+			var warnings []string
+			p, warnings, err = proxypolicy.LoadCheckedFile(resolvedPath, allowRoot)
 			if err != nil {
 				return err
 			}
-		} else if _, err := os.Lstat(defaultPath); err == nil {
-			p, _, err = proxypolicy.LoadCheckedFile(defaultPath, allowRoot)
-			if err != nil {
-				return err
+			for _, w := range warnings {
+				a.warnf("%s", w)
 			}
 		} else {
 			p = proxypolicy.DefaultPolicy()
@@ -480,9 +512,9 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 }
 
 // resolveProxyPolicyPath determines the single-source-of-truth proxy policy file for agbox run.
-func resolveProxyPolicyPath(explicitPath, dataDir string) (string, error) {
+func resolveProxyPolicyPath(explicitPath, dataDir string, allowRoot bool) (string, error) {
 	if explicitPath != "" {
-		if _, _, err := proxypolicy.LoadCheckedFile(explicitPath, false); err != nil {
+		if _, _, err := proxypolicy.LoadCheckedFile(explicitPath, allowRoot); err != nil {
 			return "", fmt.Errorf("invalid --proxy-policy %s: %w", explicitPath, err)
 		}
 		return explicitPath, nil
@@ -498,18 +530,28 @@ func resolveProxyPolicyPath(explicitPath, dataDir string) (string, error) {
 		return "", fmt.Errorf("both %s and %s exist. Remove one or pass --proxy-policy explicitly", unifiedPath, proxyPath)
 	}
 	if uErr == nil {
-		if _, _, err := proxypolicy.LoadCheckedFile(unifiedPath, false); err != nil {
+		if _, _, err := proxypolicy.LoadCheckedFile(unifiedPath, allowRoot); err != nil {
 			return "", fmt.Errorf("invalid unified policy %s: %w", unifiedPath, err)
 		}
 		return unifiedPath, nil
 	}
 	if pErr == nil {
-		if _, _, err := proxypolicy.LoadCheckedFile(proxyPath, false); err != nil {
+		if _, _, err := proxypolicy.LoadCheckedFile(proxyPath, allowRoot); err != nil {
 			return "", fmt.Errorf("invalid proxy policy %s: %w", proxyPath, err)
 		}
 		return proxyPath, nil
 	}
 	return "", nil
+}
+
+func hasNetNoneOrDenySpec(specs []string) bool {
+	for _, s := range specs {
+		switch strings.TrimSpace(s) {
+		case "none", "deny":
+			return true
+		}
+	}
+	return false
 }
 
 func (a *appRuntime) setupGuestProxy(ctx context.Context, sandbox string, optIn bool) error {

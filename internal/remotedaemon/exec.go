@@ -557,6 +557,9 @@ func ExecuteCommand(ctx context.Context, cfg ExecConfig, req remoteproto.ExecReq
 
 	if err := startWithNoNewPrivs(cmd, !cfg.AllowNewPrivs); err != nil {
 		closeDirFD()
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return remoteproto.DeniedResponse(req.ReqID, "")
+		}
 		return remoteproto.ExecResponse{
 			ReqID:      req.ReqID,
 			Status:     remoteproto.StatusCompleted,

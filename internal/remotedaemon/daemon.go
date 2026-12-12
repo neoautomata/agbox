@@ -930,6 +930,15 @@ func (d *Daemon) dispatchExec(connCtx context.Context, tlsConn *tls.Conn, mySeq 
 	if d.activeCancel != nil {
 		d.cmdMu.Unlock()
 		d.sessMu.Unlock()
+		if req.Stream {
+			// Ignore write error because the read loop detects socket disconnect.
+			_ = d.writeActiveFrame(tlsConn, mySeq, remoteproto.FrameExecExit, remoteproto.ExecExitPayload{
+				ReqID:    req.ReqID,
+				Status:   remoteproto.StatusDenied,
+				ExitCode: remoteproto.DenyExitCode,
+			})
+			return
+		}
 		// Ignore write error because the read loop detects socket disconnect.
 		_ = d.writeActiveFrame(tlsConn, mySeq, remoteproto.FrameExecResp, remoteproto.DeniedResponse(req.ReqID, ""))
 		return
@@ -984,6 +993,7 @@ func (d *Daemon) dispatchExec(connCtx context.Context, tlsConn *tls.Conn, mySeq 
 					})
 				},
 			)
+			// Ignore write error because the read loop handles disconnect and reconnect grace.
 			_ = d.writeActiveFrame(tlsConn, mySeq, remoteproto.FrameExecExit, exitPayload)
 			d.resetIdleTimer()
 			return

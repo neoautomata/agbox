@@ -5936,3 +5936,111 @@ func TestHubSocketClientErrorsStaleUnlinkAndSubtreeRemoval(t *testing.T) {
 		t.Errorf("callHubSocket(ok:false empty error) = %v, want rejected request error", err)
 	}
 }
+
+func TestOpenAndCreateRegularWithONoFollow(t *testing.T) {
+	ctx := context.Background()
+	srcDir, root := newTestFilteredRoot(t)
+	existingPath := filepath.Join(srcDir, "existing.txt")
+	if err := os.WriteFile(existingPath, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("existing.txt", filepath.Join(srcDir, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := sanitizeOpenFlags(uint32(syscall.O_RDONLY|unix.O_NOFOLLOW), false); got&unix.O_NOFOLLOW != 0 {
+		t.Fatalf("sanitizeOpenFlags retained O_NOFOLLOW: %#x", got)
+	}
+
+	// openRegularViaOPath succeeds with O_NOFOLLOW on a regular file and rejects a symlink with EPERM.
+	fd, _, errno := openRegularViaOPath(root.root, "existing.txt", uint32(syscall.O_RDONLY|unix.O_NOFOLLOW), false, false)
+	if errno != 0 {
+		t.Fatalf("openRegularViaOPath(existing.txt, O_NOFOLLOW) = %v, want 0", errno)
+	}
+	closeFD(fd)
+	if _, _, errno := openRegularViaOPath(root.root, "link.txt", uint32(syscall.O_RDONLY|unix.O_NOFOLLOW), false, false); errno != syscall.EPERM {
+		t.Fatalf("openRegularViaOPath(link.txt, O_NOFOLLOW) = %v, want EPERM", errno)
+	}
+
+	// Open an existing regular file through filteredNode with O_NOFOLLOW.
+	var eOut fuse.EntryOut
+	existingIno, lErr := root.Lookup(ctx, "existing.txt", &eOut)
+	if lErr != 0 {
+		t.Fatalf("Lookup(existing.txt): %v", lErr)
+	}
+	root.AddChild("existing.txt", existingIno, true)
+	fh, _, oErr := existingIno.Operations().(*filteredNode).Open(ctx, uint32(syscall.O_RDWR|unix.O_NOFOLLOW))
+	if oErr != 0 {
+		t.Fatalf("Open(existing.txt, O_RDWR|O_NOFOLLOW) = %v, want 0", oErr)
+	}
+	sf := fh.(*safeFile)
+	defer releaseIgnoreErr(ctx, sf)
+	buf := make([]byte, 16)
+	res, rErr := sf.Read(ctx, buf, 0)
+	if rErr != 0 {
+		t.Fatalf("Read(existing.txt): %v", rErr)
+	}
+	data, _ := res.Bytes(buf)
+	if string(data) != "hello" {
+		t.Fatalf("Read(existing.txt) = %q, want %q", string(data), "hello")
+	}
+
+	// Create a new regular file through filteredNode with O_NOFOLLOW.
+	createdIno, createdFH, _, cErr := root.Create(ctx, "created.txt", uint32(syscall.O_CREAT|syscall.O_EXCL|syscall.O_RDWR|unix.O_NOFOLLOW), 0o644, &eOut)
+	if cErr != 0 {
+		t.Fatalf("Create(created.txt, O_NOFOLLOW) = %v, want 0", cErr)
+	}
+	if createdIno == nil {
+		t.Fatal("Create(created.txt, O_NOFOLLOW) returned nil inode")
+	}
+	createdSF := createdFH.(*safeFile)
+	defer releaseIgnoreErr(ctx, createdSF)
+	if _, wErr := createdSF.Write(ctx, []byte("world"), 0); wErr != 0 {
+		t.Fatalf("Write(created.txt): %v", wErr)
+	}
+	gotOnDisk, err := os.ReadFile(filepath.Join(srcDir, "created.txt"))
+	if err != nil {
+		t.Fatalf("ReadFile(created.txt): %v", err)
+	}
+	if string(gotOnDisk) != "world" {
+		t.Fatalf("created.txt content = %q, want %q", string(gotOnDisk), "world")
+	}
+}
+
+func TestProtectedVCSHookPathsHgSlPijul(t *testing.T) {
+	cases := []struct {
+		rel  string
+		want bool
+	}{
+		{".hg/sharedpath", true},
+		{".hg/requires", true},
+		{".HG/SharedPath", true},
+		{".HG/REQUIRES", true},
+		{"sub/.hg/sharedpath", true},
+		{"sub/.hg/requires", true},
+		{".hg/store/requires", false},
+		{".hg/sub/sharedpath", false},
+		{".sl/sharedpath", true},
+		{".sl/requires", true},
+		{".sl/sub/sharedpath", true},
+		{".sl/sub/requires", true},
+		{".sl/config", true},
+		{".sl/hgrc", true},
+		{".pijul/config", true},
+		{".pijul/sub/config", true},
+		{".pijul/hooks", true},
+		{".pijul/hooks/pre-record", true},
+		{".pijul/changes/abc", false},
+		{".svn/hooks", true},
+		{".svn/hooks/pre-commit", true},
+		{".svn/config", false},
+		{"sharedpath", false},
+		{"requires", false},
+		{"config", false},
+	}
+	for _, tc := range cases {
+		if got := isProtectedVCSHookRelPath(tc.rel); got != tc.want {
+			t.Errorf("isProtectedVCSHookRelPath(%q) = %v, want %v", tc.rel, got, tc.want)
+		}
+	}
+}

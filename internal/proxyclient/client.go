@@ -28,6 +28,7 @@ func RunMain(args []string) int {
 		return 2
 	}
 	if err := Run(*listenAddr, *bridgeDir); err != nil {
+		// Ignore stderr write error because the process exits with status 1 immediately.
 		_, _ = fmt.Fprintf(os.Stderr, "agbox-proxy: %v\n", err)
 		return 1
 	}
@@ -45,6 +46,7 @@ func Run(listenAddr, bridgeDir string) error {
 		return fmt.Errorf("open %s: %w", txPath, err)
 	}
 	defer func() {
+		// Ignore close error on proxy client shutdown.
 		_ = txFile.Close()
 	}()
 
@@ -53,6 +55,7 @@ func Run(listenAddr, bridgeDir string) error {
 		return fmt.Errorf("open %s: %w", rxPath, err)
 	}
 	defer func() {
+		// Ignore close error on proxy client shutdown.
 		_ = rxFile.Close()
 	}()
 
@@ -61,6 +64,7 @@ func Run(listenAddr, bridgeDir string) error {
 		return fmt.Errorf("listen %s: %w", listenAddr, err)
 	}
 	defer func() {
+		// Ignore close error on listener shutdown.
 		_ = ln.Close()
 	}()
 
@@ -139,6 +143,7 @@ func Run(listenAddr, bridgeDir string) error {
 
 func forwardTCPToMux(conn net.Conn, sess *proxybridge.MuxSession) {
 	defer func() {
+		// Ignore close error on connection teardown.
 		_ = conn.Close()
 	}()
 	st, err := sess.OpenStream()
@@ -146,23 +151,32 @@ func forwardTCPToMux(conn net.Conn, sess *proxybridge.MuxSession) {
 		return
 	}
 	defer func() {
+		// Ignore close error on mux stream teardown.
 		_ = st.Close()
 	}()
 
-	done := make(chan struct{}, 2)
+	c2sDone := make(chan struct{})
+	s2cDone := make(chan struct{})
 	go func() {
+		defer close(c2sDone)
+		// Ignore copy error because peer shutdown or reset ends the stream.
 		_, _ = io.Copy(st, conn)
+		// Ignore CloseWrite error because the mux stream may already be closed.
 		_ = st.CloseWrite()
-		done <- struct{}{}
 	}()
 	go func() {
+		defer close(s2cDone)
+		// Ignore copy error because peer shutdown or reset ends the stream.
 		_, _ = io.Copy(conn, st)
 		if tc, ok := conn.(*net.TCPConn); ok {
+			// Ignore CloseWrite error because the TCP peer may already be closed.
 			_ = tc.CloseWrite()
 		}
-		done <- struct{}{}
 	}()
-	<-done
+	// Wait for server-to-client to finish before setting a teardown deadline on conn,
+	// so a client half-close does not abort a slow upstream or reviewed response.
+	<-s2cDone
+	// Ignore deadline error because conn may already be closed.
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	<-done
+	<-c2sDone
 }

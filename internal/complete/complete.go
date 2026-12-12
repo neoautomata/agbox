@@ -93,13 +93,14 @@ var (
 		"-c", "--continue", "-s", "--session", "--conversation",
 		"--no-auth", "--no-skills", "--no-rules", "--no-agent-cache",
 		"--remote", "--no-remote",
+		"--proxy", "--no-proxy", "--proxy-policy", "--proxy-opt-in",
 		"--allow-root", "--share", "--share-hub",
 		"--ro", "--rw", "--mask-vcs", "--vcs", "--vcs-hooks", "--no-mask",
 		"--serve", "--port", "--probe", "--remote-control", "-d", "--detach",
 		"--cmd", "--no-net", "--net", "--net-rule", "--cpus", "--memory",
 		"-h", "--help",
 	}
-	netProfiles    = []string{"public", "none", "private", "host", "all"}
+	netProfiles    = []string{"public", "none", "private", "host", "all", "proxy"}
 	cpuSuggestions = []string{"1", "2", "4", "8"}
 	memSuggestions = []string{"2G", "4G", "8G", "16G"}
 	sizeOptions    = []string{"5G", "10G", "20G", "50G"}
@@ -223,6 +224,10 @@ func completeNormalized(args []string, p Providers) Result {
 		return completeService(modePrev, cur, p)
 	case "remote":
 		return completeRemote(modePrev, cur, p)
+	case "review":
+		return completeReview(modePrev, cur, p)
+	case "proxy":
+		return completeProxy(modePrev, cur)
 	case "run":
 		return completeRun(modePrev, cur, p)
 	case "suspend":
@@ -607,6 +612,7 @@ func completeServiceAdd(tail []string, cur string, p Providers) Result {
 		"--force", "--env-file", "--enable", "--now", "--no-linger",
 		"--persist", "--profile", "--no-auth", "--no-skills", "--no-rules", "--no-agent-cache",
 		"--remote", "--no-remote",
+		"--proxy", "--no-proxy", "--proxy-policy", "--proxy-opt-in",
 		"--allow-root", "--share", "--share-hub", "--ro", "--rw",
 		"--mask-vcs", "--vcs", "--vcs-hooks", "--no-mask",
 		"--serve", "--port", "--remote-control", "--cmd",
@@ -614,15 +620,16 @@ func completeServiceAdd(tail []string, cur string, p Providers) Result {
 		"-h", "--help",
 	}
 	postNameValFlags := map[string]bool{
-		"--env-file": true,
-		"--profile":  true,
-		"--share":    true,
-		"--port":     true,
-		"--cmd":      true,
-		"--net":      true,
-		"--net-rule": true,
-		"--cpus":     true,
-		"--memory":   true,
+		"--env-file":     true,
+		"--profile":      true,
+		"--proxy-policy": true,
+		"--share":        true,
+		"--port":         true,
+		"--cmd":          true,
+		"--net":          true,
+		"--net-rule":     true,
+		"--cpus":         true,
+		"--memory":       true,
 	}
 
 	// Phase 1: parse service-specific options until the service <name> token.
@@ -768,7 +775,8 @@ func completeRemote(prev []string, cur string, p Providers) Result {
 
 	case "connect":
 		connectFlags := []string{
-			"--sandbox", "--policy", "--no-policy", "--output-review",
+			"--sandbox", "--policy", "--no-policy", "--no-proxy",
+			"--output-review", "--response-review",
 			"--redact-pattern", "--max-output", "--ask-timeout", "--audit-log",
 			"--allow-root", "-h", "--help",
 		}
@@ -882,11 +890,143 @@ func completeRemote(prev []string, cur string, p Providers) Result {
 	}
 }
 
+func completeReview(prev []string, cur string, p Providers) Result {
+	reviewFlags := []string{
+		"--sandbox", "--policy", "--no-policy", "--no-proxy", "--no-remote",
+		"--output-review", "--response-review",
+		"--redact-pattern", "--max-output", "--ask-timeout", "--audit-log",
+		"--allow-root", "-h", "--help",
+	}
+	valFlags := map[string]bool{
+		"--sandbox": true, "--policy": true, "--redact-pattern": true,
+		"--max-output": true, "--ask-timeout": true, "--audit-log": true,
+	}
+	if flag, ok := pendingFlagValue(prev, valFlags); ok {
+		switch flag {
+		case "--sandbox":
+			return filterResult(callSandboxes(p.Sandboxes, SandboxRunning), cur, DirectiveNoFiles)
+		case "--policy", "--audit-log":
+			return Result{Directive: DirectiveFile}
+		default:
+			return Result{Directive: DirectiveNoFiles}
+		}
+	}
+	if flag, val, ok := splitEqualsFlag(cur); ok && valFlags[flag] {
+		switch flag {
+		case "--sandbox":
+			return filterPrefixedResult(flag+"=", callSandboxes(p.Sandboxes, SandboxRunning), val, DirectiveNoFiles)
+		case "--policy", "--audit-log":
+			return Result{Directive: DirectiveFile}
+		default:
+			return Result{Directive: DirectiveNoFiles}
+		}
+	}
+	if strings.HasPrefix(cur, "-") {
+		return filterResult(reviewFlags, cur, DirectiveNoFiles)
+	}
+	return Result{Directive: DirectiveNoFiles}
+}
+
+func completeProxy(prev []string, cur string) Result {
+	actionIdx := -1
+	for i, tok := range prev {
+		if strings.HasPrefix(tok, "-") {
+			continue
+		}
+		actionIdx = i
+		break
+	}
+	if actionIdx < 0 {
+		if strings.HasPrefix(cur, "-") {
+			return filterResult(basicFlags, cur, DirectiveNoFiles)
+		}
+		return filterResult([]string{"policy"}, cur, DirectiveNoFiles)
+	}
+	if prev[actionIdx] != "policy" {
+		return Result{Directive: DirectiveNoFiles}
+	}
+	tail := prev[actionIdx+1:]
+	subIdx := -1
+	for i, tok := range tail {
+		if strings.HasPrefix(tok, "-") {
+			continue
+		}
+		subIdx = i
+		break
+	}
+	if subIdx < 0 {
+		if strings.HasPrefix(cur, "-") {
+			return filterResult(basicFlags, cur, DirectiveNoFiles)
+		}
+		return filterResult([]string{"init", "check", "test"}, cur, DirectiveNoFiles)
+	}
+	sub := tail[subIdx]
+	subTail := tail[subIdx+1:]
+	switch sub {
+	case "init":
+		valFlags := map[string]bool{"--output": true, "-o": true}
+		if _, ok := pendingFlagValue(subTail, valFlags); ok {
+			return Result{Directive: DirectiveFile}
+		}
+		if flag, _, ok := splitEqualsFlag(cur); ok && valFlags[flag] {
+			return Result{Directive: DirectiveFile}
+		}
+		if strings.HasPrefix(cur, "-") {
+			return filterResult([]string{"-o", "--output", "-f", "--force", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
+		}
+		return Result{Directive: DirectiveNoFiles}
+	case "check":
+		valFlags := map[string]bool{"--policy": true}
+		if _, ok := pendingFlagValue(subTail, valFlags); ok {
+			return Result{Directive: DirectiveFile}
+		}
+		if flag, _, ok := splitEqualsFlag(cur); ok && valFlags[flag] {
+			return Result{Directive: DirectiveFile}
+		}
+		if strings.HasPrefix(cur, "-") {
+			return filterResult([]string{"--policy", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
+		}
+		hasPolicyFlag := false
+		for _, tok := range subTail {
+			if tok == "--policy" || strings.HasPrefix(tok, "--policy=") {
+				hasPolicyFlag = true
+				break
+			}
+		}
+		if !hasPolicyFlag && countPositionals(subTail, valFlags) == 0 {
+			return Result{Directive: DirectiveFile}
+		}
+		return Result{Directive: DirectiveNoFiles}
+	case "test":
+		valFlags := map[string]bool{"--policy": true, "--method": true}
+		methods := []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT"}
+		if flag, ok := pendingFlagValue(subTail, valFlags); ok {
+			if flag == "--policy" {
+				return Result{Directive: DirectiveFile}
+			}
+			return filterResult(methods, cur, DirectiveNoFiles)
+		}
+		if flag, val, ok := splitEqualsFlag(cur); ok && valFlags[flag] {
+			if flag == "--policy" {
+				return Result{Directive: DirectiveFile}
+			}
+			return filterPrefixedResult(flag+"=", methods, val, DirectiveNoFiles)
+		}
+		if strings.HasPrefix(cur, "-") {
+			return filterResult([]string{"--policy", "--method", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
+		}
+		return Result{Directive: DirectiveNoFiles}
+	default:
+		return Result{Directive: DirectiveNoFiles}
+	}
+}
+
 func completeRun(prev []string, cur string, p Providers) Result {
 	valFlags := map[string]bool{
 		"--name":         true,
 		"--share":        true,
 		"--profile":      true,
+		"--proxy-policy": true,
 		"--session":      true,
 		"--conversation": true,
 		"-s":             true,
@@ -967,6 +1107,8 @@ func completeRunFlagValue(prefix, flag, cur string, p Providers) Result {
 		return filterPrefixedResult(prefix, memSuggestions, cur, DirectiveNoFiles)
 	case "--share":
 		return completeShareSpec(prefix, cur)
+	case "--proxy-policy":
+		return Result{Directive: DirectiveFile}
 	default:
 		return Result{Directive: DirectiveNoFiles}
 	}
