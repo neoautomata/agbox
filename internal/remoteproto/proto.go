@@ -46,7 +46,7 @@ const (
 	MaxDrainBytes = 16 * 1024 * 1024
 
 	// DefaultStreamStdinBytes is the default total stdin byte cap for streaming commands.
-	DefaultStreamStdinBytes = 16 * 1024 * 1024
+	DefaultStreamStdinBytes = 64 * 1024 * 1024
 
 	// DefaultStreamOutputBytes is the default total output byte cap for streaming commands.
 	DefaultStreamOutputBytes = 16 * 1024 * 1024

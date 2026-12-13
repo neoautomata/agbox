@@ -185,6 +185,19 @@ func (s *brokerSession) enqueue(msg remoteproto.BridgeMessage) bool {
 	}
 }
 
+func (s *brokerSession) enqueueBlocking(ctx context.Context, stopCh <-chan struct{}, msg remoteproto.BridgeMessage) bool {
+	select {
+	case <-s.closed:
+		return false
+	case <-stopCh:
+		return false
+	case <-ctx.Done():
+		return false
+	case s.sendCh <- msg:
+		return true
+	}
+}
+
 // Bridge manages the in-memory FUSE state machine and host remote.sock listener.
 type Bridge struct {
 	opts       Options

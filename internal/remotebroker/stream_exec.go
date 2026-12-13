@@ -89,30 +89,25 @@ func (b *Broker) startStreamingExec(
 	b.activeStream = job
 	b.streamMu.Unlock()
 
+	// Send streaming exec request to remote daemon before exposing stream/<slotID>.in to the guest
+	// so stdin chunks cannot arrive at the daemon before activeStdinCh is allocated.
+	if err := b.writeRemoteFrame(remoteproto.FrameExecReq, staged); err != nil {
+		b.clearActiveStream(job)
+		cancel()
+		b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(staged.ReqID, ""))
+		return
+	}
+
 	// Notify guest FUSE bridge to expose stream/<slotID>.{in,out}.
 	if err := b.writeBridgeMessage(remoteproto.BridgeMessage{
 		Op:     "stream_start",
 		SlotID: item.slotID,
 		Stream: true,
 	}); err != nil {
+		// Ignore cancel write error because the bridge connection already failed.
+		_ = b.writeRemoteFrame(remoteproto.FrameCancel, remoteproto.CancelPayload{ReqID: staged.ReqID})
 		b.clearActiveStream(job)
 		cancel()
-		return
-	}
-
-	// Send streaming exec request to remote daemon.
-	if err := b.writeRemoteFrame(remoteproto.FrameExecReq, staged); err != nil {
-		b.clearActiveStream(job)
-		cancel()
-		b.sendBridgeStreamMsg(remoteproto.BridgeMessage{
-			Op:     "stream_exit",
-			SlotID: item.slotID,
-			Exit: &remoteproto.ExecExitPayload{
-				ReqID:    staged.ReqID,
-				Status:   remoteproto.StatusDenied,
-				ExitCode: remoteproto.DenyExitCode,
-			},
-		})
 		return
 	}
 

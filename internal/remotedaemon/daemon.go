@@ -888,7 +888,7 @@ func (d *Daemon) servePairedLoop(connCtx context.Context, connCancel context.Can
 		case remoteproto.FrameExecStdin:
 			var chunk remoteproto.StreamChunkPayload
 			if err := remoteproto.DecodeStrict(payload, &chunk); err == nil {
-				d.feedActiveStdin(chunk)
+				d.feedActiveStdin(connCtx, chunk)
 			}
 		case remoteproto.FrameExecReq:
 			var req remoteproto.ExecRequest
@@ -1005,20 +1005,33 @@ func (d *Daemon) dispatchExec(connCtx context.Context, tlsConn *tls.Conn, mySeq 
 	}()
 }
 
-func (d *Daemon) feedActiveStdin(chunk remoteproto.StreamChunkPayload) {
+const stdinBackpressureTimeout = 15 * time.Second
+
+func (d *Daemon) feedActiveStdin(connCtx context.Context, chunk remoteproto.StreamChunkPayload) {
 	d.cmdMu.Lock()
 	if d.activeCmdID != chunk.ReqID || d.activeStdinCh == nil {
 		d.cmdMu.Unlock()
 		return
 	}
 	ch := d.activeStdinCh
+	done := d.activeCmdDone
 	cancel := d.activeCancel
 	d.cmdMu.Unlock()
 
 	select {
 	case ch <- chunk:
+		return
 	default:
-		// Non-blocking fail-closed if stdin queue overflows so servePairedLoop never stalls.
+	}
+
+	timer := time.NewTimer(stdinBackpressureTimeout)
+	defer timer.Stop()
+	select {
+	case ch <- chunk:
+	case <-done:
+	case <-connCtx.Done():
+	case <-timer.C:
+		// Cancel if the child stops draining stdin for too long so servePairedLoop stays responsive.
 		if cancel != nil {
 			cancel()
 		}

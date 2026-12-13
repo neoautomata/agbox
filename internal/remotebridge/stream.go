@@ -395,7 +395,7 @@ type streamFileHandle struct {
 	isIn   bool
 }
 
-func (h *streamFileHandle) Write(_ context.Context, data []byte, _ int64) (uint32, syscall.Errno) {
+func (h *streamFileHandle) Write(ctx context.Context, data []byte, _ int64) (uint32, syscall.Errno) {
 	if !h.isIn {
 		return 0, syscall.EBADF
 	}
@@ -433,12 +433,12 @@ func (h *streamFileHandle) Write(_ context.Context, data []byte, _ int64) (uint3
 		seq++
 		h.b.mu.Lock()
 		sess := h.b.broker
-		ok := sess != nil && sess.enqueue(remoteproto.BridgeMessage{
+		h.b.mu.Unlock()
+		ok := sess != nil && sess.enqueueBlocking(ctx, h.b.stopCh, remoteproto.BridgeMessage{
 			Op:     "stream_stdin",
 			SlotID: h.slotID,
 			Chunk:  chunk,
 		})
-		h.b.mu.Unlock()
 		if !ok {
 			return uint32(off), syscall.EPIPE
 		}
@@ -464,7 +464,7 @@ func (h *streamFileHandle) Read(_ context.Context, dest []byte, _ int64) (fuse.R
 	return fuse.ReadResultData(dest[:n]), 0
 }
 
-func (h *streamFileHandle) Release(_ context.Context) syscall.Errno {
+func (h *streamFileHandle) Release(ctx context.Context) syscall.Errno {
 	h.ss.mu.Lock()
 	if h.isIn {
 		h.ss.inOpen = false
@@ -475,8 +475,10 @@ func (h *streamFileHandle) Release(_ context.Context) syscall.Errno {
 		if !revoked {
 			h.b.mu.Lock()
 			sess := h.b.broker
+			h.b.mu.Unlock()
 			if sess != nil {
-				_ = sess.enqueue(remoteproto.BridgeMessage{
+				eofCtx, cancel := context.WithTimeout(ctx, brokerWriteDeadline)
+				_ = sess.enqueueBlocking(eofCtx, h.b.stopCh, remoteproto.BridgeMessage{
 					Op:     "stream_stdin",
 					SlotID: h.slotID,
 					Chunk: &remoteproto.StreamChunkPayload{
@@ -485,8 +487,8 @@ func (h *streamFileHandle) Release(_ context.Context) syscall.Errno {
 						EOF:   true,
 					},
 				})
+				cancel()
 			}
-			h.b.mu.Unlock()
 		}
 		return 0
 	}

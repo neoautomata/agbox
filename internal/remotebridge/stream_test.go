@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"syscall"
 	"testing"
@@ -465,5 +466,97 @@ func TestReapExpiredFinishedStreamSlot(t *testing.T) {
 	}
 	if finishedStill {
 		t.Fatal("finished streaming slot should be reaped after DoneTTL")
+	}
+}
+
+func TestStreamStdinLargeBackpressureAndEOF(t *testing.T) {
+	b := newTestStreamBridge(t, time.Now)
+	defer closeTestBridge(t, b)
+
+	slotID := "33333333333333333333333333333333"
+	_, fh, errno := b.createSlot(slotID)
+	if errno != 0 {
+		t.Fatalf("createSlot errno=%d", errno)
+	}
+	rawReq := mustMarshal(t, remoteproto.GuestRequest{
+		Version:    remoteproto.ProtocolVersion,
+		Executable: "cat",
+		Stream:     true,
+	})
+	if _, errno := b.writeSlot(fh, rawReq, 0); errno != 0 {
+		t.Fatalf("writeSlot errno=%d", errno)
+	}
+	// Use a small sendCh (4 slots) to force backpressure on a 4 MiB write (128 x 32 KiB chunks).
+	sess := &brokerSession{
+		sendCh: make(chan remoteproto.BridgeMessage, 4),
+		closed: make(chan struct{}),
+	}
+	b.mu.Lock()
+	b.broker = sess
+	b.mu.Unlock()
+	if errno := b.flushSlot(fh); errno != 0 {
+		t.Fatalf("flushSlot errno=%d", errno)
+	}
+	// Drain initial req frame.
+	<-sess.sendCh
+	b.StartStreamSlot(slotID)
+
+	inNode := &streamFileNode{b: b, slotID: slotID, isIn: true}
+	hRaw, _, errno := inNode.Open(context.Background(), syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("open stream .in errno=%d", errno)
+	}
+	inHandle := hRaw.(*streamFileHandle)
+
+	const totalBytes = 4 * 1024 * 1024
+	const chunkSize = 32 * 1024
+	want := bytes.Repeat([]byte("A"), totalBytes)
+
+	var got bytes.Buffer
+	gotEOF := false
+	doneDrain := make(chan error, 1)
+	go func() {
+		var lastSeq uint64
+		for {
+			msg := <-sess.sendCh
+			if msg.Op != "stream_stdin" || msg.Chunk == nil {
+				continue
+			}
+			if msg.Chunk.Seq != lastSeq+1 {
+				doneDrain <- fmt.Errorf("non-monotonic seq: got %d want %d", msg.Chunk.Seq, lastSeq+1)
+				return
+			}
+			lastSeq = msg.Chunk.Seq
+			if msg.Chunk.EOF {
+				gotEOF = true
+				doneDrain <- nil
+				return
+			}
+			dec, err := base64.StdEncoding.DecodeString(msg.Chunk.DataB64)
+			if err != nil {
+				doneDrain <- err
+				return
+			}
+			got.Write(dec)
+		}
+	}()
+
+	for off := 0; off < totalBytes; off += chunkSize {
+		n, wErrno := inHandle.Write(context.Background(), want[off:off+chunkSize], int64(off))
+		if wErrno != 0 || int(n) != chunkSize {
+			t.Fatalf("Write at offset %d failed: n=%d errno=%d", off, n, wErrno)
+		}
+	}
+	if rErrno := inHandle.Release(context.Background()); rErrno != 0 {
+		t.Fatalf("Release errno=%d", rErrno)
+	}
+	if err := <-doneDrain; err != nil {
+		t.Fatalf("drain failed: %v", err)
+	}
+	if !gotEOF {
+		t.Fatal("expected final EOF chunk")
+	}
+	if got.Len() != totalBytes {
+		t.Fatalf("received %d bytes, want %d", got.Len(), totalBytes)
 	}
 }

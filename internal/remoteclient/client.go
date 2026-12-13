@@ -591,7 +591,13 @@ func runStreamLoop(ctx context.Context, streamDir, slotID string, pumpStdin bool
 					}
 				}
 			}()
+		} else {
+			writeTextf(ro.Stderr, "agbox-remote: failed to open stream stdin: %v\n", iErr)
 		}
+	} else if inFile, iErr := os.OpenFile(inPath, os.O_WRONLY, 0); iErr == nil {
+		// Send immediate EOF when no stdin is piped so remote commands reading stdin do not hang.
+		// Ignore close error because the empty open/close only triggers FUSE Release EOF.
+		_ = inFile.Close()
 	}
 
 	for {
