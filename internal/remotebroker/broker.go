@@ -29,6 +29,7 @@ import (
 	"agbox/internal/remotebridge"
 	"agbox/internal/remotepolicy"
 	"agbox/internal/remoteproto"
+	"agbox/internal/termcolor"
 
 	"golang.org/x/sys/unix"
 )
@@ -166,6 +167,7 @@ type Broker struct {
 	sigPaused      atomic.Bool
 	logMu          sync.Mutex
 	logBuf         []string
+	palette        termcolor.Palette
 }
 
 func (b *Broker) out(args ...any) {
@@ -293,6 +295,7 @@ func New(cfg Config) (*Broker, error) {
 		pinnedTarget:   targetSB != "",
 		wakeR:          -1,
 		wakeW:          -1,
+		palette:        termcolor.ForWriter(cfg.Stdout),
 	}
 
 	// Pre-pairing fail-fast check: if --sandbox is running with --no-remote and remote pairing is requested, fail before pairing.
@@ -1654,27 +1657,35 @@ func formatCandidateCaps(c SandboxCandidate) string {
 }
 
 func (b *Broker) printIdlePrompt() {
+	c := b.palette
 	b.sbMu.Lock()
 	sb := b.activeSB
+	proxySB := b.activeProxySB
 	b.sbMu.Unlock()
 	if sb == "" {
 		sb = "none"
 	}
-	rev := "OFF"
-	if b.outputReview {
-		rev = "ON"
-	}
+	rev := c.OnOff(b.outputReview, "ON", "OFF")
 	streamInfo := ""
+	hasStream := false
 	b.streamMu.Lock()
 	if b.activeStream != nil {
-		streamInfo = fmt.Sprintf(", streaming=%s", b.activeStream.reqID)
+		hasStream = true
+		streamInfo = ", streaming=" + c.BoldCyan(b.activeStream.reqID)
 	}
 	b.streamMu.Unlock()
 	b.queueMu.Lock()
 	proxyRuleCount := len(b.proxySessions)
 	b.queueMu.Unlock()
-	b.outf("\n[agbox-remote] Idle (sandbox=%s, output-review=%s, session-grants=%d, proxy-rules=%d%s) | [w] switch  [n] remote  [t] review  [c] rules  [k] cancel-stream  [q] quit: ",
-		sb, rev, len(b.sessionGrants), proxyRuleCount, streamInfo)
+	proxyState := c.OnOff(proxySB != "", "on", "off")
+	var keys []string
+	keys = append(keys, c.Cyan("[w]")+" switch", c.Cyan("[n]")+" remote", c.Cyan("[t]")+" review", c.Cyan("[c]")+" rules")
+	if hasStream {
+		keys = append(keys, c.BoldYellow("[k]")+" cancel-stream")
+	}
+	keys = append(keys, c.Dim("[q]")+" quit")
+	b.outf("\n%s Idle (sandbox=%s, proxy=%s, output-review=%s, session-grants=%d, proxy-rules=%d%s) | %s: ",
+		c.BoldCyan("[agbox-remote]"), c.Bold(sb), proxyState, rev, len(b.sessionGrants), proxyRuleCount, streamInfo, strings.Join(keys, "  "))
 }
 
 func (b *Broker) handleSwitchSandboxPrompt(ctx context.Context) {
@@ -2204,37 +2215,35 @@ func (b *Broker) runPhase1Prompt(
 			return false, false, false, "", edited, false
 		}
 		b.printPhase1Card(item, queuedRest, helloR, dec, *staged, *stdinBytes, reviewOut, edited)
-		if item.req.Stream {
-			b.outln("  Stream:  REQUESTED (real-time pipes, no PTY, best-effort redaction, output review disabled)")
-		}
 
 		hasStdin := len(*stdinBytes) > 0
 		stdinUTF8 := hasStdin && !remoteproto.IsBinary(*stdinBytes)
 		canSession := !item.req.Stream && !hasStdin && !remotepolicy.IsInterpreterOrWrapper(staged.Executable)
 		canStream := !reviewOut && !b.outputReview && b.remoteSupportsStream()
 
+		c := b.palette
 		var actions []string
 		if !item.req.Stream {
-			actions = append(actions, "[a]pprove")
+			actions = append(actions, c.BoldGreen("[a]pprove"))
 			if !reviewOut {
-				actions = append(actions, "[o]utput-review+approve")
+				actions = append(actions, c.Cyan("[o]utput-review+approve"))
 			}
 		}
 		if canStream {
-			actions = append(actions, "[l]ive-stream")
+			actions = append(actions, c.BoldGreen("[l]ive-stream"))
 		}
 		if canSession {
-			actions = append(actions, "[s]ession-exact")
+			actions = append(actions, c.Cyan("[s]ession-exact"))
 		}
-		actions = append(actions, "[e]dit")
+		actions = append(actions, c.Yellow("[e]dit"))
 		if stdinUTF8 {
-			actions = append(actions, "[i]edit-stdin")
+			actions = append(actions, c.Yellow("[i]edit-stdin"))
 		}
 		if hasStdin {
-			actions = append(actions, "[v]iew-stdin")
+			actions = append(actions, c.Cyan("[v]iew-stdin"))
 		}
-		actions = append(actions, "[m]deny-with-note", "[d]eny (default)")
-		b.outf("Choice (%s): ", strings.Join(actions, "  "))
+		actions = append(actions, c.Red("[m]deny-with-note"), c.BoldRed("[d]eny (default)"))
+		b.outf("%s (%s): ", c.Bold("Choice"), strings.Join(actions, "  "))
 
 		promptStart := time.Now()
 		pCtx, pCancel := context.WithTimeout(ctx, remaining)
@@ -2317,53 +2326,59 @@ func (b *Broker) printPhase1Card(
 	reviewOut bool,
 	edited bool,
 ) {
+	c := b.palette
 	tag := ""
 	if edited {
-		tag = " [EDITED]"
+		tag = " " + c.BoldYellow("[EDITED]")
 	}
 	qStr := ""
 	if queuedRest > 0 {
 		qStr = fmt.Sprintf(" [queued: %d]", queuedRest)
 	}
-	revStr := "OFF"
-	if reviewOut {
-		revStr = "ON"
-	}
-	b.outf("\n================ PHASE 1: REMOTE COMMAND REVIEW%s%s ================\n", tag, qStr)
-	b.outf("Sandbox:       %s\n", remoteproto.SanitizeLine(item.sandbox))
-	b.outf("Target:        %s@%s (uid=%d) [%s]\n",
+	revStr := c.OnOff(reviewOut, "ON", "OFF")
+	header := fmt.Sprintf("================ PHASE 1: REMOTE COMMAND REVIEW%s%s ================", tag, qStr)
+	b.outf("\n%s\n", c.BoldCyan(header))
+	b.outf("%s %s\n", c.Dim("Sandbox:      "), c.Bold(remoteproto.SanitizeLine(item.sandbox)))
+	b.outf("%s %s@%s (uid=%d) [%s]\n",
+		c.Dim("Target:       "),
 		remoteproto.SanitizeLine(helloR.User), remoteproto.SanitizeLine(helloR.Host), helloR.UID, remoteproto.SanitizeLine(b.getRemoteAddr()))
 	if helloR.UID == 0 {
-		b.outln("WARNING:       REMOTE DAEMON IS RUNNING AS ROOT (uid=0)")
+		b.outln(c.BoldRed("WARNING:       REMOTE DAEMON IS RUNNING AS ROOT (uid=0)"))
 	}
-	b.outf("Policy:        %s (%s) | output-review=%s | timeout=%ds | max-output=%d\n",
-		dec.Action, remoteproto.SanitizeLine(dec.Reason), revStr, req.ExecTimeoutSec, req.MaxOutputBytes)
-	b.outf("Command:       %s\n", remoteproto.FormatShellPreview(req.Executable, req.Args))
-	b.outf("  argv[0]:     %q\n", remoteproto.SanitizeLine(req.Executable))
+	b.outf("%s %s (%s) | output-review=%s | timeout=%ds | max-output=%d\n",
+		c.Dim("Policy:       "),
+		c.Yellow(string(dec.Action)), remoteproto.SanitizeLine(dec.Reason), revStr, req.ExecTimeoutSec, req.MaxOutputBytes)
+	b.outf("%s %s\n", c.Dim("Command:      "), c.Bold(remoteproto.FormatShellPreview(req.Executable, req.Args)))
+	b.outf("%s %q\n", c.Dim("  argv[0]:    "), remoteproto.SanitizeLine(req.Executable))
 	for i, a := range req.Args {
-		b.outf("  argv[%d]:     %q\n", i+1, remoteproto.SanitizeLine(a))
+		b.outf("%s %q\n", c.Dim(fmt.Sprintf("  argv[%d]:    ", i+1)), remoteproto.SanitizeLine(a))
 	}
 	cwdShown := req.CWD
 	if cwdShown == "" {
 		cwdShown = helloR.DefaultCWD + " (default)"
 	}
-	b.outf("CWD:           %s\n", remoteproto.SanitizeLine(cwdShown))
+	b.outf("%s %s\n", c.Dim("CWD:          "), remoteproto.SanitizeLine(cwdShown))
 	if req.Reason != "" {
-		b.outf("Reason:        %s\n", remoteproto.SanitizeLine(req.Reason))
+		b.outf("%s %s\n", c.Dim("Reason:       "), remoteproto.SanitizeLine(req.Reason))
+	}
+	if item.req.Stream {
+		b.outf("%s %s\n", c.Dim("Stream:       "), c.BoldCyan("REQUESTED (real-time pipes, no PTY, best-effort redaction, output review disabled)"))
 	}
 	if len(stdinBytes) > 0 {
 		kind := "utf-8"
 		if remoteproto.IsBinary(stdinBytes) {
 			kind = "binary"
 		}
-		b.outf("Stdin:         %d bytes (%s, sha256=%s)\n", len(stdinBytes), kind, req.StdinSHA256[:16])
+		b.outf("%s %d bytes (%s, sha256=%s)\n", c.Dim("Stdin:        "), len(stdinBytes), kind, req.StdinSHA256[:16])
 		if kind == "utf-8" {
 			b.outln(remoteproto.SanitizeMultiline(string(stdinBytes), "  | ", 8, 1024))
 		}
+	} else if item.req.Stream {
+		b.outf("%s %s\n", c.Dim("Stdin:        "), c.Cyan("(live stream)"))
 	} else {
-		b.outln("Stdin:         (empty)")
+		b.outf("%s %s\n", c.Dim("Stdin:        "), c.Dim("(empty)"))
 	}
-	b.outln("=====================================================================")
+	b.outln(c.Dim("====================================================================="))
 }
 
 func (b *Broker) editPhase1Request(ctx context.Context, item *queuedRequest, staged *remoteproto.ExecRequest, reviewOut *bool, helloR remoteproto.HelloPayload) bool {
@@ -2534,40 +2549,47 @@ func (b *Broker) runPhase2Prompt(
 		hasOut := len(curOut) > 0
 		hasErr := len(curErr) > 0
 
-		b.outf("\n================ PHASE 2: OUTPUT REVIEW [%s] ================\n", req.ReqID)
-		b.outf("Command:  %s\n", remoteproto.FormatShellPreview(req.Executable, req.Args))
-		b.outf("Result:   status=%s exit=%d duration=%dms auto-redacted=%d\n",
-			resp.Status, resp.ExitCode, resp.DurationMS, resp.RedactedCount)
-		b.outf("Stdout:   %d bytes (truncated=%v, binary=%v)\n", len(curOut), resp.StdoutTruncated, outBin)
+		c := b.palette
+		exitStr := fmt.Sprintf("%d", resp.ExitCode)
+		if resp.ExitCode == 0 {
+			exitStr = c.BoldGreen(exitStr)
+		} else {
+			exitStr = c.BoldRed(exitStr)
+		}
+		b.outf("\n%s\n", c.BoldBlue(fmt.Sprintf("================ PHASE 2: OUTPUT REVIEW [%s] ================", req.ReqID)))
+		b.outf("%s %s\n", c.Dim("Command: "), c.Bold(remoteproto.FormatShellPreview(req.Executable, req.Args)))
+		b.outf("%s status=%s exit=%s duration=%dms auto-redacted=%d\n",
+			c.Dim("Result:  "), resp.Status, exitStr, resp.DurationMS, resp.RedactedCount)
+		b.outf("%s %d bytes (truncated=%v, binary=%v)\n", c.Dim("Stdout:  "), len(curOut), resp.StdoutTruncated, outBin)
 		if hasOut && !outBin {
 			b.outln(remoteproto.SanitizeMultiline(string(curOut), "  out| ", 12, 2048))
 		}
-		b.outf("Stderr:   %d bytes (truncated=%v, binary=%v)\n", len(curErr), resp.StderrTruncated, errBin)
+		b.outf("%s %d bytes (truncated=%v, binary=%v)\n", c.Dim("Stderr:  "), len(curErr), resp.StderrTruncated, errBin)
 		if hasErr && !errBin {
 			b.outln(remoteproto.SanitizeMultiline(string(curErr), "  err| ", 8, 1024))
 		}
-		b.outln("==============================================================")
+		b.outln(c.Dim("=============================================================="))
 
 		var actions []string
-		actions = append(actions, "[a]pprove")
+		actions = append(actions, c.BoldGreen("[a]pprove"))
 		if hasOut || hasErr {
-			actions = append(actions, "[v]iew-full")
+			actions = append(actions, c.Cyan("[v]iew-full"))
 		}
 		canEditOut := hasOut && !outBin
 		canEditErr := hasErr && !errBin
 		switch {
 		case canEditOut && canEditErr:
-			actions = append(actions, "[r1]redact-stdout", "[r2]redact-stderr")
+			actions = append(actions, c.Yellow("[r1]redact-stdout"), c.Yellow("[r2]redact-stderr"))
 		case canEditOut:
-			actions = append(actions, "[r]edact-stdout")
+			actions = append(actions, c.Yellow("[r]edact-stdout"))
 		case canEditErr:
-			actions = append(actions, "[r]edact-stderr")
+			actions = append(actions, c.Yellow("[r]edact-stderr"))
 		}
 		if hasOut || hasErr {
-			actions = append(actions, "[x]drop-output")
+			actions = append(actions, c.Yellow("[x]drop-output"))
 		}
-		actions = append(actions, "[m]deny-with-note", "[d]eny (default)")
-		b.outf("Choice (%s): ", strings.Join(actions, "  "))
+		actions = append(actions, c.Red("[m]deny-with-note"), c.BoldRed("[d]eny (default)"))
+		b.outf("%s (%s): ", c.Bold("Choice"), strings.Join(actions, "  "))
 
 		promptStart := time.Now()
 		pCtx, pCancel := context.WithTimeout(ctx, remaining)

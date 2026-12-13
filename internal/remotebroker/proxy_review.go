@@ -367,44 +367,45 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 	urlStr := formatProxyURL(ask.Scheme, ask.Host, ask.Port, ask.Path, ask.RawQuery)
 	sameHost, totalProxy, totalCmd := b.countQueuedByHost(ask.Host, ask.Port)
 
+	c := b.palette
 	for {
 		b.outln()
-		b.outf("---- [PROXY %s %s] ----\n", strings.ToUpper(remoteproto.SanitizeLine(ask.Scheme)), remoteproto.SanitizeLine(ask.ReqID))
-		b.outf("  Sandbox: %s\n", remoteproto.SanitizeLine(item.sandbox))
-		b.outf("  Request: %s %s\n", remoteproto.SanitizeLine(ask.Method), remoteproto.SanitizeLine(urlStr))
+		b.outf("%s\n", c.BoldMagenta(fmt.Sprintf("---- [PROXY %s %s] ----", strings.ToUpper(remoteproto.SanitizeLine(ask.Scheme)), remoteproto.SanitizeLine(ask.ReqID))))
+		b.outf("  %s %s\n", c.Dim("Sandbox:"), c.Bold(remoteproto.SanitizeLine(item.sandbox)))
+		b.outf("  %s %s %s\n", c.Dim("Request:"), c.HTTPMethod(remoteproto.SanitizeLine(ask.Method)), c.Bold(remoteproto.SanitizeLine(urlStr)))
 		if ask.MatchedReason != "" {
-			b.outf("  Policy:  %s\n", remoteproto.SanitizeLine(ask.MatchedReason))
+			b.outf("  %s %s\n", c.Dim("Policy: "), c.Yellow(remoteproto.SanitizeLine(ask.MatchedReason)))
 		}
 		if ask.ExplicitAskRule {
-			b.outln("  Note:    Matched explicit policy ask rule. Session and save shortcuts are disabled.")
+			b.outf("  %s %s\n", c.Dim("Note:   "), c.Yellow("Matched explicit policy ask rule. Session and save shortcuts are disabled."))
 		}
 		if totalProxy > 0 || totalCmd > 0 {
 			extra := ""
 			if sameHost > 0 {
 				extra = fmt.Sprintf(" (%d more for %s:%d)", sameHost, remoteproto.SanitizeLine(ask.Host), ask.Port)
 			}
-			b.outf("  Queued:  %d cmd, %d proxy%s\n", totalCmd, totalProxy, extra)
+			b.outf("  %s %d cmd, %d proxy%s\n", c.Dim("Queued: "), totalCmd, totalProxy, extra)
 		}
 		if ask.BodySize > 0 {
-			b.outf("  Body:    %d byte(s)\n", ask.BodySize)
+			b.outf("  %s %d byte(s)\n", c.Dim("Body:   "), ask.BodySize)
 			if preview, err := base64.StdEncoding.DecodeString(ask.BodyPreviewB64); err == nil && len(preview) > 0 && !remoteproto.IsBinary(preview) {
 				b.outln(remoteproto.SanitizeMultiline(string(preview), "    | ", 6, 512))
 			}
 		}
 
 		var actions []string
-		actions = append(actions, "[a]llow-once")
+		actions = append(actions, c.BoldGreen("[a]llow-once"))
 		if !reviewResp {
-			actions = append(actions, "[o]allow+review-resp")
+			actions = append(actions, c.Cyan("[o]allow+review-resp"))
 		}
 		if canSession {
-			actions = append(actions, "[s]ession-path", "[sd]session-domain", "[dd]deny-domain")
+			actions = append(actions, c.Cyan("[s]ession-path"), c.Cyan("[sd]session-domain"), c.Red("[dd]deny-domain"))
 		}
 		if canSavePolicy {
-			actions = append(actions, "[sp]save-policy")
+			actions = append(actions, c.Yellow("[sp]save-policy"))
 		}
-		actions = append(actions, "[v]iew", "[d]eny (default)")
-		b.outf("Choice (%s): ", strings.Join(actions, "  "))
+		actions = append(actions, c.Cyan("[v]iew"), c.BoldRed("[d]eny (default)"))
+		b.outf("%s (%s): ", c.Bold("Choice"), strings.Join(actions, "  "))
 
 		start := time.Now()
 		pCtx, pCancel := context.WithTimeout(ctx, remaining)
@@ -423,6 +424,7 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 		choice := strings.ToLower(strings.TrimSpace(line))
 		switch choice {
 		case "", "d", "deny":
+			b.outf("%s %s %s %s\n", c.Dim("[agbox-review]"), c.BoldRed("DENIED"), remoteproto.SanitizeLine(ask.Method), remoteproto.SanitizeLine(urlStr))
 			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:       "decision",
 				Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: false},
@@ -430,6 +432,7 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 			return
 
 		case "a", "allow":
+			b.outf("%s %s %s %s\n", c.Dim("[agbox-review]"), c.BoldGreen("ALLOWED"), remoteproto.SanitizeLine(ask.Method), remoteproto.SanitizeLine(urlStr))
 			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:       "decision",
 				Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: true, ReviewResponse: reviewResp},
@@ -437,6 +440,7 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 			return
 
 		case "o":
+			b.outf("%s %s (with response review) %s %s\n", c.Dim("[agbox-review]"), c.BoldGreen("ALLOWED"), remoteproto.SanitizeLine(ask.Method), remoteproto.SanitizeLine(urlStr))
 			b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 				Op:       "decision",
 				Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: true, ReviewResponse: true},
@@ -615,13 +619,14 @@ func sanitizeRuleToken(host string) string {
 
 func (b *Broker) processProxyPrivateIP(ctx context.Context, item *proxyQueueItem) {
 	p := item.privIP
+	c := b.palette
 	b.flushStdinTTY()
 	b.outln()
-	b.outf("---- [PROXY %s IP CONFIRM] ----\n", strings.ToUpper(remoteproto.SanitizeLine(p.IPClass)))
-	b.outf("  Sandbox:     %s\n", remoteproto.SanitizeLine(item.sandbox))
-	b.outf("  Target:      %s %s\n", remoteproto.SanitizeLine(p.Method), remoteproto.SanitizeLine(formatProxyURL(p.Scheme, p.Host, p.Port, p.Path, "")))
-	b.outf("  Resolved IP: %s (%s)\n", remoteproto.SanitizeLine(p.ResolvedIP), remoteproto.SanitizeLine(p.IPClass))
-	b.out("Allow dialing this private/loopback IP? ([a]llow-once  [s]ession-ip  [d]eny default): ")
+	b.outf("%s\n", c.BoldRed(fmt.Sprintf("---- [PROXY %s IP CONFIRM] ----", strings.ToUpper(remoteproto.SanitizeLine(p.IPClass)))))
+	b.outf("  %s     %s\n", c.Dim("Sandbox:"), c.Bold(remoteproto.SanitizeLine(item.sandbox)))
+	b.outf("  %s      %s %s\n", c.Dim("Target:"), c.HTTPMethod(remoteproto.SanitizeLine(p.Method)), c.Bold(remoteproto.SanitizeLine(formatProxyURL(p.Scheme, p.Host, p.Port, p.Path, ""))))
+	b.outf("  %s %s (%s)\n", c.Dim("Resolved IP:"), c.BoldYellow(remoteproto.SanitizeLine(p.ResolvedIP)), remoteproto.SanitizeLine(p.IPClass))
+	b.outf("Allow dialing this private/loopback IP? (%s  %s  %s): ", c.BoldGreen("[a]llow-once"), c.Cyan("[s]ession-ip"), c.BoldRed("[d]eny default"))
 
 	pCtx, cancel := context.WithTimeout(ctx, b.askTimeoutDuration(nil))
 	line, err := b.readLinePoll(pCtx)
@@ -664,38 +669,39 @@ func (b *Broker) processProxyRespReview(ctx context.Context, item *proxyQueueIte
 	bodyEdited := false
 	remaining := b.askTimeoutDuration(nil)
 
+	c := b.palette
 	for {
 		b.outln()
-		b.outf("---- [PROXY RESPONSE %s] ----\n", remoteproto.SanitizeLine(rv.ReqID))
-		b.outf("  Sandbox: %s\n", remoteproto.SanitizeLine(item.sandbox))
-		b.outf("  Request: %s %s\n", remoteproto.SanitizeLine(rv.Method), remoteproto.SanitizeLine(formatProxyURL(rv.Scheme, rv.Host, rv.Port, rv.Path, "")))
-		b.outf("  Status:  %s (%dms)\n", remoteproto.SanitizeLine(rv.Status), rv.DurationMS)
+		b.outf("%s\n", c.BoldBlue(fmt.Sprintf("---- [PROXY RESPONSE %s] ----", remoteproto.SanitizeLine(rv.ReqID))))
+		b.outf("  %s %s\n", c.Dim("Sandbox:"), c.Bold(remoteproto.SanitizeLine(item.sandbox)))
+		b.outf("  %s %s %s\n", c.Dim("Request:"), c.HTTPMethod(remoteproto.SanitizeLine(rv.Method)), c.Bold(remoteproto.SanitizeLine(formatProxyURL(rv.Scheme, rv.Host, rv.Port, rv.Path, ""))))
+		b.outf("  %s  %s (%dms)\n", c.Dim("Status:"), c.HTTPStatus(remoteproto.SanitizeLine(rv.Status)), rv.DurationMS)
 		if rv.ContentType != "" {
-			b.outf("  Type:    %s\n", remoteproto.SanitizeLine(rv.ContentType))
+			b.outf("  %s    %s\n", c.Dim("Type:"), remoteproto.SanitizeLine(rv.ContentType))
 		}
 		if rv.RedirectTarget != "" {
-			b.outf("  Redirect: %s (not auto-followed)\n", remoteproto.SanitizeLine(rv.RedirectTarget))
+			b.outf("  %s %s (not auto-followed)\n", c.Dim("Redirect:"), c.Cyan(remoteproto.SanitizeLine(rv.RedirectTarget)))
 		}
 		if rv.RedactedCount > 0 {
-			b.outf("  Redacted: %d pattern(s) auto-masked\n", rv.RedactedCount)
+			b.outf("  %s %s\n", c.Dim("Redacted:"), c.Yellow(fmt.Sprintf("%d pattern(s) auto-masked", rv.RedactedCount)))
 		}
 		if rv.IsSSE {
-			b.outln("  Note:    Streaming SSE response cannot be buffered for Phase 2 inspection.")
-			b.out("Choice ([a]pprove-stream-unbuffered  [d]eny default): ")
+			b.outf("  %s    %s\n", c.Dim("Note:"), c.Yellow("Streaming SSE response cannot be buffered for Phase 2 inspection."))
+			b.outf("%s (%s  %s): ", c.Bold("Choice"), c.BoldGreen("[a]pprove-stream-unbuffered"), c.BoldRed("[d]eny default"))
 		} else {
-			b.outf("  Body:    %d byte(s)\n", len(curBody))
+			b.outf("  %s    %d byte(s)\n", c.Dim("Body:"), len(curBody))
 			if len(curBody) > 0 && !remoteproto.IsBinary(curBody) {
 				b.outln(remoteproto.SanitizeMultiline(string(curBody), "    | ", 12, 2048))
 			} else if len(curBody) > 0 {
-				b.outln("    | <binary body>")
+				b.outln(c.Dim("    | <binary body>"))
 			}
 			var actions []string
-			actions = append(actions, "[a]pprove", "[v]iew-full")
+			actions = append(actions, c.BoldGreen("[a]pprove"), c.Cyan("[v]iew-full"))
 			if !remoteproto.IsBinary(curBody) {
-				actions = append(actions, "[r]edact-edit")
+				actions = append(actions, c.Yellow("[r]edact-edit"))
 			}
-			actions = append(actions, "[d]eny (default)")
-			b.outf("Choice (%s): ", strings.Join(actions, "  "))
+			actions = append(actions, c.BoldRed("[d]eny (default)"))
+			b.outf("%s (%s): ", c.Bold("Choice"), strings.Join(actions, "  "))
 		}
 
 		start := time.Now()

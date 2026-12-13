@@ -34,6 +34,7 @@ import (
 	"agbox/internal/proxybridge"
 	"agbox/internal/remotebridge"
 	"agbox/internal/service"
+	"agbox/internal/termcolor"
 	"agbox/internal/vcsfuse"
 )
 
@@ -316,12 +317,22 @@ func (a *appRuntime) errf(format string, args ...any) {
 	_, _ = fmt.Fprintf(a.Stderr, format, args...)
 }
 
+func (a *appRuntime) outPalette() termcolor.Palette {
+	return termcolor.New(termcolor.ShouldColor(a.Stdout, a.Getenv))
+}
+
+func (a *appRuntime) errPalette() termcolor.Palette {
+	return termcolor.New(termcolor.ShouldColor(a.Stderr, a.Getenv))
+}
+
 func (a *appRuntime) logf(format string, args ...any) {
-	a.outf("[agbox] "+format+"\n", args...)
+	p := a.outPalette()
+	a.outf(p.Cyan("[agbox]")+" "+format+"\n", args...)
 }
 
 func (a *appRuntime) warnf(format string, args ...any) {
-	a.errf("[agbox] WARN: "+format+"\n", args...)
+	p := a.errPalette()
+	a.errf(p.BoldYellow("[agbox] WARN:")+" "+format+"\n", args...)
 }
 
 func (a *appRuntime) ensureMSB() error {
@@ -725,7 +736,7 @@ func (a *appRuntime) dispatchParsed(ctx context.Context, globalOpts globalOpts) 
 		if errors.As(err, &passErr) {
 			return passErr.code
 		}
-		a.errf("[agbox] ERROR: %v\n", err)
+		a.errf("%s %v\n", a.errPalette().BoldRed("[agbox] ERROR:"), err)
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {

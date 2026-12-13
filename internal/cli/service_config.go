@@ -691,9 +691,10 @@ func (a *appRuntime) serviceShow(_ context.Context, opts serviceOpts) error {
 		return err
 	}
 
-	a.outf("service: %s\n", eff.Name)
+	c := a.outPalette()
+	a.outf("service: %s\n", c.BoldCyan(eff.Name))
 	a.outf("unit: agbox@%s.service\n", eff.Name)
-	a.outf("state_source: %s\n", source)
+	a.outf("state_source: %s\n", c.Dim(source))
 	a.outf("mode: %s\n", eff.Mode)
 	if eff.Agent != "" {
 		a.outf("agent: %s\n", eff.Agent)

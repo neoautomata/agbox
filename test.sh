@@ -4488,14 +4488,14 @@ echo "BLOCKED_RANGES_OK"
 '
   local out=""
   MSB_HOME="${RUNTIME_MSB_HOME}" AGBOX_DATA_DIR="${RUNTIME_DATA_DIR}" run_capture out with_timeout 180 \
-    agbox_exec "${ACTIVE_BIN}" run --name "${SUITE_ID}-pubfw" --cmd "${net_script}"
+    agbox_exec "${ACTIVE_BIN}" run --no-proxy --name "${SUITE_ID}-pubfw" --cmd "${net_script}"
   printf '%s\n' "${out}"
   assert_contains "${out}" "BLOCKED_RANGES_OK" "guest firewall check"
 
   # Check public HTTPS only if the host itself can reach example.com.
   if with_timeout 10 curl -fsSI --connect-timeout 4 --max-time 8 https://example.com >/dev/null 2>&1; then
     MSB_HOME="${RUNTIME_MSB_HOME}" AGBOX_DATA_DIR="${RUNTIME_DATA_DIR}" with_timeout 120 \
-      agbox_exec "${ACTIVE_BIN}" run --name "${SUITE_ID}-pubok" --cmd 'curl -fsSI --connect-timeout 5 --max-time 10 https://example.com >/dev/null'
+      agbox_exec "${ACTIVE_BIN}" run --no-proxy --name "${SUITE_ID}-pubok" --cmd 'curl -fsSI --connect-timeout 5 --max-time 10 https://example.com >/dev/null'
   else
     echo "Host offline or example.com unreachable. Skipping positive public egress check."
   fi

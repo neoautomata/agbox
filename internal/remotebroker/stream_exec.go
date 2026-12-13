@@ -111,7 +111,9 @@ func (b *Broker) startStreamingExec(
 		return
 	}
 
-	b.queueLog(fmt.Sprintf("[agbox-review] Started streaming command [%s]: %s (press [k] when idle to cancel).", staged.ReqID, job.preview))
+	c := b.palette
+	b.queueLog(fmt.Sprintf("%s Started streaming command [%s]: %s (press [k] when idle to cancel).",
+		c.BoldCyan("[agbox-review]"), c.Bold(staged.ReqID), job.preview))
 	b.signalWake()
 
 	// Monitor stream completion and idle redactor flushes asynchronously so TTY actor stays free.
@@ -221,7 +223,15 @@ func (b *Broker) finishStreamJob(job *activeStreamJob, ep remoteproto.ExecExitPa
 		DurationMS:    ep.DurationMS,
 		RedactedCount: ep.RedactedCount,
 	})
-	b.queueLog(fmt.Sprintf("[agbox-review] Streaming command [%s] finished (status=%s, exit=%d, %dms).", job.reqID, ep.Status, ep.ExitCode, ep.DurationMS))
+	c := b.palette
+	exitTag := fmt.Sprintf("exit=%d", ep.ExitCode)
+	if ep.Status == remoteproto.StatusCompleted && ep.ExitCode == 0 {
+		exitTag = c.BoldGreen(exitTag)
+	} else {
+		exitTag = c.BoldRed(exitTag)
+	}
+	b.queueLog(fmt.Sprintf("%s Streaming command [%s] finished (status=%s, %s, %dms).",
+		c.BoldCyan("[agbox-review]"), c.Bold(job.reqID), ep.Status, exitTag, ep.DurationMS))
 	b.signalWake()
 }
 

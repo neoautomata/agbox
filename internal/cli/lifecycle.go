@@ -932,20 +932,21 @@ func (a *appRuntime) status(ctx context.Context, args []string) error {
 		return err
 	}
 
-	a.outln("== agbox config ==")
+	c := a.outPalette()
+	a.outln(c.BoldCyan("== agbox config =="))
 	a.outf("data_dir: %s\n", a.Env.DataDir)
 	a.outf("mask_vcs_default: %s\n", a.Env.MaskVCS)
 	if st, err := config.LoadFile(a.Env.ConfigFile); err == nil && st.Snapshot != "" {
-		a.outf("base_snapshot: %s\n", st.Snapshot)
+		a.outf("base_snapshot: %s\n", c.Bold(st.Snapshot))
 		a.outf("base_agent: %s\n", defaultStr(st.Agent, "both"))
 		a.outf("base_image: %s\n", st.Image)
 		if st.Categories != "" {
 			a.outf("categories: %s\n", st.Categories)
 		}
 	} else if err != nil && !os.IsNotExist(err) {
-		a.outf("base_snapshot: error (%v)\n", err)
+		a.outf("base_snapshot: %s\n", c.BoldRed(fmt.Sprintf("error (%v)", err)))
 	} else {
-		a.outln("base_snapshot: not configured")
+		a.outf("base_snapshot: %s\n", c.Yellow("not configured"))
 	}
 
 	if mErr := a.ensureMSB(); mErr != nil {
@@ -956,7 +957,7 @@ func (a *appRuntime) status(ctx context.Context, args []string) error {
 	a.printRemoteStatus()
 
 	if a.MSB != nil {
-		a.outln("\n== sandboxes ==")
+		a.outf("\n%s\n", c.BoldCyan("== sandboxes =="))
 		var msbSandboxes []msb.SandboxInfo
 		haveMSBList := false
 		if lsRes, lErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"ls"}}); lErr == nil {
@@ -967,13 +968,13 @@ func (a *appRuntime) status(ctx context.Context, args []string) error {
 			a.outf("error (%v)\n", formatMSBError("msb ls", lsRes, lErr))
 		}
 		a.printSandboxFeatureStatus(msbSandboxes, haveMSBList)
-		a.outln("\n== snapshots ==")
+		a.outf("\n%s\n", c.BoldCyan("== snapshots =="))
 		if snapRes, sErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"snap", "ls"}}); sErr == nil {
 			a.out(snapRes.Stdout)
 		} else {
 			a.outf("error (%v)\n", formatMSBError("msb snap ls", snapRes, sErr))
 		}
-		a.outln("\n== storage ==")
+		a.outf("\n%s\n", c.BoldCyan("== storage =="))
 		if dfRes, dErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"df"}}); dErr == nil {
 			a.out(dfRes.Stdout)
 		} else {
@@ -981,19 +982,12 @@ func (a *appRuntime) status(ctx context.Context, args []string) error {
 		}
 		a.printPhysicalStorageStatus()
 	} else {
-		a.outln("\n== sandboxes ==")
+		a.outf("\n%s\n", c.BoldCyan("== sandboxes =="))
 		a.printSandboxFeatureStatus(nil, false)
-		a.outln("\n== storage ==")
+		a.outf("\n%s\n", c.BoldCyan("== storage =="))
 		a.printPhysicalStorageStatus()
 	}
 	return nil
-}
-
-func onOff(v bool) string {
-	if v {
-		return "on"
-	}
-	return "off"
 }
 
 func (a *appRuntime) printSandboxFeatureStatus(msbSandboxes []msb.SandboxInfo, haveMSBList bool) {
@@ -1053,15 +1047,17 @@ func (a *appRuntime) printSandboxFeatureStatus(msbSandboxes []msb.SandboxInfo, h
 			}
 			remoteOn := meta.RemoteBridge && !meta.NoRemote
 			proxyOn := meta.ProxyBridge && !meta.NoProxy
+			c := a.outPalette()
 			lines = append(lines, featureLine{
 				key: "0:" + meta.Sandbox,
 				text: fmt.Sprintf("  %s (%s): share_hub=%s, shares=%d, remote=%s, proxy=%s",
-					meta.Sandbox, scope, onOff(meta.WorkspaceHub), len(meta.Shares), onOff(remoteOn), onOff(proxyOn)),
+					c.Bold(meta.Sandbox), c.Dim(scope), c.OnOff(meta.WorkspaceHub, "on", "off"), len(meta.Shares), c.OnOff(remoteOn, "on", "off"), c.OnOff(proxyOn, "on", "off")),
 			})
 		}
 	}
 
 	if profs, err := persist.ListProfiles(a.Env.DataDir); err == nil {
+		c := a.outPalette()
 		for _, pm := range profs {
 			if pm.Settings == nil {
 				continue
@@ -1073,8 +1069,8 @@ func (a *appRuntime) printSandboxFeatureStatus(msbSandboxes []msb.SandboxInfo, h
 			proxyOn := ps.Proxy || (!ps.NoProxy && a.Env.ProxyDefault && !ps.NoNet && !hasNetNoneOrDenySpec(ps.NetSpecs))
 			lines = append(lines, featureLine{
 				key: "1:" + pm.Name,
-				text: fmt.Sprintf("  profile:%s (profile): share_hub=%s, shares=%d, remote=%s, proxy=%s",
-					pm.Name, onOff(hubOn), len(ps.Shares), onOff(remoteOn), onOff(proxyOn)),
+				text: fmt.Sprintf("  %s (%s): share_hub=%s, shares=%d, remote=%s, proxy=%s",
+					c.Bold("profile:"+pm.Name), c.Dim("profile"), c.OnOff(hubOn, "on", "off"), len(ps.Shares), c.OnOff(remoteOn, "on", "off"), c.OnOff(proxyOn, "on", "off")),
 			})
 		}
 	}
