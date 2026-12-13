@@ -3572,13 +3572,16 @@ def spawn_pty(cmd, cwd=None):
     os.close(sfd)
     return p, mfd
 
+ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+
 def read_until(mfd, pattern, buf, timeout=15.0):
     rx = re.compile(pattern)
     end = time.time() + timeout
     while time.time() < end:
-        m = rx.search(buf)
+        clean = ANSI_SGR_RE.sub("", buf)
+        m = rx.search(clean)
         if m:
-            return buf, m
+            return clean, m
         r, _, _ = select.select([mfd], [], [], 0.1)
         if r:
             try:
@@ -4342,13 +4345,16 @@ def spawn_pty(cmd, cwd=None):
     os.close(sfd)
     return p, mfd
 
+ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+
 def read_until(mfd, pattern, buf, timeout=30.0):
     rx = re.compile(pattern)
     end = time.time() + timeout
     while time.time() < end:
-        m = rx.search(buf)
+        clean = ANSI_SGR_RE.sub("", buf)
+        m = rx.search(clean)
         if m:
-            return buf, m
+            return clean, m
         r, _, _ = select.select([mfd], [], [], 0.1)
         if r:
             try:
