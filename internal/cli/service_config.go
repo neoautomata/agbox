@@ -741,7 +741,7 @@ func (a *appRuntime) serviceShow(_ context.Context, opts serviceOpts) error {
 	a.outf("share_hub: %s\n", enabledDisabled(shareHubOn))
 	remoteOn := eff.Remote || (!eff.NoRemote && a.Env.RemoteDefault)
 	a.outf("remote: %s\n", enabledDisabled(remoteOn))
-	proxyOn := eff.Proxy && !eff.NoProxy
+	proxyOn := eff.Proxy || (!eff.NoProxy && a.Env.ProxyDefault && !eff.NoNet && !hasNetNoneOrDenySpec(eff.NetSpecs))
 	a.outf("proxy: %s\n", enabledDisabled(proxyOn))
 	if eff.ProxyPolicy != "" {
 		a.outf("proxy_policy: %s\n", eff.ProxyPolicy)

@@ -1052,10 +1052,11 @@ func (a *appRuntime) printSandboxFeatureStatus(msbSandboxes []msb.SandboxInfo, h
 				scope = "profile=" + meta.Profile
 			}
 			remoteOn := meta.RemoteBridge && !meta.NoRemote
+			proxyOn := meta.ProxyBridge && !meta.NoProxy
 			lines = append(lines, featureLine{
 				key: "0:" + meta.Sandbox,
-				text: fmt.Sprintf("  %s (%s): share_hub=%s, shares=%d, remote=%s",
-					meta.Sandbox, scope, onOff(meta.WorkspaceHub), len(meta.Shares), onOff(remoteOn)),
+				text: fmt.Sprintf("  %s (%s): share_hub=%s, shares=%d, remote=%s, proxy=%s",
+					meta.Sandbox, scope, onOff(meta.WorkspaceHub), len(meta.Shares), onOff(remoteOn), onOff(proxyOn)),
 			})
 		}
 	}
@@ -1069,10 +1070,11 @@ func (a *appRuntime) printSandboxFeatureStatus(msbSandboxes []msb.SandboxInfo, h
 			maskOff := ps.MaskMode == config.MaskOff
 			hubOn := !maskOff && !ps.NoShareHub
 			remoteOn := ps.Remote || (!ps.NoRemote && a.Env.RemoteDefault)
+			proxyOn := ps.Proxy || (!ps.NoProxy && a.Env.ProxyDefault && !ps.NoNet && !hasNetNoneOrDenySpec(ps.NetSpecs))
 			lines = append(lines, featureLine{
 				key: "1:" + pm.Name,
-				text: fmt.Sprintf("  profile:%s (profile): share_hub=%s, shares=%d, remote=%s",
-					pm.Name, onOff(hubOn), len(ps.Shares), onOff(remoteOn)),
+				text: fmt.Sprintf("  profile:%s (profile): share_hub=%s, shares=%d, remote=%s, proxy=%s",
+					pm.Name, onOff(hubOn), len(ps.Shares), onOff(remoteOn), onOff(proxyOn)),
 			})
 		}
 	}

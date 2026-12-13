@@ -469,33 +469,44 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 		wantProxy = false
 	}
 	if wantProxy {
+		allowDisableOnFailure := !explicitProxy && (opts.MaskMode == config.MaskOff || opts.MaskMode == config.MaskAuto)
 		if !dataDirSupportsRemoteBridge(a.Env.DataDir) {
-			return fmt.Errorf("DATA_DIR (%s) contains unsupported characters for the proxy FUSE bridge", a.Env.DataDir)
+			if !allowDisableOnFailure {
+				return fmt.Errorf("DATA_DIR (%s) contains unsupported characters for the proxy FUSE bridge", a.Env.DataDir)
+			}
+			a.warnf("DATA_DIR (%s) contains characters unsupported by the proxy FUSE bridge. Disabling proxy bridge for this run.", a.Env.DataDir)
+		} else if a.StartProxyBridge == nil {
+			if !allowDisableOnFailure {
+				return errors.New("proxy FUSE bridge starter is not configured")
+			}
+			a.warnf("Proxy FUSE bridge starter is nil. Disabling proxy bridge for this run.")
+		} else {
+			var pErr error
+			proxyPolicyPath, pErr = resolveProxyPolicyPath(opts.ProxyPolicy, a.Env.DataDir, opts.AllowRoot || a.Env.AllowRoot)
+			if pErr != nil {
+				return pErr
+			}
+			proxyDir := filepath.Join(runFilterDir, "proxy")
+			proxySock := filepath.Join(runFilterDir, "proxy.sock")
+			if err := config.EnsurePrivateDir(proxyDir); err != nil {
+				return err
+			}
+			netModeLabel := describeProxyNetMode(opts.NoNet, opts.NetSpecs)
+			if _, fErr := a.StartProxyBridge(proxyDir, proxySock, proxyPolicyPath, netModeLabel, !willDetach); fErr != nil {
+				if !allowDisableOnFailure {
+					return fmt.Errorf("proxy FUSE bridge failed for /home/agent/.agbox-proxy (%w). Fix FUSE or pass --no-proxy", fErr)
+				}
+				a.warnf("Proxy FUSE bridge failed (%v). Disabling proxy bridge for this run.", fErr)
+			} else {
+				proxyBridge = true
+				volumes = append(volumes, msb.VolumeSpec{
+					HostPath:  proxyDir,
+					GuestPath: proxybridge.GuestMountPath,
+					ReadOnly:  false,
+					StatVirt:  "off",
+				})
+			}
 		}
-		if a.StartProxyBridge == nil {
-			return errors.New("proxy FUSE bridge starter is not configured")
-		}
-		var pErr error
-		proxyPolicyPath, pErr = resolveProxyPolicyPath(opts.ProxyPolicy, a.Env.DataDir, opts.AllowRoot || a.Env.AllowRoot)
-		if pErr != nil {
-			return pErr
-		}
-		proxyDir := filepath.Join(runFilterDir, "proxy")
-		proxySock := filepath.Join(runFilterDir, "proxy.sock")
-		if err := config.EnsurePrivateDir(proxyDir); err != nil {
-			return err
-		}
-		netModeLabel := describeProxyNetMode(opts.NoNet, opts.NetSpecs)
-		if _, fErr := a.StartProxyBridge(proxyDir, proxySock, proxyPolicyPath, netModeLabel, !willDetach); fErr != nil {
-			return fmt.Errorf("proxy FUSE bridge failed for /home/agent/.agbox-proxy (%w). Fix FUSE or pass --no-proxy", fErr)
-		}
-		proxyBridge = true
-		volumes = append(volumes, msb.VolumeSpec{
-			HostPath:  proxyDir,
-			GuestPath: proxybridge.GuestMountPath,
-			ReadOnly:  false,
-			StatVirt:  "off",
-		})
 	}
 
 	meta.WorkspaceHub = workspaceHub

@@ -8538,9 +8538,9 @@ func TestStatusSandboxFeatures(t *testing.T) {
 	out := stdout.String()
 	for _, want := range []string{
 		"features:",
-		"agbox-pers (persist): share_hub=on, shares=2, remote=on",
-		"agbox-temp-live (temporary): share_hub=on, shares=1, remote=off",
-		"profile:work (profile): share_hub=on, shares=1, remote=on",
+		"agbox-pers (persist): share_hub=on, shares=2, remote=on, proxy=off",
+		"agbox-temp-live (temporary): share_hub=on, shares=1, remote=off, proxy=off",
+		"profile:work (profile): share_hub=on, shares=1, remote=on, proxy=off",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status output missing %q:\n%s", want, out)

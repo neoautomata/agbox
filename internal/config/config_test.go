@@ -64,7 +64,7 @@ func TestFromLookupDefaultsAndOverrides(t *testing.T) {
 	if env.CPUs != DefaultHostCPUs() || env.Memory != DefaultHostMemory() || env.RootDisk != DefaultRootDisk || env.ProfileDisk != DefaultProfileDisk {
 		t.Errorf("unexpected defaults: %+v (want cpus=%s mem=%s)", env, DefaultHostCPUs(), DefaultHostMemory())
 	}
-	if env.MaskVCS != MaskStrict || env.AllowOutsideHome || env.AllowRoot || !env.RemoteDefault {
+	if env.MaskVCS != MaskStrict || env.AllowOutsideHome || env.AllowRoot || !env.RemoteDefault || !env.ProxyDefault {
 		t.Errorf("unexpected security defaults: %+v", env)
 	}
 

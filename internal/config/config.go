@@ -263,10 +263,10 @@ func FromLookupWithHost(homeReal string, getenv func(string) string, hostCPUs in
 func parseProxyDefault(raw string) (bool, error) {
 	v := strings.ToLower(strings.TrimSpace(raw))
 	switch v {
-	case "", "0", "false", "no", "off":
-		return false, nil
-	case "1", "true", "yes", "on":
+	case "", "1", "true", "yes", "on":
 		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
 	default:
 		return false, fmt.Errorf("invalid AGBOX_PROXY %q: expected 1/true/yes/on or 0/false/no/off", raw)
 	}

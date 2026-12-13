@@ -155,7 +155,7 @@ flowchart TD
 
 ### Proxy bridge and unified reviewer
 
-- Enable the proxy bridge with `--proxy`, `--net proxy`, `--proxy-policy`, `--proxy-opt-in`, or `AGBOX_PROXY=1`. `--net proxy` enforces proxy-only egress and conflicts with other `--net` rules and `--no-proxy`.
+- `agbox run` enables the proxy bridge by default (`AGBOX_PROXY=1`) unless you pass `--no-proxy`, `--no-net`, `--net none`, or set `AGBOX_PROXY=0`. It fails closed by denying proxy requests when no policy allows or host reviewer approves. `--net proxy` enforces proxy-only egress and conflicts with other `--net` rules and `--no-proxy`. Under `--no-mask` or `AGBOX_MASK_VCS=auto` without explicit `--proxy`, a failed proxy bridge start warns and disables the proxy.
 - `agbox` mounts the in-memory FUSE proxy bridge at `/home/agent/.agbox-proxy` (`:rw,stat-virt=off`). It runs stateless `agbox-proxy` on `127.0.0.1:18080` and trusts an ephemeral per-sandbox ECDSA CA.
 - `proxy.sock` binds at mode `0600` in a `0700` directory with `SO_PEERCRED` checks. `proxybridge` enforces pre-DNS policy checks, SSRF-safe dialing, and no redirect auto-follow.
 - Policy evaluation follows `deny > ask > allow > session_deny > session_allow > default`. Hot-reload opens files with `O_NOFOLLOW`, checks permissions and owner UID, and fails closed to `DENY-ALL`.

@@ -74,7 +74,7 @@ Modes:
         --no-agent-cache     Skip cached agent binaries from $DATA_DIR/agents
         --remote             Require the remote FUSE bridge at /home/agent/.agbox-remote (default: enabled)
         --no-remote          Disable the remote FUSE bridge at /home/agent/.agbox-remote (not --remote-control)
-        --proxy              Enable the in-VM HTTP/HTTPS proxy (127.0.0.1:18080) on top of configured --net
+        --proxy              Require the in-VM HTTP/HTTPS proxy (127.0.0.1:18080, default: enabled, fails closed)
         --no-proxy           Disable the in-VM HTTP/HTTPS proxy
         --proxy-policy PATH  Use PATH as the host proxy policy or unified policy file
         --proxy-opt-in       Export AGBOX_PROXY_URL and CA trust without setting global HTTP_PROXY/HTTPS_PROXY
@@ -130,7 +130,7 @@ func runUsageText() string {
   --no-agent-cache     Skip cached agent binaries from $DATA_DIR/agents
   --remote             Require the remote FUSE bridge at /home/agent/.agbox-remote (default: enabled)
   --no-remote          Disable the remote FUSE bridge at /home/agent/.agbox-remote (not --remote-control)
-  --proxy              Enable the in-VM HTTP/HTTPS proxy (127.0.0.1:18080) on top of configured --net
+  --proxy              Require the in-VM HTTP/HTTPS proxy (127.0.0.1:18080, default: enabled, fails closed)
   --no-proxy           Disable the in-VM HTTP/HTTPS proxy
   --proxy-policy PATH  Use PATH as the host proxy policy or unified policy file
   --proxy-opt-in       Export AGBOX_PROXY_URL and CA trust without setting global HTTP_PROXY/HTTPS_PROXY
