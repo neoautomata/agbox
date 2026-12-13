@@ -13,6 +13,7 @@ import (
 	"agbox/internal/msb"
 	"agbox/internal/proxypolicy"
 	"agbox/internal/service"
+	"agbox/internal/vcsfuse"
 )
 
 func TestProxyPolicyCLISubcommands(t *testing.T) {
@@ -362,6 +363,9 @@ func TestRunProxyDefaultAndNoNetInteraction(t *testing.T) {
 			GetEGID:  func() int { return 1000 },
 			CheckKVM: func() error { return nil },
 			PID:      4242,
+			StartHub: func(string, string, string, []vcsfuse.HubShareConfig, bool) (int, error) {
+				return 9998, nil
+			},
 			StartProxyBridge: func(mntDir, sockPath, policyPath, netMode string, dwp bool) (int, error) {
 				proxyStarted = true
 				dieWithParent = dwp

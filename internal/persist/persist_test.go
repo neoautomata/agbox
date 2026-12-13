@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"agbox/internal/config"
 	"agbox/internal/msb"
 )
 
@@ -652,6 +653,37 @@ func TestProfileLockMetadataAndSessionIDValidation(t *testing.T) {
 	}
 	if err := os.Remove(symProfDir); err != nil {
 		t.Fatal(err)
+	}
+
+	// ProfileSettings round-trip through SaveProfileMeta and LoadProfileMeta.
+	withSettings := ProfileMeta{
+		Name: "cfgprof",
+		Size: "10G",
+		Settings: &ProfileSettings{
+			CPUs:       "8",
+			Memory:     "16G",
+			Shares:     []string{"/home/alice/proj:rw,mask,as=proj"},
+			ShareHub:   true,
+			Remote:     true,
+			Proxy:      true,
+			NoAuth:     false,
+			NoRules:    true,
+			DefaultVCS: config.VCSMask,
+			MaskMode:   config.MaskStrict,
+		},
+	}
+	if err := SaveProfileMeta(dataDir, withSettings); err != nil {
+		t.Fatalf("SaveProfileMeta(withSettings): %v", err)
+	}
+	loaded, err := LoadProfileMeta(dataDir, "cfgprof")
+	if err != nil {
+		t.Fatalf("LoadProfileMeta(cfgprof): %v", err)
+	}
+	if loaded.Settings == nil || loaded.Settings.CPUs != "8" || loaded.Settings.Memory != "16G" || len(loaded.Settings.Shares) != 1 || !loaded.Settings.Remote || !loaded.Settings.NoRules {
+		t.Fatalf("LoadProfileMeta settings mismatch: %+v", loaded.Settings)
+	}
+	if _, err := LoadProfileMeta(dataDir, "nonexistent"); !os.IsNotExist(err) {
+		t.Fatalf("expected os.ErrNotExist for nonexistent profile, got %v", err)
 	}
 
 	if err := RemoveProfileDir(dataDir, "alpha"); err != nil {

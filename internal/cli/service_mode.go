@@ -15,6 +15,7 @@ import (
 	"agbox/internal/config"
 	"agbox/internal/mounttab"
 	"agbox/internal/msb"
+	"agbox/internal/persist"
 	"agbox/internal/service"
 )
 
@@ -31,6 +32,7 @@ type serviceOpts struct {
 	EnvFile   string
 	LingerCmd string
 	RunArgs   []string
+	Set       *serviceSetOpts
 }
 
 func parseServiceArgs(args []string) (serviceOpts, error) {
@@ -77,6 +79,14 @@ func parseServiceArgs(args []string) (serviceOpts, error) {
 	case "add", "create":
 		opts.Action = "add"
 		return parseServiceAddArgs(opts, tail)
+
+	case "show", "inspect":
+		opts.Action = "show"
+		return parseServiceShowArgs(opts, tail)
+
+	case "set":
+		opts.Action = "set"
+		return parseServiceSetArgs(opts, tail)
 
 	case "enable":
 		opts.Action = "enable"
@@ -262,7 +272,7 @@ func parseServiceArgs(args []string) (serviceOpts, error) {
 		return serviceOpts{}, errors.New("usage: agbox service linger [status|enable]")
 
 	default:
-		return serviceOpts{}, fmt.Errorf("unknown service action %q (expected: list, add, enable, disable, start, stop, restart, logs, rm, linger)", action)
+		return serviceOpts{}, fmt.Errorf("unknown service action %q (expected: list, show, set, add, enable, disable, start, stop, restart, logs, rm, linger)", action)
 	}
 }
 
@@ -489,6 +499,10 @@ func (a *appRuntime) serviceMode(ctx context.Context, args []string) error {
 	switch opts.Action {
 	case "list":
 		return a.serviceList(ctx)
+	case "show":
+		return a.serviceShow(ctx, opts)
+	case "set":
+		return a.serviceSet(ctx, opts)
 	case "add":
 		return a.serviceAdd(ctx, opts)
 	case "enable":
@@ -619,6 +633,7 @@ func (a *appRuntime) serviceAdd(ctx context.Context, opts serviceOpts) error {
 		Persist:      runOpts.Persist,
 		Profile:      runOpts.Profile,
 		ShareHub:     runOpts.ShareHub,
+		NoShareHub:   runOpts.NoShareHub,
 		ReadOnly:     runOpts.ReadOnly,
 		LockAccess:   false,
 		DefaultVCS:   runOpts.DefaultVCS,
@@ -648,6 +663,14 @@ func (a *appRuntime) serviceAdd(ctx context.Context, opts serviceOpts) error {
 	}
 	if err := service.SaveSpec(a.Env.DataDir, spec); err != nil {
 		return err
+	}
+	if spec.Profile != "" {
+		if pm, pErr := persist.LoadProfileMeta(a.Env.DataDir, spec.Profile); pErr == nil && pm.Settings == nil {
+			pm.Settings = profileSettingsFromSpec(spec)
+			if sErr := persist.SaveProfileMeta(a.Env.DataDir, pm); sErr != nil {
+				a.warnf("Could not save initial settings to profile %q: %v", spec.Profile, sErr)
+			}
+		}
 	}
 	ctl := a.serviceController()
 	if rErr := ctl.DaemonReload(ctx); rErr != nil {
@@ -959,6 +982,16 @@ func (a *appRuntime) serviceRun(ctx context.Context, args []string) error {
 	spec, err := service.LoadSpec(a.Env.DataDir, name)
 	if err != nil {
 		return fmt.Errorf("load service %q: %w", name, err)
+	}
+	if spec.Profile != "" {
+		pm, pErr := persist.LoadProfileMeta(a.Env.DataDir, spec.Profile)
+		if pErr != nil {
+			if !os.IsNotExist(pErr) {
+				return fmt.Errorf("load profile %q: %w", spec.Profile, pErr)
+			}
+		} else if pm.Settings != nil {
+			spec = applyProfileSettingsToSpec(spec, pm.Settings)
+		}
 	}
 
 	// Overlay optional mode 0600 env file into a.Getenv without mutating global process environment.
@@ -1345,6 +1378,7 @@ func runOptsFromSpec(spec service.Spec, allowRoot bool) runOpts {
 		Agent:         spec.Agent,
 		ShareSpecs:    spec.Shares,
 		ShareHub:      spec.ShareHub,
+		NoShareHub:    spec.NoShareHub,
 		AllowRoot:     allowRoot,
 		ReadOnly:      spec.ReadOnly,
 		LockAccess:    spec.LockAccess,

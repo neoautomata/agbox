@@ -51,6 +51,7 @@ type Spec struct {
 	Persist      bool             `json:"persist,omitempty"`
 	Profile      string           `json:"profile,omitempty"`
 	ShareHub     bool             `json:"share_hub,omitempty"`
+	NoShareHub   bool             `json:"no_share_hub,omitempty"`
 	ReadOnly     bool             `json:"read_only,omitempty"`
 	LockAccess   bool             `json:"lock_access,omitempty"`
 	DefaultVCS   config.VCSPolicy `json:"default_vcs,omitempty"`
@@ -202,6 +203,12 @@ func validateSpec(spec Spec) error {
 	}
 	if spec.MaskMode == config.MaskOff && spec.ShareHub {
 		return fmt.Errorf("service %q cannot combine mask_mode=off with share_hub", spec.Name)
+	}
+	if spec.ShareHub && spec.NoShareHub {
+		return fmt.Errorf("service %q cannot combine share_hub and no_share_hub", spec.Name)
+	}
+	if spec.NoShareHub && spec.MaskMode != config.MaskOff && len(spec.Shares) > 0 {
+		return fmt.Errorf("service %q cannot combine no_share_hub with shares unless mask_mode is off", spec.Name)
 	}
 	if spec.Persist && spec.Profile != "" {
 		return fmt.Errorf("service %q cannot combine persist with profile %q", spec.Name, spec.Profile)

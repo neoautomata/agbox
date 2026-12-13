@@ -1804,3 +1804,27 @@ func TestBuildNetArgsScopedGroupRulesKeepMetadataBlocked(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildCategoriesScriptParallelBuildEnv(t *testing.T) {
+	cats, err := ResolveCategories([]string{"all"})
+	if err != nil {
+		t.Fatalf("ResolveCategories(all): %v", err)
+	}
+	script := BuildCategoriesScript(cats)
+	for _, want := range []string{
+		`export AGBOX_NPROC="$(nproc 2>/dev/null || echo 4)"`,
+		`export MAKEFLAGS="-j${AGBOX_NPROC}"`,
+		`export CMAKE_BUILD_PARALLEL_LEVEL="${AGBOX_NPROC}"`,
+		`export CARGO_BUILD_JOBS="${AGBOX_NPROC}"`,
+		`export GOMAXPROCS="${AGBOX_NPROC}"`,
+		`export SCONSFLAGS="-j${AGBOX_NPROC}"`,
+		`export GOMAXPROCS="$(nproc 2>/dev/null || echo 4)"`,
+		`cargo install -j "${CARGO_BUILD_JOBS}" cargo-audit cargo-llvm-cov`,
+		`cargo install -j "${CARGO_BUILD_JOBS}" espflash cargo-espflash ldproxy`,
+		`export SCONSFLAGS="-j${_nproc}"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("BuildCategoriesScript(all) missing %q", want)
+		}
+	}
+}

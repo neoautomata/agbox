@@ -8,33 +8,33 @@ This file defines the architecture, the Safe-by-Default security rules, the upst
 
 ### Repository map
 
-| Path | Responsibility |
-|---|---|
-| `cmd/agbox` | Entrypoint. Routes `agbox-remote` (`__guest-remote`) to `remoteclient` and `agbox-proxy` (`__guest-proxy`) to `proxyclient`. Routes `__filter` (`-bridge` to `remotebridge`, `-proxy` to `proxybridge`, else `vcsfuse`) and other commands to `cli.Main`. |
-| `internal/complete` | Pure shell completion engine and bash completion script generator. |
-| `internal/config` | Environment parsing, private state directories (`0700`, `0600`), snapshot numbers, and `run.meta` files. |
-| `internal/pathsec` | Path canonicalization, `$HOME` containment, blocklists, share modifiers, alias checks, and disjointness checks. |
-| `internal/vcsfuse` | Loopback FUSE filter and the `/workspace` Workspace Hub. It owns `openat2` confinement, VCS and hook protection, guest `1000:1000` ownership mapping, descriptor revocation, and the `ws.sock` control server. |
-| `internal/mounttab` | `/proc/self/mountinfo` parsing, `/proc/<pid>/cmdline` checks before signals, and mount-verified directory cleanup. |
-| `internal/msb` | `msb` argument builders, default-deny network rules, volume helpers, guest scripts, categories, and the `Runner` interface. |
-| `internal/persist` | Credential capture, the agent cache, skills, rules, and `flock`-guarded profile volumes. |
-| `internal/remoteproto` | Wire framing, duration and byte-size parsers, ephemeral Ed25519 TLS 1.3 mTLS, Vaudenay 3-move commit-reveal 60-bit SAS pairing, output sanitizer, and baseline secret redactor. |
-| `internal/remotepolicy` | Strict JSON policy engine (`deny > ask > allow > session > default`), anchored regex patterns, interpreter guardrails, CWD scoping, and fail-closed `O_NOFOLLOW` hot-reloader. |
-| `internal/remotebridge` | In-memory FUSE virtual bridge (`/home/agent/.agbox-remote`) serving pinned static ELF `bin/agbox-remote`, `INSTRUCTIONS.md`, bounded slots, and `SO_PEERCRED`-checked `remote.sock`. |
-| `internal/remoteclient` | In-VM `agbox-remote` CLI client with opt-in stdin caps, adaptive `done/` polling, close-before-unlink, and uniform deny exit `126`. |
-| `internal/remotedaemon` | Remote target daemon (`agbox remote serve`) with TLS 1.3 mTLS, `allow-from` CIDR checks, `PR_SET_NO_NEW_PRIVS`, `Setsid`, `openat2`-pinned `cwd`, and sanitized `PATH`. |
-| `internal/remotebroker` | Unified host reviewer (`agbox review` and `agbox remote connect`) for commands and HTTP/HTTPS proxy requests. Handles two-phase review, streaming control, hardened editing, session rules, and redacted JSONL audit logging. |
-| `internal/proxypolicy` | Strict JSON HTTP/HTTPS proxy policy engine (`deny > ask > allow > session_deny > session_allow > default`), path canonicalization, SSRF IP classification, `O_NOFOLLOW` fail-closed hot-reloader, and safe literal rule persistence. |
-| `internal/proxybridge` | In-memory FUSE proxy bridge (`/home/agent/.agbox-proxy`), multiplexed binary streams, ephemeral per-sandbox ECDSA CA, HTTP/1.1 MITM and SNI-checked passthrough proxy, pre-DNS policy checks, SSRF-safe dialer, and `SO_PEERCRED`-checked `proxy.sock`. |
-| `internal/proxyclient` | Stateless guest-side TCP-to-FUSE forwarder (`agbox-proxy` on `127.0.0.1:18080`). |
-| `internal/service` | Template unit (`agbox@.service`) for `systemd --user`, mode `0600` specs, env-file parsing, and `Controller` interface. |
-| `internal/cli` | Argument parsers, mode dispatch, and orchestration. `cli.Main` is the only export. Files: `cli.go`, `parse.go`, `usage.go`, `base.go`, `run.go`, `lifecycle.go`, `persist_modes.go`, `share_mode.go`, `service_mode.go`, `remote_mode.go`, `proxy_mode.go`, `update_mode.go`, `completion_mode.go`. |
-| `install.sh` | Idempotent prerequisite check, static build, and atomic install (`--remote-only` skips KVM, FUSE, and `msb` checks). |
-| `AGBOX_ENV_RULES.md` | Default guest rules. `install.sh` and `agbox setup` install them into `$DATA_DIR/rules`. |
-| `test.sh` | End-to-end verification harness. |
-| `README.md` | Overview, quick start, and security summary. |
-| `USER_GUIDE.md` | User workflows, categories, CLI reference, and environment variables. |
-| `AGENTS.md` | Onboarding, security rules, `msb` contracts, `test.sh` rules, and the verification checklist. |
+| Path                    | Responsibility                                                                                                                                                                                                                                                                                      |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cmd/agbox`             | Entrypoint. Routes `agbox-remote` (`__guest-remote`) to `remoteclient` and `agbox-proxy` (`__guest-proxy`) to `proxyclient`. Routes `__filter` (`-bridge` to `remotebridge`, `-proxy` to `proxybridge`, else `vcsfuse`) and other commands to `cli.Main`.                                           |
+| `internal/complete`     | Pure shell completion engine and bash completion script generator.                                                                                                                                                                                                                                  |
+| `internal/config`       | Environment parsing, private state directories (`0700`, `0600`), snapshot numbers, and `run.meta` files.                                                                                                                                                                                            |
+| `internal/pathsec`      | Path canonicalization, `$HOME` containment, blocklists, share modifiers, alias checks, and disjointness checks.                                                                                                                                                                                     |
+| `internal/vcsfuse`      | Loopback FUSE filter and the `/workspace` Workspace Hub. It owns `openat2` confinement, VCS and hook protection, guest `1000:1000` ownership mapping, descriptor revocation, and the `ws.sock` control server.                                                                                      |
+| `internal/mounttab`     | `/proc/self/mountinfo` parsing, `/proc/<pid>/cmdline` checks before signals, and mount-verified directory cleanup.                                                                                                                                                                                  |
+| `internal/msb`          | `msb` argument builders, default-deny network rules, volume helpers, guest scripts, categories, and the `Runner` interface.                                                                                                                                                                         |
+| `internal/persist`      | Credential capture, the agent cache, skills, rules, and `flock`-guarded profile volumes.                                                                                                                                                                                                            |
+| `internal/remoteproto`  | Wire framing, duration and byte-size parsers, ephemeral Ed25519 TLS 1.3 mTLS, Vaudenay 3-move commit-reveal 60-bit SAS pairing, output sanitizer, and baseline secret redactor.                                                                                                                     |
+| `internal/remotepolicy` | Strict JSON policy engine (`deny > ask > allow > session > default`), anchored regex patterns, interpreter guardrails, CWD scoping, and fail-closed `O_NOFOLLOW` hot-reloader.                                                                                                                      |
+| `internal/remotebridge` | In-memory FUSE virtual bridge (`/home/agent/.agbox-remote`) serving pinned static ELF `bin/agbox-remote`, `INSTRUCTIONS.md`, bounded slots, and `SO_PEERCRED`-checked `remote.sock`.                                                                                                                |
+| `internal/remoteclient` | In-VM `agbox-remote` CLI client with opt-in stdin caps, adaptive `done/` polling, close-before-unlink, and uniform deny exit `126`.                                                                                                                                                                 |
+| `internal/remotedaemon` | Remote target daemon (`agbox remote serve`) with TLS 1.3 mTLS, `allow-from` CIDR checks, `PR_SET_NO_NEW_PRIVS`, `Setsid`, `openat2`-pinned `cwd`, and sanitized `PATH`.                                                                                                                             |
+| `internal/remotebroker` | Unified host reviewer (`agbox review` and `agbox remote connect`) for commands and HTTP/HTTPS proxy requests. Handles two-phase review, streaming control, hardened editing, session rules, and redacted JSONL audit logging.                                                                       |
+| `internal/proxypolicy`  | Strict JSON HTTP/HTTPS proxy policy engine (`deny > ask > allow > session_deny > session_allow > default`), path canonicalization, SSRF IP classification, `O_NOFOLLOW` fail-closed hot-reloader, and safe literal rule persistence.                                                                |
+| `internal/proxybridge`  | In-memory FUSE proxy bridge (`/home/agent/.agbox-proxy`), multiplexed binary streams, ephemeral per-sandbox ECDSA CA, HTTP/1.1 MITM and SNI-checked passthrough proxy, pre-DNS policy checks, SSRF-safe dialer, and `SO_PEERCRED`-checked `proxy.sock`.                                             |
+| `internal/proxyclient`  | Stateless guest-side TCP-to-FUSE forwarder (`agbox-proxy` on `127.0.0.1:18080`).                                                                                                                                                                                                                    |
+| `internal/service`      | Template unit (`agbox@.service`) for `systemd --user`, mode `0600` specs, env-file parsing, and `Controller` interface.                                                                                                                                                                             |
+| `internal/cli`          | Argument parsers, mode dispatch, and orchestration. `cli.Main` is the only export. Files: `cli.go`, `parse.go`, `usage.go`, `base.go`, `run.go`, `lifecycle.go`, `persist_modes.go`, `share_mode.go`, `service_mode.go`, `remote_mode.go`, `proxy_mode.go`, `update_mode.go`, `completion_mode.go`. |
+| `install.sh`            | Idempotent prerequisite check, static build, and atomic install (`--remote-only` skips KVM, FUSE, and `msb` checks).                                                                                                                                                                                |
+| `AGBOX_ENV_RULES.md`    | Default guest rules. `install.sh` and `agbox setup` install them into `$DATA_DIR/rules`.                                                                                                                                                                                                            |
+| `test.sh`               | End-to-end verification harness.                                                                                                                                                                                                                                                                    |
+| `README.md`             | Overview, quick start, and security summary.                                                                                                                                                                                                                                                        |
+| `USER_GUIDE.md`         | User workflows, categories, CLI reference, and environment variables.                                                                                                                                                                                                                               |
+| `AGENTS.md`             | Onboarding, security rules, `msb` contracts, `test.sh` rules, and the verification checklist.                                                                                                                                                                                                       |
 
 Write pure functions for parsing, validation, and command construction. Inject side effects through interfaces and function fields. For example, `msb.Runner`, `mounttab.Controller`, `service.Controller`, and the `StartFilter`, `StartHub`, `StartRemoteBridge`, and `StartProxyBridge` fields of the `cli` runtime. Tests then run without root and without `/dev/kvm`.
 
@@ -83,7 +83,7 @@ flowchart TD
     G --> H
 ```
 
-- Mount zero host workspace paths and start zero Workspace Hub (`vcsfuse`) daemons when `agbox run` gets no path and no `--share-hub`. Flags `--no-remote` and `AGBOX_REMOTE=0` control the in-memory remote bridge separately.
+- Mount an empty `/workspace` Workspace Hub (`vcsfuse`) by default when `agbox run` runs with VCS masking active and no `--no-share-hub`. Flags `--no-remote` and `AGBOX_REMOTE=0` control the in-memory remote bridge separately.
 - Reject conflicting flags and modifiers with an error. Examples: `--ro` with `--rw`, `:ro,rw`, `:mask,vcs`, `:ro,vcs-hooks`, and `:vcs` on a single-file share. Never resolve a conflict silently.
 - Run `pathsec.ValidateShare` on every share in `run`, `resume`, and `share add`:
   - Resolve symlinks. Reject missing paths, dangling symlinks, and control characters.
@@ -204,17 +204,17 @@ Every `test.sh` edit and every new user-visible feature must follow these rules.
 
 ### Modes and options
 
-| Flag | Coverage |
-|---|---|
-| none | Quick non-disruptive suite: `01` to `08b`, `09` to `11`, `20` to `24`, and `99`. |
-| `--full` (alias `--long`) | Adds `30` to `34` and the isolated lifecycle check `40`. |
-| `--disruptive` | Clean-slate host suite. Rejects `--skip-vm`. Backs up `ORIG_INSTALL_BIN` and the live bash completion file. Runs `remove --yes`, `./install.sh`, `create-base`, and `edit-base` (`10` to `12`). Then runs `20` to `24` and `99`. |
-| `--full --disruptive` | Runs both suites. Check `40` does not run, because `10` to `12` cover it. |
-| `--skip-vm` | Runs `01` to `08b` only. Needs no `/dev/kvm` and no `msb`. |
-| `--filter <text>` | Runs checks whose ID or description contains `<text>`, plus required setup checks. |
-| `--log-dir <dir>` | Writes logs to `<dir>`. The default is a new `mktemp` directory under `/tmp`. |
-| `-v`, `--verbose` | Also streams check output to stdout. |
-| `--allow-root` | Passes `--allow-root` to `./install.sh` and `agbox` when `euid == 0`. |
+| Flag                      | Coverage                                                                                                                                                                                                                         |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| none                      | Quick non-disruptive suite: `01` to `08b`, `09` to `11`, `20` to `24`, and `99`.                                                                                                                                                 |
+| `--full` (alias `--long`) | Adds `30` to `34` and the isolated lifecycle check `40`.                                                                                                                                                                         |
+| `--disruptive`            | Clean-slate host suite. Rejects `--skip-vm`. Backs up `ORIG_INSTALL_BIN` and the live bash completion file. Runs `remove --yes`, `./install.sh`, `create-base`, and `edit-base` (`10` to `12`). Then runs `20` to `24` and `99`. |
+| `--full --disruptive`     | Runs both suites. Check `40` does not run, because `10` to `12` cover it.                                                                                                                                                        |
+| `--skip-vm`               | Runs `01` to `08b` only. Needs no `/dev/kvm` and no `msb`.                                                                                                                                                                       |
+| `--filter <text>`         | Runs checks whose ID or description contains `<text>`, plus required setup checks.                                                                                                                                               |
+| `--log-dir <dir>`         | Writes logs to `<dir>`. The default is a new `mktemp` directory under `/tmp`.                                                                                                                                                    |
+| `-v`, `--verbose`         | Also streams check output to stdout.                                                                                                                                                                                             |
+| `--allow-root`            | Passes `--allow-root` to `./install.sh` and `agbox` when `euid == 0`.                                                                                                                                                            |
 
 ### Automation and diagnostics
 
@@ -226,19 +226,19 @@ Every `test.sh` edit and every new user-visible feature must follow these rules.
 
 ### Check layout
 
-| Checks | Coverage |
-|---|---|
-| `01` | Static style: `bash -n`, `gofmt`, semicolons in Go comments, error strings, and Markdown prose, and `mdformat --check`. |
-| `02` to `04` | `go vet`, `go test -race`, and binary builds. |
-| `05` | `--help` output for 20 modes plus `remote` and `proxy policy` subcommands, `version`, and `--version`. Also checks `install.sh --help`, category listing, bash completion, and flag rejection. |
-| `06` | Offline security checks cover share conflicts, empty paths, guest alias escapes, and hardlinked single files. They check `share set`/`rm` errors, `--share-hub` with `--no-mask`, `run --name run-123`, and `run -d --probe`. They also check `--net` conflicts, `service` env-file and network rules, `install.sh` symlink rejection, and tamper checks. |
-| `07` | Fake-`msb` error checks. Each non-zero `msb` exit shows diagnostics for `stop`, `profile`, and `remove`. |
-| `08` | Live Workspace Hub: VCS masking, `:ro`, single-file slots, `:vcs` config protection, rename escapes, hook downgrade, `rw` to `ro`, and `rm` with or without `force`. |
-| `08b` | Live remote bridge loopback: static ELF `execve`, PTY-paired TLS 1.3 and SAS match, policy allow/deny/ask, baseline redaction, `--allow-cwd`, `--stdin-file`, `agbox status`, and fail-closed hot-reload. |
-| `09` to `12` | KVM and `msb` preflight, then an isolated base bootstrap or the disruptive clean-slate steps. |
-| `20` to `24` | Core sandbox checks: shares, secrets, global rules mounts, persistence, profiles, dynamic shares with `--rw --vcs-hooks` downgrade, suspend, resume, `--serve --probe`, and in-VM remote bridge (`24`). |
-| `30` to `34`, `40` | Extended checks: firewall, descriptor revocation (including VCS descriptors on `share set --mask-vcs`), profile lock, password `--serve`, live `update`, and the isolated lifecycle. |
-| `99` | Host state check (`verify-host-unchanged` or `verify-disruptive-cleanup`). |
+| Checks             | Coverage                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `01`               | Static style: `bash -n`, `gofmt`, semicolons in Go comments, error strings, and Markdown prose, and `mdformat --check`.                                                                                                                                                                                                                                   |
+| `02` to `04`       | `go vet`, `go test -race`, and binary builds.                                                                                                                                                                                                                                                                                                             |
+| `05`               | `--help` output for 20 modes plus `remote` and `proxy policy` subcommands, `version`, and `--version`. Also checks `install.sh --help`, category listing, bash completion, and flag rejection.                                                                                                                                                            |
+| `06`               | Offline security checks cover share conflicts, empty paths, guest alias escapes, and hardlinked single files. They check `share set`/`rm` errors, `--share-hub` with `--no-mask`, `run --name run-123`, and `run -d --probe`. They also check `--net` conflicts, `service` env-file and network rules, `install.sh` symlink rejection, and tamper checks. |
+| `07`               | Fake-`msb` error checks. Each non-zero `msb` exit shows diagnostics for `stop`, `profile`, and `remove`.                                                                                                                                                                                                                                                  |
+| `08`               | Live Workspace Hub: VCS masking, `:ro`, single-file slots, `:vcs` config protection, rename escapes, hook downgrade, `rw` to `ro`, and `rm` with or without `force`.                                                                                                                                                                                      |
+| `08b`              | Live remote bridge loopback: static ELF `execve`, PTY-paired TLS 1.3 and SAS match, policy allow/deny/ask, baseline redaction, `--allow-cwd`, `--stdin-file`, `agbox status`, and fail-closed hot-reload.                                                                                                                                                 |
+| `09` to `12`       | KVM and `msb` preflight, then an isolated base bootstrap or the disruptive clean-slate steps.                                                                                                                                                                                                                                                             |
+| `20` to `24`       | Core sandbox checks: shares, secrets, global rules mounts, persistence, profiles, dynamic shares with `--rw --vcs-hooks` downgrade, suspend, resume, `--serve --probe`, and in-VM remote bridge (`24`).                                                                                                                                                   |
+| `30` to `34`, `40` | Extended checks: firewall, descriptor revocation (including VCS descriptors on `share set --mask-vcs`), profile lock, password `--serve`, live `update`, and the isolated lifecycle.                                                                                                                                                                      |
+| `99`               | Host state check (`verify-host-unchanged` or `verify-disruptive-cleanup`).                                                                                                                                                                                                                                                                                |
 
 ## 5. Code and documentation style
 

@@ -94,7 +94,7 @@ var (
 		"--no-auth", "--no-skills", "--no-rules", "--no-agent-cache",
 		"--remote", "--no-remote",
 		"--proxy", "--no-proxy", "--proxy-policy", "--proxy-opt-in",
-		"--allow-root", "--share", "--share-hub",
+		"--allow-root", "--share", "--share-hub", "--no-share-hub",
 		"--ro", "--rw", "--mask-vcs", "--vcs", "--vcs-hooks", "--no-mask",
 		"--serve", "--port", "--probe", "--remote-control", "-d", "--detach",
 		"--cmd", "--no-net", "--net", "--net-rule", "--cpus", "--memory",
@@ -499,7 +499,7 @@ func completeShare(prev []string, cur string, p Providers) Result {
 			return filterResult(callSandboxes(p.Sandboxes, SandboxAll), cur, DirectiveNoFiles)
 		}
 		if len(pos) == 2 {
-			return completeShareSpec("", cur)
+			return completeShareSpec("", cur, extractShareFlagContext(prev))
 		}
 		return Result{Directive: DirectiveNoFiles}
 	case "set", "rm", "remove":
@@ -529,7 +529,7 @@ func completeService(prev []string, cur string, p Providers) Result {
 		if strings.HasPrefix(cur, "-") {
 			return filterResult(basicFlags, cur, DirectiveNoFiles)
 		}
-		return filterResult([]string{"list", "add", "enable", "disable", "start", "stop", "restart", "logs", "rm", "linger"}, cur, DirectiveNoFiles)
+		return filterResult([]string{"list", "show", "set", "add", "enable", "disable", "start", "stop", "restart", "logs", "rm", "linger"}, cur, DirectiveNoFiles)
 	}
 
 	action := prev[actionIdx]
@@ -538,6 +538,16 @@ func completeService(prev []string, cur string, p Providers) Result {
 	switch action {
 	case "add", "create":
 		return completeServiceAdd(tail, cur, p)
+	case "show", "inspect":
+		if strings.HasPrefix(cur, "-") {
+			return filterResult(basicFlags, cur, DirectiveNoFiles)
+		}
+		if countPositionals(tail, nil) == 0 {
+			return filterResult(callStringSlice(p.Services), cur, DirectiveNoFiles)
+		}
+		return Result{Directive: DirectiveNoFiles}
+	case "set":
+		return completeServiceSet(tail, cur, p)
 	case "list", "status":
 		if strings.HasPrefix(cur, "-") {
 			return filterResult(basicFlags, cur, DirectiveNoFiles)
@@ -603,6 +613,69 @@ func completeService(prev []string, cur string, p Providers) Result {
 	}
 }
 
+func completeServiceSet(tail []string, cur string, p Providers) Result {
+	setFlags := []string{
+		"--cpus", "--memory",
+		"--add-share", "--set-share", "--rm-share", "--clear-shares",
+		"--remote", "--no-remote",
+		"--share-hub", "--no-share-hub",
+		"--proxy", "--no-proxy", "--proxy-policy", "--clear-proxy-policy", "--proxy-opt-in", "--no-proxy-opt-in",
+		"--no-net", "--net", "--net-rule", "--clear-net",
+		"--ro", "--rw", "--mask-vcs", "--vcs", "--vcs-hooks", "--no-mask",
+		"--port", "--cmd", "--agent",
+		"--env-file", "--clear-env-file",
+		"--auth", "--no-auth", "--skills", "--no-skills", "--rules", "--no-rules", "--agent-cache", "--no-agent-cache",
+		"--restart", "--allow-root", "-h", "--help",
+	}
+	valFlags := map[string]bool{
+		"--cpus":         true,
+		"--memory":       true,
+		"--add-share":    true,
+		"--set-share":    true,
+		"--rm-share":     true,
+		"--proxy-policy": true,
+		"--net":          true,
+		"--net-rule":     true,
+		"--port":         true,
+		"--cmd":          true,
+		"--agent":        true,
+		"--env-file":     true,
+	}
+	shareCtx := extractShareFlagContext(tail)
+	if flag, ok := pendingFlagValue(tail, valFlags); ok {
+		return completeServiceSetFlagValue("", flag, cur, shareCtx, p)
+	}
+	if flag, val, ok := splitEqualsFlag(cur); ok && valFlags[flag] {
+		return completeServiceSetFlagValue(flag+"=", flag, val, shareCtx, p)
+	}
+	if strings.HasPrefix(cur, "-") {
+		return filterResult(setFlags, cur, DirectiveNoFiles)
+	}
+	if countPositionals(tail, valFlags) == 0 {
+		return filterResult(callStringSlice(p.Services), cur, DirectiveNoFiles)
+	}
+	return Result{Directive: DirectiveNoFiles}
+}
+
+func completeServiceSetFlagValue(prefix, flag, cur string, shareCtx shareFlagContext, p Providers) Result {
+	switch flag {
+	case "--cpus":
+		return filterPrefixedResult(prefix, append([]string{"default"}, cpuSuggestions...), cur, DirectiveNoFiles)
+	case "--memory":
+		return filterPrefixedResult(prefix, append([]string{"default"}, memSuggestions...), cur, DirectiveNoFiles)
+	case "--add-share", "--set-share":
+		return completeShareSpec(prefix, cur, shareCtx)
+	case "--net":
+		return filterPrefixedResult(prefix, netProfiles, cur, DirectiveNoFiles)
+	case "--agent":
+		return filterPrefixedResult(prefix, []string{"opencode", "antigravity"}, cur, DirectiveNoFiles)
+	case "--proxy-policy", "--env-file":
+		return Result{Directive: DirectiveFile}
+	default:
+		return Result{Directive: DirectiveNoFiles}
+	}
+}
+
 func completeServiceAdd(tail []string, cur string, p Providers) Result {
 	preNameFlags := []string{
 		"--force", "--env-file", "--enable", "--now", "--no-linger",
@@ -613,7 +686,7 @@ func completeServiceAdd(tail []string, cur string, p Providers) Result {
 		"--persist", "--profile", "--no-auth", "--no-skills", "--no-rules", "--no-agent-cache",
 		"--remote", "--no-remote",
 		"--proxy", "--no-proxy", "--proxy-policy", "--proxy-opt-in",
-		"--allow-root", "--share", "--share-hub", "--ro", "--rw",
+		"--allow-root", "--share", "--share-hub", "--no-share-hub", "--ro", "--rw",
 		"--mask-vcs", "--vcs", "--vcs-hooks", "--no-mask",
 		"--serve", "--port", "--remote-control", "--cmd",
 		"--no-net", "--net", "--net-rule", "--cpus", "--memory",
@@ -693,18 +766,19 @@ func completeServiceAdd(tail []string, cur string, p Providers) Result {
 		sawPath = true
 	}
 
+	shareCtx := extractShareFlagContext(postTail)
 	if pendingFlag != "" {
 		if pendingFlag == "--env-file" {
 			return Result{Directive: DirectiveFile}
 		}
-		return completeRunFlagValue("", pendingFlag, cur, p)
+		return completeRunFlagValue("", pendingFlag, cur, shareCtx, p)
 	}
 	if !afterDoubleDash && !sawPath {
 		if flag, val, ok := splitEqualsFlag(cur); ok && postNameValFlags[flag] {
 			if flag == "--env-file" {
 				return Result{Directive: DirectiveFile}
 			}
-			return completeRunFlagValue(flag+"=", flag, val, p)
+			return completeRunFlagValue(flag+"=", flag, val, shareCtx, p)
 		}
 		if strings.HasPrefix(cur, "-") {
 			return filterResult(postNameFlags, cur, DirectiveNoFiles)
@@ -712,7 +786,7 @@ func completeServiceAdd(tail []string, cur string, p Providers) Result {
 	}
 
 	if strings.Contains(cur, ":") {
-		return completeShareSpec("", cur)
+		return completeShareSpec("", cur, shareCtx)
 	}
 
 	if !afterDoubleDash && !sawAgent && !sawPath {
@@ -1071,12 +1145,13 @@ func completeRun(prev []string, cur string, p Providers) Result {
 		sawPath = true
 	}
 
+	shareCtx := extractShareFlagContext(prev)
 	if pendingFlag != "" {
-		return completeRunFlagValue("", pendingFlag, cur, p)
+		return completeRunFlagValue("", pendingFlag, cur, shareCtx, p)
 	}
 	if !afterDoubleDash && !sawPath {
 		if flag, val, ok := splitEqualsFlag(cur); ok && valFlags[flag] {
-			return completeRunFlagValue(flag+"=", flag, val, p)
+			return completeRunFlagValue(flag+"=", flag, val, shareCtx, p)
 		}
 		if strings.HasPrefix(cur, "-") {
 			return filterResult(runFlags, cur, DirectiveNoFiles)
@@ -1085,7 +1160,7 @@ func completeRun(prev []string, cur string, p Providers) Result {
 
 	// Inside a path:opts modifier suffix.
 	if strings.Contains(cur, ":") {
-		return completeShareSpec("", cur)
+		return completeShareSpec("", cur, shareCtx)
 	}
 
 	if !afterDoubleDash && !sawAgent && !sawPath {
@@ -1095,7 +1170,7 @@ func completeRun(prev []string, cur string, p Providers) Result {
 	return Result{Directive: DirectiveFile}
 }
 
-func completeRunFlagValue(prefix, flag, cur string, p Providers) Result {
+func completeRunFlagValue(prefix, flag, cur string, shareCtx shareFlagContext, p Providers) Result {
 	switch flag {
 	case "--profile":
 		return filterPrefixedResult(prefix, callStringSlice(p.Profiles), cur, DirectiveNoFiles)
@@ -1106,7 +1181,7 @@ func completeRunFlagValue(prefix, flag, cur string, p Providers) Result {
 	case "--memory":
 		return filterPrefixedResult(prefix, memSuggestions, cur, DirectiveNoFiles)
 	case "--share":
-		return completeShareSpec(prefix, cur)
+		return completeShareSpec(prefix, cur, shareCtx)
 	case "--proxy-policy":
 		return Result{Directive: DirectiveFile}
 	default:
@@ -1176,20 +1251,72 @@ func completeCategoryCSV(flagPrefix, cur string, p Providers) Result {
 	return Result{Candidates: out, Directive: DirectiveNoFiles}
 }
 
-func completeShareSpec(flagPrefix, cur string) Result {
-	colonIdx := strings.LastIndex(cur, ":")
-	if colonIdx < 0 {
-		if flagPrefix != "" {
-			return Result{Directive: DirectiveNoFiles}
+type shareFlagContext struct {
+	RO       bool
+	RW       bool
+	MaskVCS  bool
+	VCS      bool
+	VCSHooks bool
+}
+
+func extractShareFlagContext(tokens []string) shareFlagContext {
+	var ctx shareFlagContext
+	for _, tok := range tokens {
+		if tok == "--" {
+			break
 		}
+		switch tok {
+		case "--ro":
+			ctx.RO = true
+		case "--rw":
+			ctx.RW = true
+		case "--mask-vcs":
+			ctx.MaskVCS = true
+		case "--vcs":
+			ctx.VCS = true
+		case "--vcs-hooks":
+			ctx.VCSHooks = true
+		}
+	}
+	return ctx
+}
+
+func completeShareSpec(flagPrefix, cur string, ctx shareFlagContext) Result {
+	lastSlash := strings.LastIndex(cur, "/")
+	relColon := strings.IndexByte(cur[lastSlash+1:], ':')
+	if relColon < 0 {
 		return Result{Directive: DirectiveFile}
+	}
+	colonIdx := lastSlash + 1 + relColon
+	if colonIdx == 0 {
+		return Result{Directive: DirectiveNoFiles}
 	}
 
 	pathPrefix := cur[:colonIdx+1]
 	optsPart := cur[colonIdx+1:]
+	if strings.Contains(optsPart, ":") {
+		return Result{Directive: DirectiveNoFiles}
+	}
+
 	optPrefix := ""
 	token := optsPart
 	used := make(map[string]bool)
+	if ctx.RO {
+		used["ro"] = true
+	}
+	if ctx.RW {
+		used["rw"] = true
+	}
+	if ctx.MaskVCS {
+		used["mask"] = true
+	}
+	if ctx.VCS {
+		used["vcs"] = true
+	}
+	if ctx.VCSHooks {
+		used["vcs-hooks"] = true
+	}
+
 	if commaIdx := strings.LastIndex(optsPart, ","); commaIdx >= 0 {
 		optPrefix = optsPart[:commaIdx+1]
 		token = optsPart[commaIdx+1:]
@@ -1197,6 +1324,10 @@ func completeShareSpec(flagPrefix, cur string) Result {
 			t := strings.ToLower(strings.TrimSpace(raw))
 			if strings.HasPrefix(t, "as=") {
 				used["as="] = true
+				continue
+			}
+			if t == "mask-vcs" {
+				used["mask"] = true
 				continue
 			}
 			if t != "" {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 
 	"agbox/internal/config"
 	"agbox/internal/msb"
+	"agbox/internal/persist"
 	"agbox/internal/service"
 	"agbox/internal/vcsfuse"
 )
@@ -1768,5 +1770,338 @@ func TestServiceHelpersErrorsHelpAndStaleDeletingRecovery(t *testing.T) {
 	}
 	if err := recApp.recoverStaleServiceSandbox(ctx, service.Spec{Name: "nometa", Persist: true}); err == nil || !strings.Contains(err.Error(), "no recoverable metadata") {
 		t.Fatalf("expected missing metadata error, got %v", err)
+	}
+}
+
+func TestServiceShowAndSetWithProfileAndPersist(t *testing.T) {
+	ctx := context.Background()
+	svcCtl := &fakeServiceCtl{}
+	app, stdout, stderr, _ := newServiceTestApp(t, svcCtl, &serviceFakeRunner{})
+	app.Env.RemoteDefault = true
+
+	projA := filepath.Join(app.Env.HomeReal, "proj-a")
+	projB := filepath.Join(app.Env.HomeReal, "proj-b")
+	if err := os.MkdirAll(projA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(projB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Add a regular service and inspect with 'service show'.
+	if rc := app.dispatch(ctx, []string{"service", "add", "web", "--serve", "--port", "4000", "--cpus", "4", "--memory", "8G", projA + ":ro"}); rc != 0 {
+		t.Fatalf("service add failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "show", "web"}); rc != 0 {
+		t.Fatalf("service show failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{"service: web", "state_source: service spec", "cpus: 4", "memory: 8G", "share_hub: enabled", "remote: enabled", "proj-a:ro,mask,as=proj-a"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("service show missing %q:\n%s", want, out)
+		}
+	}
+
+	// 2. Update CPUs, RAM, shares (add/set/rm), remote, and restart via 'service set'.
+	stdout.Reset()
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{
+		"service", "set", "web",
+		"--cpus", "8",
+		"--memory", "16G",
+		"--set-share", "proj-a:rw,vcs",
+		"--add-share", projB + ":ro,as=docs",
+		"--no-remote",
+		"--restart",
+	}); rc != 0 {
+		t.Fatalf("service set failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !slices.Contains(svcCtl.calls, "restart:agbox@web.service") && !slices.Contains(svcCtl.calls, "restart agbox@web.service") {
+		t.Errorf("expected --restart to invoke systemd restart, calls=%v", svcCtl.calls)
+	}
+	stdout.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "show", "web"}); rc != 0 {
+		t.Fatalf("service show after set failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	out = stdout.String()
+	for _, want := range []string{"cpus: 8", "memory: 16G", "remote: disabled", "proj-a:rw,vcs,as=proj-a", "proj-b:ro,mask,as=docs"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("service show after set missing %q:\n%s", want, out)
+		}
+	}
+
+	// Remove a share by alias and verify it disappears.
+	if rc := app.dispatch(ctx, []string{"service", "set", "web", "--rm-share", "docs"}); rc != 0 {
+		t.Fatalf("service set --rm-share failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	spec, err := service.LoadSpec(app.Env.DataDir, "web")
+	if err != nil {
+		t.Fatalf("LoadSpec(web): %v", err)
+	}
+	if len(spec.Shares) != 1 || !strings.Contains(spec.Shares[0], "as=proj-a") {
+		t.Fatalf("unexpected shares after --rm-share: %v", spec.Shares)
+	}
+
+	// 3. Profile-backed service stores and resolves settings from profile.json.
+	if err := persist.SaveProfileMeta(app.Env.DataDir, persist.ProfileMeta{Name: "work", Size: "10G"}); err != nil {
+		t.Fatal(err)
+	}
+	if rc := app.dispatch(ctx, []string{"service", "add", "profsvc", "--profile", "work", "--cmd", "sleep 60", "--cpus", "6", "--memory", "12G", projA + ":rw"}); rc != 0 {
+		t.Fatalf("service add --profile failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if rc := app.dispatch(ctx, []string{"service", "set", "profsvc", "--cpus", "10", "--memory", "24G", "--no-remote"}); rc != 0 {
+		t.Fatalf("service set on profile service failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	pm, err := persist.LoadProfileMeta(app.Env.DataDir, "work")
+	if err != nil || pm.Settings == nil || pm.Settings.CPUs != "10" || pm.Settings.Memory != "24G" || !pm.Settings.NoRemote {
+		t.Fatalf("expected profile settings updated, got pm=%+v err=%v", pm, err)
+	}
+	stdout.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "show", "profsvc"}); rc != 0 {
+		t.Fatalf("service show(profsvc) failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "state_source: profile (work)") || !strings.Contains(stdout.String(), "cpus: 10") {
+		t.Errorf("expected profile state_source in show output:\n%s", stdout.String())
+	}
+	// applyProfileDefaultsToRunOpts overlays profile settings onto unset runOpts.
+	applied, err := app.applyProfileDefaultsToRunOpts(runOpts{Profile: "work"})
+	if err != nil {
+		t.Fatalf("applyProfileDefaultsToRunOpts returned error: %v", err)
+	}
+	if applied.CPUs != "10" || applied.Memory != "24G" || !applied.NoRemote || len(applied.ShareSpecs) != 1 {
+		t.Fatalf("applyProfileDefaultsToRunOpts mismatch: %+v", applied)
+	}
+
+	// 4. Persist-backed service reads from run.meta and syncs share changes back to run.meta.
+	if rc := app.dispatch(ctx, []string{"service", "add", "persvc", "--persist", "--cmd", "sleep 60", projA + ":ro"}); rc != 0 {
+		t.Fatalf("service add --persist failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	metaPath := filepath.Join(app.Env.DataDir, "run", "persvc", "run.meta")
+	if err := config.SaveRunMeta(metaPath, config.RunMeta{
+		Sandbox:      "agbox-persvc",
+		Persist:      true,
+		WorkspaceHub: true,
+		MaskMode:     config.MaskStrict,
+		RemoteBridge: true,
+		Shares: []config.ShareRecord{
+			{Index: 0, HostPath: projA, GuestName: "proj-a", IsDir: true, Masked: true, AccessMode: "ro", ReadOnly: true, VCSPolicy: config.VCSMask},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "show", "persvc"}); rc != 0 {
+		t.Fatalf("service show(persvc) failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "state_source: persist (agbox-persvc)") {
+		t.Errorf("expected persist state_source in show output:\n%s", stdout.String())
+	}
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "set", "persvc", "--add-share", projB + ":rw", "--cpus", "12"}); rc != 0 {
+		t.Fatalf("service set(persvc) failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	updatedMeta, err := config.LoadRunMeta(metaPath)
+	if err != nil || len(updatedMeta.Shares) != 2 {
+		t.Fatalf("expected persisted run.meta shares synced to 2, got %+v err=%v", updatedMeta.Shares, err)
+	}
+}
+
+func TestServiceSetAuditRegressions(t *testing.T) {
+	ctx := context.Background()
+	svcCtl := &fakeServiceCtl{}
+	app, stdout, stderr, _ := newServiceTestApp(t, svcCtl, &serviceFakeRunner{})
+
+	projA := filepath.Join(app.Env.HomeReal, "proj-a")
+	projB := filepath.Join(app.Env.HomeReal, "proj-b")
+	if err := os.MkdirAll(projA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(projB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. service set + service show on suspended --persist sandbox prefers and updates 'suspended'.
+	if rc := app.dispatch(ctx, []string{"service", "add", "suspsvc", "--persist", "--cmd", "sleep 60", projA + ":ro"}); rc != 0 {
+		t.Fatalf("service add suspsvc failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	suspRunDir := filepath.Join(app.Env.DataDir, "run", "suspsvc")
+	if err := config.SaveRunMeta(filepath.Join(suspRunDir, "run.meta"), config.RunMeta{
+		Sandbox:      "agbox-suspsvc",
+		Persist:      true,
+		WorkspaceHub: true,
+		MaskMode:     config.MaskStrict,
+		Shares:       []config.ShareRecord{{Index: 0, HostPath: projA, GuestName: "stale", IsDir: true, Masked: true, AccessMode: "ro", ReadOnly: true, VCSPolicy: config.VCSMask}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	suspPath := filepath.Join(suspRunDir, "suspended")
+	if err := config.SaveRunMeta(suspPath, config.RunMeta{
+		Sandbox:      "agbox-suspsvc",
+		Persist:      true,
+		WorkspaceHub: true,
+		MaskMode:     config.MaskStrict,
+		ProxyBridge:  false,
+		Shares:       []config.ShareRecord{{Index: 0, HostPath: projA, GuestName: "proj-a", IsDir: true, Masked: true, AccessMode: "ro", ReadOnly: true, VCSPolicy: config.VCSMask}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "show", "suspsvc"}); rc != 0 {
+		t.Fatalf("service show suspsvc failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "as=proj-a") || strings.Contains(stdout.String(), "as=stale") {
+		t.Fatalf("expected service show to prefer suspended over run.meta:\n%s", stdout.String())
+	}
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "set", "suspsvc", "--add-share", projB + ":rw"}); rc != 0 {
+		t.Fatalf("service set suspsvc --add-share failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	suspMeta, err := config.LoadRunMeta(suspPath)
+	if err != nil || len(suspMeta.Shares) != 2 {
+		t.Fatalf("expected suspended shares synced to 2, got %+v err=%v", suspMeta.Shares, err)
+	}
+
+	// 2. service set --net proxy on a --persist service whose run.meta has proxy_bridge: false succeeds.
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "set", "suspsvc", "--net", "proxy"}); rc != 0 {
+		t.Fatalf("service set suspsvc --net proxy failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	persSpec, err := service.LoadSpec(app.Env.DataDir, "suspsvc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !persSpec.Proxy || persSpec.NoProxy || !msb.HasNetProxySpec(persSpec.NetSpecs) {
+		t.Fatalf("expected --net proxy to enable Proxy and clear NoProxy, got %+v", persSpec)
+	}
+
+	// Direct-mounted persist sandbox warns instead of syncing run.meta.
+	if rc := app.dispatch(ctx, []string{"service", "add", "directsvc", "--persist", "--no-mask", "--cmd", "sleep 60", projA + ":ro"}); rc != 0 {
+		t.Fatalf("service add directsvc failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	directMetaPath := filepath.Join(app.Env.DataDir, "run", "directsvc", "run.meta")
+	if err := config.SaveRunMeta(directMetaPath, config.RunMeta{
+		Sandbox:      "agbox-directsvc",
+		Persist:      true,
+		WorkspaceHub: false,
+		MaskMode:     config.MaskOff,
+		Shares:       []config.ShareRecord{{Index: 0, HostPath: projA, GuestName: "proj-a", IsDir: true, AccessMode: "ro", ReadOnly: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "set", "directsvc", "--add-share", projB + ":rw"}); rc != 0 {
+		t.Fatalf("service set directsvc failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "direct-mounted shares") {
+		t.Fatalf("expected direct-mounted warning, got stderr=%q", stderr.String())
+	}
+	directMetaAfter, err := config.LoadRunMeta(directMetaPath)
+	if err != nil || len(directMetaAfter.Shares) != 1 {
+		t.Fatalf("expected direct-mounted run.meta not to be synced, got %+v err=%v", directMetaAfter.Shares, err)
+	}
+
+	// 3. service set conflict rejections.
+	if rc := app.dispatch(ctx, []string{"service", "add", "confsvc", "--cmd", "sleep 60", projA + ":ro"}); rc != 0 {
+		t.Fatalf("service add confsvc failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "no-proxy with proxy-policy",
+			args:    []string{"service", "set", "confsvc", "--no-proxy", "--proxy-policy", "/tmp/p.json"},
+			wantErr: "cannot combine --no-proxy with --proxy-policy",
+		},
+		{
+			name:    "no-proxy with proxy-opt-in",
+			args:    []string{"service", "set", "confsvc", "--no-proxy", "--proxy-opt-in"},
+			wantErr: "cannot combine --no-proxy with --proxy-policy or --proxy-opt-in",
+		},
+		{
+			name:    "no-mask with share-hub",
+			args:    []string{"service", "set", "confsvc", "--no-mask", "--share-hub"},
+			wantErr: "cannot combine --no-mask and --share-hub",
+		},
+		{
+			name:    "no-share-hub with existing shares",
+			args:    []string{"service", "set", "confsvc", "--no-share-hub"},
+			wantErr: "cannot combine --no-share-hub with shared paths",
+		},
+	} {
+		stderr.Reset()
+		if rc := app.dispatch(ctx, tc.args); rc == 0 {
+			t.Errorf("%s: expected non-zero exit", tc.name)
+			continue
+		}
+		if !strings.Contains(stderr.String(), tc.wantErr) {
+			t.Errorf("%s: stderr=%q, want %q", tc.name, stderr.String(), tc.wantErr)
+		}
+	}
+
+	// service.SaveSpec rejects no_share_hub with shares when mask_mode is not off.
+	if err := service.SaveSpec(app.Env.DataDir, service.Spec{
+		Name:       "badhub",
+		Mode:       config.RunModeCmd,
+		Cmd:        "true",
+		MaskMode:   config.MaskStrict,
+		NoShareHub: true,
+		Shares:     []string{projA + ":ro,mask,as=proj-a"},
+	}); err == nil || !strings.Contains(err.Error(), "no_share_hub") {
+		t.Fatalf("expected SaveSpec to reject no_share_hub with shares, got %v", err)
+	}
+
+	// 4. service set --rm-share ./relpath matches canonical path even with custom as= alias.
+	if rc := app.dispatch(ctx, []string{"service", "add", "relsvc", "--cmd", "sleep 60", projA + ":ro,as=customalias"}); rc != 0 {
+		t.Fatalf("service add relsvc failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(app.Env.HomeReal); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if chErr := os.Chdir(origWD); chErr != nil {
+			t.Errorf("restore working directory: %v", chErr)
+		}
+	}()
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "set", "relsvc", "--rm-share", "./proj-a"}); rc != 0 {
+		t.Fatalf("service set --rm-share ./proj-a failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	relSpec, err := service.LoadSpec(app.Env.DataDir, "relsvc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(relSpec.Shares) != 0 {
+		t.Fatalf("expected share removed via ./proj-a, got %v", relSpec.Shares)
+	}
+
+	// 5. Corrupt profile.json fails closed in service show, service set, and __service-run.
+	if rc := app.dispatch(ctx, []string{"service", "add", "badprofsvc", "--profile", "brokenprof", "--cmd", "true"}); rc != 0 {
+		t.Fatalf("service add badprofsvc failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	brokenDir := filepath.Join(app.Env.DataDir, "profiles", "brokenprof")
+	if err := os.MkdirAll(brokenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenDir, "profile.json"), []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range [][]string{
+		{"service", "show", "badprofsvc"},
+		{"service", "set", "badprofsvc", "--cpus", "2"},
+		{service.SubcommandName, "badprofsvc"},
+	} {
+		stderr.Reset()
+		if rc := app.dispatch(ctx, cmd); rc == 0 || !strings.Contains(stderr.String(), "load profile \"brokenprof\"") {
+			t.Errorf("%v: expected fail-closed error on corrupt profile.json, rc=%d stderr=%q", cmd, rc, stderr.String())
+		}
 	}
 }

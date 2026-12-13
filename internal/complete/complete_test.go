@@ -328,7 +328,7 @@ func TestCompleteService(t *testing.T) {
 		{
 			name:      "service actions",
 			args:      []string{"service", ""},
-			wantCands: []string{"list", "add", "enable", "disable", "start", "stop", "restart", "logs", "rm", "linger"},
+			wantCands: []string{"list", "show", "set", "add", "enable", "disable", "start", "stop", "restart", "logs", "rm", "linger"},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
@@ -627,9 +627,81 @@ func TestCompleteModeCoverageAndSymmetricShareConflict(t *testing.T) {
 			wantDir:   DirectiveFile,
 		},
 		{
-			name:      "run --share= without colon returns nofiles",
+			name:      "run --share= without colon uses file directive",
 			args:      []string{"run", "--share=./proj"},
 			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "run path with colon in parent dir uses file directive",
+			args:      []string{"run", "/tmp/dir:1/ag"},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "run share spec with second colon does not repeat modifiers",
+			args:      []string{"run", "./proj:rw:"},
+			wantCands: nil,
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "run empty path before colon returns no modifiers",
+			args:      []string{"run", ":"},
+			wantCands: nil,
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "run --ro excludes ro, rw, and vcs-hooks from share modifiers",
+			args:      []string{"run", "--ro", "./proj:"},
+			wantCands: []string{"./proj:mask", "./proj:vcs", "./proj:as="},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "run --rw excludes ro and rw from share modifiers",
+			args:      []string{"run", "--rw", "./proj:"},
+			wantCands: []string{"./proj:mask", "./proj:vcs", "./proj:vcs-hooks", "./proj:as="},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "run --vcs excludes vcs modifiers from share modifiers",
+			args:      []string{"run", "--vcs", "./proj:"},
+			wantCands: []string{"./proj:ro", "./proj:rw", "./proj:as="},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "run mask-vcs alias excludes vcs modifiers",
+			args:      []string{"run", "./proj:mask-vcs,"},
+			wantCands: []string{"./proj:mask-vcs,ro", "./proj:mask-vcs,rw", "./proj:mask-vcs,as="},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "run --no-sh completes --no-share-hub",
+			args:      []string{"run", "--no-sh"},
+			wantCands: []string{"--no-share-hub"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "service add --no-sh completes --no-share-hub",
+			args:      []string{"service", "add", "web", "--no-sh"},
+			wantCands: []string{"--no-share-hub"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "service show completes service names",
+			args:      []string{"service", "show", ""},
+			wantCands: []string{"web", "work"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "service set completes service names and flags",
+			args:      []string{"service", "set", "web", "--add-"},
+			wantCands: []string{"--add-share"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "service set --cpus suggests default and counts",
+			args:      []string{"service", "set", "web", "--cpus", "d"},
+			wantCands: []string{"default"},
 			wantDir:   DirectiveNoFiles,
 		},
 		// Top-level edge cases and simple modes.

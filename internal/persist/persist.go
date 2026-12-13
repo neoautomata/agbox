@@ -1379,12 +1379,37 @@ func IsProfileVolumeName(vol string) bool {
 	return err == nil
 }
 
+// ProfileSettings stores optional runtime defaults persisted with a profile.
+type ProfileSettings struct {
+	CPUs         string           `json:"cpus,omitempty"`
+	Memory       string           `json:"memory,omitempty"`
+	Shares       []string         `json:"shares,omitempty"`
+	ShareHub     bool             `json:"share_hub,omitempty"`
+	NoShareHub   bool             `json:"no_share_hub,omitempty"`
+	ReadOnly     bool             `json:"read_only,omitempty"`
+	DefaultVCS   config.VCSPolicy `json:"default_vcs,omitempty"`
+	MaskMode     config.MaskMode  `json:"mask_mode,omitempty"`
+	NoNet        bool             `json:"no_net,omitempty"`
+	NetSpecs     []string         `json:"net_specs,omitempty"`
+	Remote       bool             `json:"remote,omitempty"`
+	NoRemote     bool             `json:"no_remote,omitempty"`
+	Proxy        bool             `json:"proxy,omitempty"`
+	NoProxy      bool             `json:"no_proxy,omitempty"`
+	ProxyPolicy  string           `json:"proxy_policy,omitempty"`
+	ProxyOptIn   bool             `json:"proxy_opt_in,omitempty"`
+	NoAuth       bool             `json:"no_auth,omitempty"`
+	NoSkills     bool             `json:"no_skills,omitempty"`
+	NoRules      bool             `json:"no_rules,omitempty"`
+	NoAgentCache bool             `json:"no_agent_cache,omitempty"`
+}
+
 // ProfileMeta records metadata for a conversation profile in $DATA_DIR/profiles/<name>/profile.json.
 type ProfileMeta struct {
-	Name      string `json:"name"`
-	Volume    string `json:"volume"`
-	Size      string `json:"size"`
-	CreatedAt string `json:"created_at"`
+	Name      string           `json:"name"`
+	Volume    string           `json:"volume"`
+	Size      string           `json:"size"`
+	CreatedAt string           `json:"created_at"`
+	Settings  *ProfileSettings `json:"settings,omitempty"`
 }
 
 // ProfileLock holds an exclusive flock on $DATA_DIR/profiles/.<name>.lock.
@@ -1456,6 +1481,47 @@ func LockProfile(dataDir, rawName string) (*ProfileLock, error) {
 		return nil, fmt.Errorf("lock profile %q: %w", name, err)
 	}
 	return &ProfileLock{file: f}, nil
+}
+
+// LoadProfileMeta reads $DATA_DIR/profiles/<name>/profile.json without following symlinks.
+func LoadProfileMeta(dataDir, rawName string) (ProfileMeta, error) {
+	name, err := ValidateProfileName(rawName)
+	if err != nil {
+		return ProfileMeta{}, err
+	}
+	if exists, err := verifyOptionalDir(dataDir); err != nil {
+		return ProfileMeta{}, err
+	} else if !exists {
+		return ProfileMeta{}, os.ErrNotExist
+	}
+	profilesRoot := filepath.Join(dataDir, "profiles")
+	if exists, err := verifyOptionalDir(profilesRoot); err != nil {
+		return ProfileMeta{}, err
+	} else if !exists {
+		return ProfileMeta{}, os.ErrNotExist
+	}
+	profDir := filepath.Join(profilesRoot, name)
+	if exists, err := verifyOptionalDir(profDir); err != nil {
+		return ProfileMeta{}, err
+	} else if !exists {
+		return ProfileMeta{}, os.ErrNotExist
+	}
+	metaPath := filepath.Join(profDir, "profile.json")
+	raw, exists, err := readSafeRegularFile(metaPath, maxProfileMetaBytes)
+	if err != nil {
+		return ProfileMeta{}, err
+	}
+	if !exists {
+		return ProfileMeta{}, os.ErrNotExist
+	}
+	var pm ProfileMeta
+	if err := json.Unmarshal(raw, &pm); err != nil {
+		return ProfileMeta{}, fmt.Errorf("parse profile metadata %s: %w", metaPath, err)
+	}
+	if pm.Name != name {
+		return ProfileMeta{}, fmt.Errorf("profile metadata name mismatch in %s: got %q, want %q", metaPath, pm.Name, name)
+	}
+	return pm, nil
 }
 
 // SaveProfileMeta writes profile.json atomically at mode 0600.

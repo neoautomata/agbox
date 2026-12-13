@@ -1489,17 +1489,22 @@ func TestSecurityPropertiesAcrossModes(t *testing.T) {
 	}
 	runner.handler = nil
 
-	// 3. Run mounts zero host /workspace shares when no paths are passed, and --no-remote removes the remote bridge mount too.
+	// 3. Run mounts the empty /workspace hub and remote bridge by default when no paths are passed.
+	// Passing --no-share-hub and --no-remote mounts zero -v volumes.
 	runner.calls = nil
 	if rc := app.dispatch(ctx, []string{"run", "--name", "noshare", "--serve", "--probe", "--port", "4321"}); rc != 0 {
 		t.Fatalf("Run --serve --probe with zero shares failed: %s", stderr.String())
 	}
 	for _, c := range runner.calls {
 		if len(c.Args) >= 2 && c.Args[0] == "snap" && c.Args[1] == "restore" {
+			foundWorkspaceHub := false
 			for i := 0; i < len(c.Args)-1; i++ {
-				if c.Args[i] == "-v" && strings.Contains(c.Args[i+1], ":/workspace") {
-					t.Errorf("expected zero /workspace mounts when no paths are given, got %v", c.Args)
+				if c.Args[i] == "-v" && strings.HasSuffix(c.Args[i+1], ":/workspace:rw,stat-virt=off") {
+					foundWorkspaceHub = true
 				}
+			}
+			if !foundWorkspaceHub {
+				t.Errorf("expected default /workspace hub mount when no paths are given, got %v", c.Args)
 			}
 			if !slices.Contains(c.Args, "127.0.0.1:4321:3000") {
 				t.Errorf("expected loopback-only port binding 127.0.0.1:4321:3000 in %v", c.Args)
@@ -1510,13 +1515,13 @@ func TestSecurityPropertiesAcrossModes(t *testing.T) {
 		}
 	}
 	runner.calls = nil
-	if rc := app.dispatch(ctx, []string{"run", "--name", "noshare2", "--no-remote", "--serve", "--probe", "--port", "4322"}); rc != 0 {
-		t.Fatalf("Run --no-remote --serve --probe with zero shares failed: %s", stderr.String())
+	if rc := app.dispatch(ctx, []string{"run", "--name", "noshare2", "--no-share-hub", "--no-remote", "--serve", "--probe", "--port", "4322"}); rc != 0 {
+		t.Fatalf("Run --no-share-hub --no-remote --serve --probe with zero shares failed: %s", stderr.String())
 	}
 	for _, c := range runner.calls {
 		if len(c.Args) >= 2 && c.Args[0] == "snap" && c.Args[1] == "restore" {
 			if slices.Contains(c.Args, "-v") {
-				t.Errorf("expected zero -v volume flags when --no-remote and no paths are given, got %v", c.Args)
+				t.Errorf("expected zero -v volume flags when --no-share-hub --no-remote and no paths are given, got %v", c.Args)
 			}
 		}
 	}
@@ -3718,6 +3723,9 @@ esac
 		t.Fatal(err)
 	}
 	app.MSB = execRunner
+	app.StartHub = func(string, string, string, []vcsfuse.HubShareConfig, bool) (int, error) {
+		return 9001, nil
+	}
 
 	// 2a. With /dev/null stdin, --cmd must pass --no-stdin and stream stdout/stderr to App writers.
 	app.Stdin = devNull
@@ -8388,4 +8396,238 @@ type errWriter struct {
 
 func (w errWriter) Write([]byte) (int, error) {
 	return 0, w.err
+}
+
+func TestStatusPhysicalStorageSize(t *testing.T) {
+	formatCases := []struct {
+		bytes uint64
+		want  string
+	}{
+		{0, "0 B"},
+		{512, "512 B"},
+		{1024, "1.0 KiB"},
+		{1536, "1.5 KiB"},
+		{1024 * 1024, "1.0 MiB"},
+		{2 * 1024 * 1024 * 1024, "2.0 GiB"},
+		{3 * 1024 * 1024 * 1024 * 1024, "3.0 TiB"},
+	}
+	for _, tc := range formatCases {
+		if got := formatPhysicalBytes(tc.bytes); got != tc.want {
+			t.Errorf("formatPhysicalBytes(%d) = %q, want %q", tc.bytes, got, tc.want)
+		}
+	}
+
+	// Sparse file physical size stays much smaller than its apparent size, and hardlinks count once.
+	tmp := t.TempDir()
+	sparsePath := filepath.Join(tmp, "sparse.raw")
+	f, err := os.Create(sparsePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(64 * 1024 * 1024); err != nil {
+		// Ignore close error because Truncate already failed the test.
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("hello"), 0); err != nil {
+		// Ignore close error because WriteAt already failed the test.
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(tmp, "sparse-link.raw")
+	if err := os.Link(sparsePath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	phys, err := dirPhysicalBytes(tmp)
+	if err != nil {
+		t.Fatalf("dirPhysicalBytes: %v", err)
+	}
+	if phys == 0 || phys >= 1024*1024 {
+		t.Fatalf("expected sparse physical size in (0, 1 MiB), got %d", phys)
+	}
+
+	app, _, stdout, stderr := newTestApp(t)
+	if err := os.MkdirAll(filepath.Join(app.Env.MSBHome, "sandboxes", config.BaseSandbox), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app.Env.MSBHome, "sandboxes", config.BaseSandbox, "upper.ext4"), make([]byte, 8192), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rc := app.dispatch(context.Background(), []string{"status"}); rc != 0 {
+		t.Fatalf("status failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{"== storage ==", "physical_total:", "physical_msb_home:", "sandboxes:", "snapshots:", "volumes:", "physical_data_dir:"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestNoShareHubConflicts(t *testing.T) {
+	if _, err := parseRunArgs([]string{"--share-hub", "--no-share-hub", "--cmd", "true"}, config.MaskStrict, nil); err == nil {
+		t.Fatal("expected --share-hub --no-share-hub conflict to fail")
+	}
+	if _, err := parseRunArgs([]string{"--no-share-hub", "--cmd", "true", "/tmp/proj"}, config.MaskStrict, nil); err == nil {
+		t.Fatal("expected --no-share-hub with shared path under MaskStrict to fail")
+	}
+	opts, err := parseRunArgs([]string{"--no-share-hub", "--cmd", "true"}, config.MaskStrict, nil)
+	if err != nil || !opts.NoShareHub {
+		t.Fatalf("expected --no-share-hub with zero paths to parse, got %+v err=%v", opts, err)
+	}
+}
+
+func TestStatusSandboxFeatures(t *testing.T) {
+	app, runner, stdout, stderr := newTestApp(t)
+	runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+		if len(req.Args) > 0 && req.Args[0] == "ls" {
+			return msb.CommandResult{
+				Stdout: "NAME\tSTATUS\nagbox-pers\tstopped\nagbox-temp-live\trunning\nagbox-temp-dead\tstopped\n",
+			}, nil
+		}
+		return msb.CommandResult{}, nil
+	}
+
+	// Persisted sandbox (stopped) must always appear.
+	if err := config.SaveRunMeta(filepath.Join(app.Env.DataDir, "run", "pers", "run.meta"), config.RunMeta{
+		Sandbox:      "agbox-pers",
+		Persist:      true,
+		WorkspaceHub: true,
+		RemoteBridge: true,
+		Shares:       []config.ShareRecord{{GuestName: "a"}, {GuestName: "b"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Temporary running sandbox must appear.
+	if err := config.SaveRunMeta(filepath.Join(app.Env.DataDir, "run", "temp-live", "run.meta"), config.RunMeta{
+		Sandbox:      "agbox-temp-live",
+		WorkspaceHub: true,
+		RemoteBridge: false,
+		NoRemote:     true,
+		Shares:       []config.ShareRecord{{GuestName: "live"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Temporary stopped sandbox must not appear.
+	if err := config.SaveRunMeta(filepath.Join(app.Env.DataDir, "run", "temp-dead", "run.meta"), config.RunMeta{
+		Sandbox:      "agbox-temp-dead",
+		WorkspaceHub: false,
+		RemoteBridge: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Saved profile with settings must always appear.
+	if err := persist.SaveProfileMeta(app.Env.DataDir, persist.ProfileMeta{
+		Name: "work",
+		Size: "10G",
+		Settings: &persist.ProfileSettings{
+			Shares:   []string{"/home/u/repo:rw,mask,as=repo"},
+			ShareHub: true,
+			Remote:   true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if rc := app.dispatch(context.Background(), []string{"status"}); rc != 0 {
+		t.Fatalf("status failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"features:",
+		"agbox-pers (persist): share_hub=on, shares=2, remote=on",
+		"agbox-temp-live (temporary): share_hub=on, shares=1, remote=off",
+		"profile:work (profile): share_hub=on, shares=1, remote=on",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "agbox-temp-dead (temporary)") {
+		t.Errorf("stopped temporary sandbox should not appear in features:\n%s", out)
+	}
+}
+
+func TestStatusPrefersSuspendedMetaOverRunMeta(t *testing.T) {
+	app, runner, stdout, stderr := newTestApp(t)
+	runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+		if len(req.Args) > 0 && req.Args[0] == "ls" {
+			return msb.CommandResult{
+				Stdout: "NAME\tSTATUS\nagbox-susp\tstopped\n",
+			}, nil
+		}
+		return msb.CommandResult{}, nil
+	}
+
+	runDir := filepath.Join(app.Env.DataDir, "run", "susp")
+	if err := config.SaveRunMeta(filepath.Join(runDir, "run.meta"), config.RunMeta{
+		Sandbox:      "agbox-susp",
+		Persist:      true,
+		WorkspaceHub: true,
+		RemoteBridge: true,
+		Shares:       []config.ShareRecord{{GuestName: "old"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveRunMeta(filepath.Join(runDir, "suspended"), config.RunMeta{
+		Sandbox:      "agbox-susp",
+		Persist:      true,
+		WorkspaceHub: true,
+		RemoteBridge: false,
+		NoRemote:     true,
+		Shares:       []config.ShareRecord{{GuestName: "a"}, {GuestName: "b"}, {GuestName: "c"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if rc := app.dispatch(context.Background(), []string{"status"}); rc != 0 {
+		t.Fatalf("status failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	out := stdout.String()
+	want := "agbox-susp (persist): share_hub=on, shares=3, remote=off"
+	if !strings.Contains(out, want) {
+		t.Fatalf("status did not prefer suspended metadata; want %q in:\n%s", want, out)
+	}
+}
+
+func TestRunProfileNetProxyConflictAndCorruptProfile(t *testing.T) {
+	app, _, _, stderr := newTestApp(t)
+
+	// 1. Profile with --net proxy combined with CLI --no-proxy fails cleanly with a conflict error.
+	if err := persist.SaveProfileMeta(app.Env.DataDir, persist.ProfileMeta{
+		Name: "proxprof",
+		Size: "10G",
+		Settings: &persist.ProfileSettings{
+			NetSpecs: []string{"proxy"},
+			Proxy:    true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	if rc := app.dispatch(context.Background(), []string{"run", "--profile", "proxprof", "--no-proxy", "--cmd", "true"}); rc == 0 {
+		t.Fatal("expected run --profile <net-proxy-profile> --no-proxy to fail")
+	}
+	if !strings.Contains(stderr.String(), "cannot combine --no-proxy with --net proxy from profile") {
+		t.Fatalf("unexpected stderr for profile net=proxy vs --no-proxy: %q", stderr.String())
+	}
+
+	// 2. Corrupt profile.json fails closed instead of silently ignoring profile settings.
+	corruptDir := filepath.Join(app.Env.DataDir, "profiles", "corrupt")
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "profile.json"), []byte("{not valid json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	if rc := app.dispatch(context.Background(), []string{"run", "--profile", "corrupt", "--cmd", "true"}); rc == 0 {
+		t.Fatal("expected run with corrupt profile.json to fail closed")
+	}
+	if !strings.Contains(stderr.String(), "load profile \"corrupt\"") {
+		t.Fatalf("unexpected stderr for corrupt profile.json: %q", stderr.String())
+	}
 }

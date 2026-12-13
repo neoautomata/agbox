@@ -61,8 +61,8 @@ func TestFromLookupDefaultsAndOverrides(t *testing.T) {
 	if env.DataDir != "/home/alice/.local/share/agbox" {
 		t.Errorf("DataDir = %q", env.DataDir)
 	}
-	if env.CPUs != DefaultCPUs || env.Memory != DefaultMemory || env.RootDisk != DefaultRootDisk || env.ProfileDisk != DefaultProfileDisk {
-		t.Errorf("unexpected defaults: %+v", env)
+	if env.CPUs != DefaultHostCPUs() || env.Memory != DefaultHostMemory() || env.RootDisk != DefaultRootDisk || env.ProfileDisk != DefaultProfileDisk {
+		t.Errorf("unexpected defaults: %+v (want cpus=%s mem=%s)", env, DefaultHostCPUs(), DefaultHostMemory())
 	}
 	if env.MaskVCS != MaskStrict || env.AllowOutsideHome || env.AllowRoot || !env.RemoteDefault {
 		t.Errorf("unexpected security defaults: %+v", env)
@@ -956,5 +956,78 @@ func TestResolveLongestExistingAncestorRelativeDanglingUnderSymlinkedParent(t *t
 	}
 	if env.DataDir != want {
 		t.Errorf("FromLookup DataDir = %q, want %q", env.DataDir, want)
+	}
+}
+
+func TestDefaultResourcesForHost(t *testing.T) {
+	cpuCases := []struct {
+		host int
+		want string
+	}{
+		{0, "4"},
+		{-2, "4"},
+		{1, "4"},
+		{4, "4"},
+		{5, "4"},
+		{6, "4"},
+		{7, "5"},
+		{8, "6"},
+		{10, "8"},
+		{12, "9"},
+		{16, "12"},
+		{24, "19"},
+		{32, "25"},
+		{64, "51"},
+	}
+	for _, tc := range cpuCases {
+		if got := DefaultCPUsForHost(tc.host); got != tc.want {
+			t.Errorf("DefaultCPUsForHost(%d) = %q, want %q", tc.host, got, tc.want)
+		}
+	}
+
+	const gib = uint64(1024 * 1024 * 1024)
+	memCases := []struct {
+		hostBytes uint64
+		want      string
+	}{
+		{0, "8G"},
+		{4 * gib, "8G"},
+		{8 * gib, "8G"},
+		{16 * gib, "8G"},
+		{17 * gib, "8G"},
+		{18 * gib, "9G"},
+		{32 * gib, "16G"},
+		{31*gib + 300*1024*1024, "15G"},
+		{64 * gib, "32G"},
+		{128 * gib, "64G"},
+	}
+	for _, tc := range memCases {
+		if got := DefaultMemoryForHost(tc.hostBytes); got != tc.want {
+			t.Errorf("DefaultMemoryForHost(%d) = %q, want %q", tc.hostBytes, got, tc.want)
+		}
+	}
+
+	env, err := FromLookupWithHost("/home/alice", func(string) string { return "" }, 16, 64*gib)
+	if err != nil {
+		t.Fatalf("FromLookupWithHost failed: %v", err)
+	}
+	if env.CPUs != "12" || env.Memory != "32G" {
+		t.Errorf("FromLookupWithHost(16, 64G) = (cpus=%q, mem=%q), want (12, 32G)", env.CPUs, env.Memory)
+	}
+
+	envOverride, err := FromLookupWithHost("/home/alice", func(k string) string {
+		if k == "AGBOX_CPUS" {
+			return "2"
+		}
+		if k == "AGBOX_MEMORY" {
+			return "4G"
+		}
+		return ""
+	}, 16, 64*gib)
+	if err != nil {
+		t.Fatalf("FromLookupWithHost with overrides failed: %v", err)
+	}
+	if envOverride.CPUs != "2" || envOverride.Memory != "4G" {
+		t.Errorf("FromLookupWithHost overrides = (cpus=%q, mem=%q), want (2, 4G)", envOverride.CPUs, envOverride.Memory)
 	}
 }

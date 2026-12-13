@@ -249,6 +249,12 @@ func BuildCategoriesScript(cats []Category) string {
 	b.WriteString("resize2fs /dev/vdb >/dev/null 2>&1 || true\n")
 	b.WriteString("mkdir -p /var/tmp && chmod 1777 /var/tmp\n")
 	b.WriteString("export TMPDIR=/var/tmp\n")
+	b.WriteString("export AGBOX_NPROC=\"$(nproc 2>/dev/null || echo 4)\"\n")
+	b.WriteString("export MAKEFLAGS=\"-j${AGBOX_NPROC}\"\n")
+	b.WriteString("export CMAKE_BUILD_PARALLEL_LEVEL=\"${AGBOX_NPROC}\"\n")
+	b.WriteString("export CARGO_BUILD_JOBS=\"${AGBOX_NPROC}\"\n")
+	b.WriteString("export GOMAXPROCS=\"${AGBOX_NPROC}\"\n")
+	b.WriteString("export SCONSFLAGS=\"-j${AGBOX_NPROC}\"\n")
 	b.WriteString(ensureGuestPathProfileSnippet())
 	for i, c := range cats {
 		b.WriteString("\n# --- category: " + c.Name + " ---\n")
@@ -346,6 +352,7 @@ su - agent -c '
   set -euo pipefail
   export PATH="/usr/local/go/bin:/home/agent/go/bin:$PATH"
   export TMPDIR=/var/tmp
+  export GOMAXPROCS="$(nproc 2>/dev/null || echo 4)"
   mkdir -p /home/agent/go/bin
   echo "[agbox]   -> Installing golangci-lint..."
   if ! curl --proto "=https" --proto-redir "=https" --tlsv1.2 -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh | sh -s -- -b /home/agent/go/bin; then
@@ -389,17 +396,21 @@ su - agent -c '
 }
 
 func cargoAuditToolsSnippet() string {
-	return `  if ! command -v cargo-binstall >/dev/null 2>&1; then
+	return `  _nproc="$(nproc 2>/dev/null || echo 4)"
+  export CARGO_BUILD_JOBS="${_nproc}"
+  export MAKEFLAGS="-j${_nproc}"
+  export CMAKE_BUILD_PARALLEL_LEVEL="${_nproc}"
+  if ! command -v cargo-binstall >/dev/null 2>&1; then
     echo "[agbox]   -> Installing cargo-binstall for prebuilt binary downloads..."
     # Install cargo-binstall when available. Ignore errors because cargo install runs next as a fallback.
     curl -L --proto "=https" --proto-redir "=https" --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash || true
   fi
   if command -v cargo-binstall >/dev/null 2>&1; then
     echo "[agbox]   -> Installing cargo-audit and cargo-llvm-cov via cargo-binstall..."
-    cargo binstall -y cargo-audit cargo-llvm-cov || cargo install cargo-audit cargo-llvm-cov
+    cargo binstall -y cargo-audit cargo-llvm-cov || cargo install -j "${CARGO_BUILD_JOBS}" cargo-audit cargo-llvm-cov
   else
     echo "[agbox]   -> Building cargo-audit and cargo-llvm-cov via cargo install..."
-    cargo install cargo-audit cargo-llvm-cov
+    cargo install -j "${CARGO_BUILD_JOBS}" cargo-audit cargo-llvm-cov
   fi
   rm -rf /home/agent/.cargo/registry/cache /home/agent/.cargo/git/db
 `
@@ -441,6 +452,10 @@ export PYTHONDONTWRITEBYTECODE=1
 export ESPHOME_NOGITIGNORE=1
 export CMAKE_C_COMPILER_LAUNCHER=/usr/bin/ccache
 export CMAKE_CXX_COMPILER_LAUNCHER=/usr/bin/ccache
+_nproc="$(nproc 2>/dev/null || echo 4)"
+export MAKEFLAGS="-j${_nproc}"
+export CMAKE_BUILD_PARALLEL_LEVEL="${_nproc}"
+export SCONSFLAGS="-j${_nproc}"
 
 echo "[agbox]   -> pipx install esphome..."
 pipx install --force esphome
@@ -563,6 +578,10 @@ func scriptCategoryEmbeddedRust() string {
 	return `su - agent -c '
   set -euo pipefail
   . "/home/agent/.cargo/env"
+  _nproc="$(nproc 2>/dev/null || echo 4)"
+  export CARGO_BUILD_JOBS="${_nproc}"
+  export MAKEFLAGS="-j${_nproc}"
+  export CMAKE_BUILD_PARALLEL_LEVEL="${_nproc}"
   echo "[agbox]   -> Adding RISC-V Rust targets..."
   rustup target add riscv32imc-unknown-none-elf riscv32imac-unknown-none-elf
   if ! command -v cargo-binstall >/dev/null 2>&1; then
@@ -572,10 +591,10 @@ func scriptCategoryEmbeddedRust() string {
   fi
   if command -v cargo-binstall >/dev/null 2>&1; then
     echo "[agbox]   -> Installing espflash, cargo-espflash, and ldproxy via cargo-binstall..."
-    cargo binstall -y espflash cargo-espflash ldproxy || cargo install espflash cargo-espflash ldproxy
+    cargo binstall -y espflash cargo-espflash ldproxy || cargo install -j "${CARGO_BUILD_JOBS}" espflash cargo-espflash ldproxy
   else
     echo "[agbox]   -> Building espflash, cargo-espflash, and ldproxy via cargo install..."
-    cargo install espflash cargo-espflash ldproxy
+    cargo install -j "${CARGO_BUILD_JOBS}" espflash cargo-espflash ldproxy
   fi
   rm -rf /home/agent/.cargo/registry/cache /home/agent/.cargo/git/db
 '
@@ -619,6 +638,7 @@ func scriptCategoryCaddy() string {
   set -euo pipefail
   export PATH="/usr/local/go/bin:/home/agent/go/bin:$PATH"
   export TMPDIR=/var/tmp
+  export GOMAXPROCS="$(nproc 2>/dev/null || echo 4)"
   echo "[agbox]   -> Installing xcaddy..."
   go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
   echo "[agbox]   -> Building custom caddy binary with xcaddy..."

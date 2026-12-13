@@ -46,7 +46,7 @@ Modes:
       List, attach, update, or detach /workspace shares on a running or suspended sandbox.
       agbox share add defaults to ro,mask.
 
-  agbox service [--allow-root] <list|add|enable|disable|start|stop|restart|logs|rm|linger> [...]
+  agbox service [--allow-root] <list|show|set|add|enable|disable|start|stop|restart|logs|rm|linger> [...]
       Manage systemd user services (agbox@.service) that start at boot and stay active after logout.
 
   agbox remote [--allow-root] <serve|connect|policy> [...]
@@ -80,7 +80,8 @@ Modes:
         --proxy-opt-in       Export AGBOX_PROXY_URL and CA trust without setting global HTTP_PROXY/HTTPS_PROXY
         --allow-root         Allow agbox to run as the root user
         --share PATH[:OPTS]  Share a host path with modifiers (ro,rw,mask,vcs,vcs-hooks,as=NAME)
-        --share-hub          Mount an empty /workspace FUSE hub to add shares live
+        --share-hub          Require the /workspace FUSE hub to add shares live (default: enabled when masking is active)
+        --no-share-hub       Disable the empty /workspace FUSE hub when you pass no paths
         --ro / --rw          Set default share access mode (rejects conflicting modifiers)
         --mask-vcs           Mask VCS metadata inside directory shares (default)
         --vcs                Allow VCS metadata inside shares and write-protect hooks
@@ -135,7 +136,8 @@ func runUsageText() string {
   --proxy-opt-in       Export AGBOX_PROXY_URL and CA trust without setting global HTTP_PROXY/HTTPS_PROXY
   --allow-root         Allow agbox to run as the root user
   --share PATH[:OPTS]  Share a host path with modifiers (ro,rw,mask,vcs,vcs-hooks,as=NAME)
-  --share-hub          Mount an empty /workspace FUSE hub to add shares live
+  --share-hub          Require the /workspace FUSE hub to add shares live (default: enabled when masking is active)
+  --no-share-hub       Disable the empty /workspace FUSE hub when you pass no paths
   --ro / --rw          Set default share access mode (rejects conflicting modifiers)
   --mask-vcs           Mask VCS metadata inside directory shares (default)
   --vcs                Allow VCS metadata inside shares and write-protect hooks
@@ -245,6 +247,40 @@ func serviceUsageText() string {
 	return `Usage:
   agbox service [--allow-root] [list|status]
       List configured agbox systemd user services and show user linger state.
+
+  agbox service [--allow-root] show <name>
+      Show effective settings for a service (resolved from profile or persist state when present).
+
+  agbox service [--allow-root] set <name> [options...]
+      Change settings for an existing service (and its profile when --profile is set).
+      Options:
+        --cpus N|default         Set vCPU count or reset to host default
+        --memory SIZE|default    Set RAM size or reset to host default
+        --add-share PATH[:OPTS]  Add a host share (repeatable)
+        --set-share TARGET:OPTS  Update modifiers on an existing share (repeatable)
+        --rm-share TARGET        Remove a share by guest name or host path (repeatable)
+        --clear-shares           Remove all shares
+        --remote / --no-remote   Enable or disable the remote FUSE bridge
+        --share-hub / --no-share-hub
+                                 Enable or disable the empty /workspace FUSE hub
+        --proxy / --no-proxy     Enable or disable the HTTP/HTTPS proxy bridge
+        --proxy-policy PATH      Set proxy policy file (--clear-proxy-policy to clear)
+        --proxy-opt-in / --no-proxy-opt-in
+                                 Toggle opt-in proxy mode
+        --net SPEC / --no-net / --clear-net
+                                 Replace network rules, disable network, or reset to public
+        --ro / --rw              Set default share access mode
+        --mask-vcs / --vcs / --vcs-hooks / --no-mask
+                                 Set default VCS policy or disable masking
+        --port N / --cmd "shell" / --agent <agent>
+                                 Update serve port, command, or agent
+        --env-file PATH          Set mode 0600 env file (--clear-env-file to clear)
+        --auth / --no-auth       Enable or disable saved credentials
+        --skills / --no-skills   Enable or disable global skills
+        --rules / --no-rules     Enable or disable global rules
+        --agent-cache / --no-agent-cache
+                                 Enable or disable cached agent binaries
+        --restart                Restart agbox@<name>.service after saving
 
   agbox service [--allow-root] add [service-opts] <name> [run-opts] [agent] [path[:opts]...]
       Save a headless service spec in $DATA_DIR/services/<name>.json. Install agbox@.service.

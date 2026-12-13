@@ -78,17 +78,17 @@ Run `agbox edit-base --list` to print the categories. You can also read the tabl
 <details>
 <summary>Categories and package details</summary>
 
-| Category | Aliases | Installed packages and tools |
-|---|---|---|
-| `core` | `base`, `cli` | `build-essential`, `pkg-config`, `cmake`, `ninja-build`, `ccache`, `fuse3`, `libffi-dev`, `libssl-dev`, `libsqlite3-dev`, `sqlite3`, `ca-certificates`, `curl`, `wget`, `git`, `htop`, `ncdu`, `net-tools`, `iproute2`, `dnsutils`, `rsync`, `unzip`, `zip`, `vim`, `jq`, `ripgrep`, `fd-find`, `shellcheck`, `less`, `procps`, `psmisc`, `lsof`, `strace`, `tree`, `file`, `openssh-client`, `poppler-utils`, `qpdf`, `python3-pypdf`, `python3`, `python3-pip`, `python3-setuptools`, `python3-venv`, `python3-wheel`, `pipx`, `mypy`, `bandit`, `python3-pytest`, `python3-pytest-cov`, `uv` (`/usr/local/bin/uv`), `ruff` (through `pipx`), and `mdformat` with `mdformat-gfm` (through `pipx`). Sets `CMAKE_C_COMPILER_LAUNCHER` and `CMAKE_CXX_COMPILER_LAUNCHER` to `/usr/bin/ccache`. |
-| `go` | `golang` | The upstream Go toolchain in `/usr/local/go` (fallback: `golang-go`), `protobuf-compiler`, and `dlv`, `gopls`, `golangci-lint`, `goimports`, `staticcheck`, `govulncheck`, `protoc-gen-go`, and `protoc-gen-go-grpc` in `/home/agent/go/bin`. |
-| `rust` | `cargo`, `rustup` | The `rustup` stable toolchain with `clippy`, `rustfmt`, `rust-analyzer`, and `rust-src`. Also `cargo-audit`, `cargo-llvm-cov`, `clang`, `lld`, `pkg-config`, `libssl-dev`, `libudev-dev`, `libusb-1.0-0-dev`, `protobuf-compiler`, and `sccache`. |
-| `esphome` | `esp` | `esphome` (with `pio`, `platformio`, and `piodebuggdb` symlinked from its venv) and `esptool` through `pipx`. Also `libudev-dev`, `libusb-1.0-0-dev`, `udev`, `usbutils`, `cmake`, `ninja-build`, `gperf`, `ccache`, `dfu-util`, `picocom`, and `minicom`. Pre-warms `~/.platformio` and `~/.platformio/penv` for ESP32 and ESP32-S3 (`esp-idf` and `arduino`). Patches `espressif32` builder scripts for `ccache`. Adds PlatformIO toolchains to `PATH`. Sets `ESPHOME_DATA_DIR`, `ESPHOME_NOGITIGNORE`, and `CMAKE_*_COMPILER_LAUNCHER`. |
-| `embedded-rust` | `esp-rust` | The `riscv32imc-unknown-none-elf` and `riscv32imac-unknown-none-elf` Rust targets. Also `espflash`, `cargo-espflash`, and `ldproxy`. Includes `rust`. |
-| `chrome` | `browser`, `chromium`, `devtools` | `chromium`, `chromium-driver`, `xvfb`, `fonts-liberation`, `fonts-noto-color-emoji`, `libnss3`, `libatk-bridge2.0-0`, `libdrm2`, `libxkbcommon0`, and `libgbm1`. Sets headless flags (`--no-sandbox --disable-dev-shm-usage`) and `google-chrome` and `chrome` symlinks. |
-| `hugo` | `static-site` | The Hugo Extended binary (`/usr/local/bin/hugo`) with Sass and SCSS support. |
-| `caddy` | `xcaddy` | A custom `caddy` binary that `xcaddy` builds with `github.com/caddy-dns/cloudflare`, `github.com/greenpau/caddy-security`, and `github.com/mholt/caddy-l4`. Includes `go`. |
-| `audit` | `review`, `security`, `lint` | `clang-format`, `clang-tidy`, `cppcheck`, `mypy`, `bandit`, `python3-pytest`, `python3-pytest-cov`, `semgrep` and `ruff` (through `pipx`), `gitleaks`, `osv-scanner`, `hadolint`, `actionlint` (in `/usr/local/bin`), global `typescript` (`tsc`), `@biomejs/biome`, and `knip` (through `npm`), plus `cargo-audit` and `cargo-llvm-cov` when Rust is installed. |
+| Category        | Aliases                           | Installed packages and tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --------------- | --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `core`          | `base`, `cli`                     | `build-essential`, `pkg-config`, `cmake`, `ninja-build`, `ccache`, `fuse3`, `libffi-dev`, `libssl-dev`, `libsqlite3-dev`, `sqlite3`, `ca-certificates`, `curl`, `wget`, `git`, `htop`, `ncdu`, `net-tools`, `iproute2`, `dnsutils`, `rsync`, `unzip`, `zip`, `vim`, `jq`, `ripgrep`, `fd-find`, `shellcheck`, `less`, `procps`, `psmisc`, `lsof`, `strace`, `tree`, `file`, `openssh-client`, `poppler-utils`, `qpdf`, `python3-pypdf`, `python3`, `python3-pip`, `python3-setuptools`, `python3-venv`, `python3-wheel`, `pipx`, `mypy`, `bandit`, `python3-pytest`, `python3-pytest-cov`, `uv` (`/usr/local/bin/uv`), `ruff` (through `pipx`), and `mdformat` with `mdformat-gfm` (through `pipx`). Sets `CMAKE_C_COMPILER_LAUNCHER` and `CMAKE_CXX_COMPILER_LAUNCHER` to `/usr/bin/ccache`. |
+| `go`            | `golang`                          | The upstream Go toolchain in `/usr/local/go` (fallback: `golang-go`), `protobuf-compiler`, and `dlv`, `gopls`, `golangci-lint`, `goimports`, `staticcheck`, `govulncheck`, `protoc-gen-go`, and `protoc-gen-go-grpc` in `/home/agent/go/bin`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `rust`          | `cargo`, `rustup`                 | The `rustup` stable toolchain with `clippy`, `rustfmt`, `rust-analyzer`, and `rust-src`. Also `cargo-audit`, `cargo-llvm-cov`, `clang`, `lld`, `pkg-config`, `libssl-dev`, `libudev-dev`, `libusb-1.0-0-dev`, `protobuf-compiler`, and `sccache`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `esphome`       | `esp`                             | `esphome` (with `pio`, `platformio`, and `piodebuggdb` symlinked from its venv) and `esptool` through `pipx`. Also `libudev-dev`, `libusb-1.0-0-dev`, `udev`, `usbutils`, `cmake`, `ninja-build`, `gperf`, `ccache`, `dfu-util`, `picocom`, and `minicom`. Pre-warms `~/.platformio` and `~/.platformio/penv` for ESP32 and ESP32-S3 (`esp-idf` and `arduino`). Patches `espressif32` builder scripts for `ccache`. Adds PlatformIO toolchains to `PATH`. Sets `ESPHOME_DATA_DIR`, `ESPHOME_NOGITIGNORE`, and `CMAKE_*_COMPILER_LAUNCHER`.                                                                                                                                                                                                                                                    |
+| `embedded-rust` | `esp-rust`                        | The `riscv32imc-unknown-none-elf` and `riscv32imac-unknown-none-elf` Rust targets. Also `espflash`, `cargo-espflash`, and `ldproxy`. Includes `rust`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `chrome`        | `browser`, `chromium`, `devtools` | `chromium`, `chromium-driver`, `xvfb`, `fonts-liberation`, `fonts-noto-color-emoji`, `libnss3`, `libatk-bridge2.0-0`, `libdrm2`, `libxkbcommon0`, and `libgbm1`. Sets headless flags (`--no-sandbox --disable-dev-shm-usage`) and `google-chrome` and `chrome` symlinks.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `hugo`          | `static-site`                     | The Hugo Extended binary (`/usr/local/bin/hugo`) with Sass and SCSS support.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `caddy`         | `xcaddy`                          | A custom `caddy` binary that `xcaddy` builds with `github.com/caddy-dns/cloudflare`, `github.com/greenpau/caddy-security`, and `github.com/mholt/caddy-l4`. Includes `go`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `audit`         | `review`, `security`, `lint`      | `clang-format`, `clang-tidy`, `cppcheck`, `mypy`, `bandit`, `python3-pytest`, `python3-pytest-cov`, `semgrep` and `ruff` (through `pipx`), `gitleaks`, `osv-scanner`, `hadolint`, `actionlint` (in `/usr/local/bin`), global `typescript` (`tsc`), `@biomejs/biome`, and `knip` (through `npm`), plus `cargo-audit` and `cargo-llvm-cov` when Rust is installed.                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 </details>
 
@@ -217,7 +217,7 @@ When you share one directory with `antigravity` under the Workspace Hub, `agbox`
 
 ## 5. Run agents and share project directories
 
-`agbox` mounts no host directory unless you pass a path or `--share-hub`.
+By default, `agbox run` mounts an empty `/workspace` FUSE hub (with zero host paths attached) so you can attach shares live. Pass `--no-share-hub` to omit the empty hub when you pass zero paths.
 
 > [!IMPORTANT]
 > Place all options before the agent name and the shared paths.
@@ -246,15 +246,15 @@ If `agbox-<name>` exists, `agbox run` fails and leaves it unchanged. One excepti
 
 Pass `--net <spec>` (alias `--net-rule`) one or more times to change network access for one run:
 
-| Value | Effect |
-|---|---|
-| `public` | Default. Permits public internet only. |
-| `none` or `--no-net` | Disables all guest networking. |
-| `proxy` | Enforces proxy-only egress through the host proxy (`127.0.0.1:18080`). Conflicts with other `--net` rules and `--no-proxy`. |
-| `host` | Permits public internet and host services. |
-| `private` | Permits public and private networks. |
-| `allow@api.anthropic.com:tcp:443` | Permits only the listed endpoint. Accepts comma-separated rules. |
-| `all` | Permits all outbound traffic. |
+| Value                             | Effect                                                                                                                      |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `public`                          | Default. Permits public internet only.                                                                                      |
+| `none` or `--no-net`              | Disables all guest networking.                                                                                              |
+| `proxy`                           | Enforces proxy-only egress through the host proxy (`127.0.0.1:18080`). Conflicts with other `--net` rules and `--no-proxy`. |
+| `host`                            | Permits public internet and host services.                                                                                  |
+| `private`                         | Permits public and private networks.                                                                                        |
+| `allow@api.anthropic.com:tcp:443` | Permits only the listed endpoint. Accepts comma-separated rules.                                                            |
+| `all`                             | Permits all outbound traffic.                                                                                               |
 
 Every active profile except `all` keeps the deny rules for loopback, link-local, multicast, and cloud metadata ranges. The `private` profile permits private ranges. The `host` profile permits host services and keeps `allow@dns` active. It accepts explicit non-metadata IP or CIDR allow rules while cloud metadata ranges stay blocked.
 
@@ -273,13 +273,13 @@ agbox run antigravity \
   ~/projects/main-app:rw,vcs,as=app
 ```
 
-| Modifier | Effect |
-|---|---|
-| `ro` | Read-only. Writes fail with `EROFS`. The filter hides write permission bits. |
-| `rw` | Read-write. This is the default for `agbox run` unless you pass `--ro`. |
-| `mask` | Hides and write-protects 22 VCS names. This is the default. Alias: `mask-vcs`. |
-| `vcs` | Allows VCS tools (`git`, `jj`, `hg`, `svn`, `bzr`, `sl`). Write-protects hooks, executable config files, and admin entries. |
-| `vcs-hooks` | Like `vcs`, with writable hooks. Needs a writable share. |
+| Modifier    | Effect                                                                                                                                                    |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ro`        | Read-only. Writes fail with `EROFS`. The filter hides write permission bits.                                                                              |
+| `rw`        | Read-write. This is the default for `agbox run` unless you pass `--ro`.                                                                                   |
+| `mask`      | Hides and write-protects 22 VCS names. This is the default. Alias: `mask-vcs`.                                                                            |
+| `vcs`       | Allows VCS tools (`git`, `jj`, `hg`, `svn`, `bzr`, `sl`). Write-protects hooks, executable config files, and admin entries.                               |
+| `vcs-hooks` | Like `vcs`, with writable hooks. Needs a writable share.                                                                                                  |
 | `as=<name>` | Mounts the share at `/workspace/<name>`. Uses up to 128 characters. Rejects `.`, `..`, `:`, `,`, `/`, `\`, whitespace, control characters, and VCS names. |
 
 `agbox` rejects conflicting options. Examples are `--ro` with `--rw`, `:ro,rw` on one share, `:ro` with `:vcs-hooks`, and `:vcs` on a single-file share.
@@ -325,11 +325,11 @@ Rules for `agbox share`:
 
 By default, `agbox run` is disposable. It deletes conversation history on exit. Use `--persist`, `--profile`, or `agbox suspend` for longer work.
 
-| Mechanism | What persists | Fresh root disk each run? | Best for |
-|---|---|---|---|
-| `--persist --name <name>` | Full root disk, installed `apt` packages, build caches, and agent conversations | No | Long-lived workspaces with custom packages or warm build caches |
-| `--profile <name>` | Agent conversations and history on an `ext4` volume (`agbox-profile-<name>`) | Yes | Clean ephemeral root disks with shared conversation history |
-| `agbox suspend` and `agbox resume` | Full root disk and recorded shares for an existing sandbox | No | Pausing an active sandbox to free host CPU, RAM, and FUSE processes |
+| Mechanism                          | What persists                                                                   | Fresh root disk each run? | Best for                                                            |
+| ---------------------------------- | ------------------------------------------------------------------------------- | ------------------------- | ------------------------------------------------------------------- |
+| `--persist --name <name>`          | Full root disk, installed `apt` packages, build caches, and agent conversations | No                        | Long-lived workspaces with custom packages or warm build caches     |
+| `--profile <name>`                 | Agent conversations and history on an `ext4` volume (`agbox-profile-<name>`)    | Yes                       | Clean ephemeral root disks with shared conversation history         |
+| `agbox suspend` and `agbox resume` | Full root disk and recorded shares for an existing sandbox                      | No                        | Pausing an active sandbox to free host CPU, RAM, and FUSE processes |
 
 ```mermaid
 stateDiagram-v2
@@ -439,7 +439,7 @@ Delete a running or suspended sandbox and its `$DATA_DIR/run/<id>` state:
 agbox stop agbox-feature-auth
 ```
 
-Run `agbox status` to show base config, `auth`, `cached_agents`, skills, rules, profiles, and `services` (with linger state). It also shows `remote` (`default_policy` and live bridges), sandboxes, snapshots, and storage.
+Run `agbox status` to show base config, `auth`, `cached_agents`, skills, rules, profiles, and `services` (with linger state). It also shows `remote` (`default_policy` and live bridges), sandboxes (with `share_hub`, share count, and `remote` feature status), snapshots, and storage (including physical disk size).
 
 ## 7. Connect by web interface or Remote Control
 
@@ -510,16 +510,16 @@ The supervisor sends `READY=1` after the first healthy check and `WATCHDOG=1` on
 - **`agy remote-control` (`--remote-control`):** Runs `msb ping` and checks `agy remote-control status`.
 - **Command mode (`--cmd`):** Sends `READY=1` after the sandbox starts. It runs `msb ping` every 15 seconds while the command stays active. It exits non-zero after 3 consecutive failed `msb ping` checks.
 
-| Subcommand | Flags and behavior |
-|---|---|
-| `add <name> [run-opts] ...` | Saves a headless spec. Accepts `--force`, `--enable`, `--now`, `--no-linger`, and `--env-file PATH`. |
-| `list`, `status` | Lists configured services and prints `systemd-logind` user linger state. |
-| `enable <name>` | Installs `agbox@.service`, enables user linger (unless `--no-linger`), and enables the unit. Pass `--now` to start it. |
-| `disable <name>` | Disables `agbox@<name>.service` at boot. Pass `--now` to stop it immediately. |
-| `start\|stop\|restart <name>` | Starts, stops, or restarts `agbox@<name>.service`. |
-| `logs <name>` | Prints journal logs for `agbox@<name>.service`. Accepts `-f` (`--follow`) and `-n N` (`--lines N`). |
-| `rm <name>` | Stops and disables `agbox@<name>.service`, then deletes its spec. Pass `--force` to ignore unit errors. |
-| `linger [status\|enable]` | Prints or enables `systemd-logind` user linger for boot without login. |
+| Subcommand                    | Flags and behavior                                                                                                     |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `add <name> [run-opts] ...`   | Saves a headless spec. Accepts `--force`, `--enable`, `--now`, `--no-linger`, and `--env-file PATH`.                   |
+| `list`, `status`              | Lists configured services and prints `systemd-logind` user linger state.                                               |
+| `enable <name>`               | Installs `agbox@.service`, enables user linger (unless `--no-linger`), and enables the unit. Pass `--now` to start it. |
+| `disable <name>`              | Disables `agbox@<name>.service` at boot. Pass `--now` to stop it immediately.                                          |
+| `start\|stop\|restart <name>` | Starts, stops, or restarts `agbox@<name>.service`.                                                                     |
+| `logs <name>`                 | Prints journal logs for `agbox@<name>.service`. Accepts `-f` (`--follow`) and `-n N` (`--lines N`).                    |
+| `rm <name>`                   | Stops and disables `agbox@<name>.service`, then deletes its spec. Pass `--force` to ignore unit errors.                |
+| `linger [status\|enable]`     | Prints or enables `systemd-logind` user linger for boot without login.                                                 |
 
 ```bash
 # Save a persistent Remote Control service and enable it at boot
@@ -533,6 +533,8 @@ agbox service enable --now web
 
 # Inspect services, user linger state, and journal logs
 agbox service list
+agbox service show work
+agbox service set work --cpus 8 --memory 16G --add-share ~/projects/docs:ro --restart
 agbox service logs -f work
 agbox service linger status
 
@@ -632,40 +634,40 @@ Every decision needs a letter plus Enter. Bare Enter, EOF, or timeout defaults t
 
 **Phase 1 (request review):**
 
-| Key | Action |
-|---|---|
-| `a` | Approve the request as shown. |
-| `o` | Approve the request and enable Phase 2 output review (shown when output review is off). |
-| `l` | Approve a `--stream` command for live-streamed execution without Phase 2 output review. |
-| `s` | Approve this exact command for the session (shown only when stdin is empty and executable is not an interpreter). |
+| Key | Action                                                                                                                               |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `a` | Approve the request as shown.                                                                                                        |
+| `o` | Approve the request and enable Phase 2 output review (shown when output review is off).                                              |
+| `l` | Approve a `--stream` command for live-streamed execution without Phase 2 output review.                                              |
+| `s` | Approve this exact command for the session (shown only when stdin is empty and executable is not an interpreter).                    |
 | `e` | Edit the request JSON in a hardened `$EDITOR` (`tmpfs` temp file, no swap or history). Re-checks policy before returning to Phase 1. |
-| `i` | Edit non-empty UTF-8 stdin in `$EDITOR` and return to Phase 1. |
-| `v` | View full sanitized stdin in `$PAGER` (shown when stdin is non-empty). |
-| `m` | Deny with a one-line operator note sent back to the guest. |
-| `d` | Deny with uniform `exit 126` (default on bare Enter or timeout). |
+| `i` | Edit non-empty UTF-8 stdin in `$EDITOR` and return to Phase 1.                                                                       |
+| `v` | View full sanitized stdin in `$PAGER` (shown when stdin is non-empty).                                                               |
+| `m` | Deny with a one-line operator note sent back to the guest.                                                                           |
+| `d` | Deny with uniform `exit 126` (default on bare Enter or timeout).                                                                     |
 
 **Phase 2 (output review, enabled with `--output-review`, policy, or `[o]`):**
 
-| Key | Action |
-|---|---|
-| `a` | Approve and send output and exit code to the guest. When redacted, `agbox-remote` prints `the host broker redacted <N> secret pattern(s).`. |
-| `v` | View full sanitized output in `$PAGER` (shown when output is non-empty). |
-| `r` | Redact the single non-empty UTF-8 stream in `$EDITOR` and return to Phase 2. |
-| `r1`, `r2` | Redact stdout (`r1`) or stderr (`r2`) when both streams are non-empty UTF-8. |
-| `x` | Drop output streams and return only the exit code. `agbox-remote` prints `the operator dropped command output.`. |
-| `m` | Deny with a one-line operator note. |
-| `d` | Deny and drop the entire response with uniform `exit 126` (default). |
+| Key        | Action                                                                                                                                      |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `a`        | Approve and send output and exit code to the guest. When redacted, `agbox-remote` prints `the host broker redacted <N> secret pattern(s).`. |
+| `v`        | View full sanitized output in `$PAGER` (shown when output is non-empty).                                                                    |
+| `r`        | Redact the single non-empty UTF-8 stream in `$EDITOR` and return to Phase 2.                                                                |
+| `r1`, `r2` | Redact stdout (`r1`) or stderr (`r2`) when both streams are non-empty UTF-8.                                                                |
+| `x`        | Drop output streams and return only the exit code. `agbox-remote` prints `the operator dropped command output.`.                            |
+| `m`        | Deny with a one-line operator note.                                                                                                         |
+| `d`        | Deny and drop the entire response with uniform `exit 126` (default).                                                                        |
 
 **Idle menu (when no request is active):**
 
-| Key | Action |
-|---|---|
-| `w` | Switch the attached sandbox. |
+| Key | Action                                                                               |
+| --- | ------------------------------------------------------------------------------------ |
+| `w` | Switch the attached sandbox.                                                         |
 | `n` | Connect or disconnect a remote daemon (`HOST:PORT`) without restarting the reviewer. |
-| `t` | Toggle Phase 2 output review for subsequent runs. |
-| `c` | List or clear temporary session approvals. |
-| `k` | Cancel an active live-streamed remote command. |
-| `q` | Send `BYE` and exit cleanly. |
+| `t` | Toggle Phase 2 output review for subsequent runs.                                    |
+| `c` | List or clear temporary session approvals.                                           |
+| `k` | Cancel an active live-streamed remote command.                                       |
+| `q` | Send `BYE` and exit cleanly.                                                         |
 
 </details>
 
@@ -674,62 +676,62 @@ Every decision needs a letter plus Enter. Bare Enter, EOF, or timeout defaults t
 
 **`agbox remote serve [options]`:**
 
-| Option | Effect |
-|---|---|
-| `--listen IP[:PORT]` | Bind a specific IP or `IP:PORT` (default: all interfaces, ephemeral port). |
-| `--port PORT` | Bind a specific port. Conflicts with `--listen IP:PORT`. |
-| `--allow-from CIDR,...` | Permit only matching source IPs or CIDRs (repeatable). |
-| `--allow-cwd DIR` | Restrict remote working directories to `DIR` (repeatable, canonicalized). |
-| `--path DIR:...` | Override remote `PATH` before sanitization. Conflicts with `--strict-path`. |
-| `--strict-path` | Limit remote `PATH` to trusted system directories only. |
-| `--pass-env VAR` | Forward safe host variable `VAR` to remote commands (repeatable, rejects `LD_*`, `PATH`, and shell hooks). |
-| `--max-output BYTES` | Cap combined stdout and stderr (default `256K`, max `2M`). |
-| `--max-stdin BYTES` | Cap stdin payload size (default `256K`, max `256K`). |
-| `--exec-timeout DUR` | Cap remote command duration (default `300s`). |
-| `--idle-timeout DUR` | Exit after idle duration (default `4h`). |
-| `--reconnect-grace DUR` | Hold pinned peer identity after TCP drop (default `5m`). |
-| `--allow-new-privs` | Disable `PR_SET_NO_NEW_PRIVS` on child processes. |
-| `--allow-root` | Allow running the daemon as `root`. |
+| Option                  | Effect                                                                                                     |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `--listen IP[:PORT]`    | Bind a specific IP or `IP:PORT` (default: all interfaces, ephemeral port).                                 |
+| `--port PORT`           | Bind a specific port. Conflicts with `--listen IP:PORT`.                                                   |
+| `--allow-from CIDR,...` | Permit only matching source IPs or CIDRs (repeatable).                                                     |
+| `--allow-cwd DIR`       | Restrict remote working directories to `DIR` (repeatable, canonicalized).                                  |
+| `--path DIR:...`        | Override remote `PATH` before sanitization. Conflicts with `--strict-path`.                                |
+| `--strict-path`         | Limit remote `PATH` to trusted system directories only.                                                    |
+| `--pass-env VAR`        | Forward safe host variable `VAR` to remote commands (repeatable, rejects `LD_*`, `PATH`, and shell hooks). |
+| `--max-output BYTES`    | Cap combined stdout and stderr (default `256K`, max `2M`).                                                 |
+| `--max-stdin BYTES`     | Cap stdin payload size (default `256K`, max `256K`).                                                       |
+| `--exec-timeout DUR`    | Cap remote command duration (default `300s`).                                                              |
+| `--idle-timeout DUR`    | Exit after idle duration (default `4h`).                                                                   |
+| `--reconnect-grace DUR` | Hold pinned peer identity after TCP drop (default `5m`).                                                   |
+| `--allow-new-privs`     | Disable `PR_SET_NO_NEW_PRIVS` on child processes.                                                          |
+| `--allow-root`          | Allow running the daemon as `root`.                                                                        |
 
 **`agbox remote connect [options] <HOST:PORT>`:**
 
-| Option | Effect |
-|---|---|
-| `--sandbox NAME` | Attach to `NAME` (`foo` or `agbox-foo`) and re-attach across restarts. |
-| `--policy PATH` | Load and hot-reload JSON policy (default: `$DATA_DIR/remote-policy.json`). |
-| `--no-policy` | Ignore `$DATA_DIR/remote-policy.json` and prompt on every command. |
-| `--no-proxy` | Do not attach to the sandbox `proxy.sock`. |
-| `--output-review` | Enable Phase 2 output review on every executed command. |
-| `--response-review` | Enable Phase 2 review on every proxy response. |
-| `--redact-pattern REGEX` | Add an extra baseline secret redaction regex (repeatable). |
-| `--max-output BYTES` | Cap combined stdout and stderr (default `256K`, max `2M`). |
-| `--ask-timeout DUR` | Phase 1 and Phase 2 review timeout (default `120s`). |
-| `--audit-log PATH` | Write redacted JSONL audit log (default: `$DATA_DIR/remote-audit.jsonl`). |
-| `--allow-root` | Allow running the broker as `root`. |
+| Option                   | Effect                                                                     |
+| ------------------------ | -------------------------------------------------------------------------- |
+| `--sandbox NAME`         | Attach to `NAME` (`foo` or `agbox-foo`) and re-attach across restarts.     |
+| `--policy PATH`          | Load and hot-reload JSON policy (default: `$DATA_DIR/remote-policy.json`). |
+| `--no-policy`            | Ignore `$DATA_DIR/remote-policy.json` and prompt on every command.         |
+| `--no-proxy`             | Do not attach to the sandbox `proxy.sock`.                                 |
+| `--output-review`        | Enable Phase 2 output review on every executed command.                    |
+| `--response-review`      | Enable Phase 2 review on every proxy response.                             |
+| `--redact-pattern REGEX` | Add an extra baseline secret redaction regex (repeatable).                 |
+| `--max-output BYTES`     | Cap combined stdout and stderr (default `256K`, max `2M`).                 |
+| `--ask-timeout DUR`      | Phase 1 and Phase 2 review timeout (default `120s`).                       |
+| `--audit-log PATH`       | Write redacted JSONL audit log (default: `$DATA_DIR/remote-audit.jsonl`).  |
+| `--allow-root`           | Allow running the broker as `root`.                                        |
 
 **`agbox remote policy <init|check|test>`:**
 
-| Subcommand | Purpose |
-|---|---|
-| `init [--output PATH] [--force]` | Write starter policy JSON at mode `0600` (default: `$DATA_DIR/remote-policy.json`). |
-| `check [--policy PATH \| PATH]` | Check policy syntax, file permissions, and GTFOBins warnings. |
-| `test [--policy PATH] [--cwd DIR] [--stdin] [--] <EXEC> [ARG...]` | Dry-run policy evaluation for one command without connecting. |
+| Subcommand                                                        | Purpose                                                                             |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `init [--output PATH] [--force]`                                  | Write starter policy JSON at mode `0600` (default: `$DATA_DIR/remote-policy.json`). |
+| `check [--policy PATH \| PATH]`                                   | Check policy syntax, file permissions, and GTFOBins warnings.                       |
+| `test [--policy PATH] [--cwd DIR] [--stdin] [--] <EXEC> [ARG...]` | Dry-run policy evaluation for one command without connecting.                       |
 
 **In-VM `agbox-remote [options] [--] <EXECUTABLE> [ARG...]`:**
 
-| Option or exit code | Meaning |
-|---|---|
-| `--cwd DIR` | Absolute remote working directory. |
-| `--exec-timeout DUR` | Requested timeout in seconds or Go duration (max `24h`, alias: `--timeout`). |
-| `--reason "TEXT"` | Short explanation shown to the host operator during Phase 1 review. |
-| `--stdin` | Read opt-in stdin from a pipe, heredoc, or file redirect (max 256 KiB, rejects TTY). |
-| `--stdin-file PATH` | Read opt-in stdin from a regular guest file only (rejects non-regular files, max 256 KiB). |
-| `--stream` | Stream stdin, stdout, and stderr in real time over pipes (no PTY). Incompatible with `--stdin-file` and output review. |
-| Exit `0..255` | Remote command exit code on completed runs. |
-| Exit `126` | Command denied by policy or operator, or no host broker attached. |
-| Exit `124` | Approved command timed out on the remote machine. |
-| Exit `2` | Local `agbox-remote` flag, path, or stdin size error. |
-| Exit `130` or `143` | Cancelled locally by `SIGINT` or `SIGTERM` (also cancels remote execution). |
+| Option or exit code  | Meaning                                                                                                                |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `--cwd DIR`          | Absolute remote working directory.                                                                                     |
+| `--exec-timeout DUR` | Requested timeout in seconds or Go duration (max `24h`, alias: `--timeout`).                                           |
+| `--reason "TEXT"`    | Short explanation shown to the host operator during Phase 1 review.                                                    |
+| `--stdin`            | Read opt-in stdin from a pipe, heredoc, or file redirect (max 256 KiB, rejects TTY).                                   |
+| `--stdin-file PATH`  | Read opt-in stdin from a regular guest file only (rejects non-regular files, max 256 KiB).                             |
+| `--stream`           | Stream stdin, stdout, and stderr in real time over pipes (no PTY). Incompatible with `--stdin-file` and output review. |
+| Exit `0..255`        | Remote command exit code on completed runs.                                                                            |
+| Exit `126`           | Command denied by policy or operator, or no host broker attached.                                                      |
+| Exit `124`           | Approved command timed out on the remote machine.                                                                      |
+| Exit `2`             | Local `agbox-remote` flag, path, or stdin size error.                                                                  |
+| Exit `130` or `143`  | Cancelled locally by `SIGINT` or `SIGTERM` (also cancels remote execution).                                            |
 
 </details>
 
@@ -772,12 +774,12 @@ agbox proxy policy test --method GET https://api.github.com/repos/foo/bar
 
 **Proxy review keys (Phase 1 and Phase 2):**
 
-| Phase | Key | Action |
-|---|---|---|
-| Phase 1 | `a`, `o` | Allow once (`a`), or allow once with Phase 2 response review (`o`). |
-| Phase 1 | `s`, `sd`, `dd` | Allow exact path for session (`s`), allow domain for session (`sd`), or deny domain (`dd`). |
-| Phase 1 | `sp` | Save a literal allow rule to the active policy file. |
-| Phase 1 | `v`, `d` | View full request in `$PAGER` (`v`), or deny (`d`, default). |
+| Phase   | Key                | Action                                                                                               |
+| ------- | ------------------ | ---------------------------------------------------------------------------------------------------- |
+| Phase 1 | `a`, `o`           | Allow once (`a`), or allow once with Phase 2 response review (`o`).                                  |
+| Phase 1 | `s`, `sd`, `dd`    | Allow exact path for session (`s`), allow domain for session (`sd`), or deny domain (`dd`).          |
+| Phase 1 | `sp`               | Save a literal allow rule to the active policy file.                                                 |
+| Phase 1 | `v`, `d`           | View full request in `$PAGER` (`v`), or deny (`d`, default).                                         |
 | Phase 2 | `a`, `v`, `r`, `d` | Approve (`a`), view in `$PAGER` (`v`), redact UTF-8 body in `$EDITOR` (`r`), or deny (`d`, default). |
 
 **Policy files and persistent resume:**
@@ -845,29 +847,29 @@ Pass `--no-snap` to keep edits in `agbox-base` without a new snapshot.
 
 Run `agbox <mode> --help` for the flags of each mode. Run `agbox --help` for the full list.
 
-| Command | Purpose |
-|---|---|
-| `agbox setup` | Checks `msb`, `/dev/kvm`, FUSE, and runs a sandbox smoke test. |
-| `agbox version` | Prints the version. `agbox --version` does the same. |
-| `agbox completion bash` | Prints the bash completion script to `stdout`. |
-| `agbox create-base [--force] [--add <categories>] <opencode\|antigravity\|both>` | Creates the base sandbox and saves `agbox:vN`. |
-| `agbox edit-base [--add <categories>] [--list] [--shell] [--cmd "shell"] [--no-snap] [categories...]` | Changes the base sandbox. Saves `agbox:v<N+1>` unless you pass `--no-snap`. |
-| `agbox update [antigravity\|opencode\|both\|status\|clear [antigravity\|opencode\|all]]` | Caches checked agent binaries in `$DATA_DIR/agents`. |
-| `agbox auth [antigravity\|opencode\|status\|logout [antigravity\|opencode\|all]]` | Signs in inside a disposable sandbox and saves credentials. |
-| `agbox skills [list\|add [--force] <path>\|rm <name>]` | Manages global skills. |
-| `agbox rules [list\|add [--force] [--name NAME] <file.md>\|show [<name>]\|rm <name\|--all>]` | Manages global rules. |
-| `agbox profile [list\|create [--size SIZE] <name>\|rm [--force] <name>]` | Manages `ext4` conversation profiles. |
-| `agbox share <list\|add\|set\|rm> <sandbox> [...]` | Manages `/workspace` shares on a running or suspended sandbox. |
-| `agbox service <list\|add\|enable\|disable\|start\|stop\|restart\|logs\|rm\|linger> [...]` | Manages `systemd --user` services (`agbox@.service`) that start at boot and stay active after logout. |
-| `agbox remote <serve\|connect\|policy> [...]` | Runs the remote command daemon, pairs a host approval broker with a sandbox, or manages policy files. |
-| `agbox review [options] [<HOST:PORT>]` | Reviews and approves HTTP/HTTPS proxy requests and remote commands in one terminal. |
-| `agbox proxy policy <init\|check\|test> [...]` | Creates, checks, or dry-runs HTTP/HTTPS proxy policy files. |
-| `agbox run [options] [opencode\|antigravity] [path[:opts]...]` | Restores a sandbox and runs an agent or command. |
-| `agbox suspend <sandbox>` | Stops a sandbox, keeps its root disk, and unmounts its shares. |
-| `agbox resume [-d] [-c] [-s\|--session ID] [--no-auth] [--no-skills] [--no-rules] [--no-agent-cache] <sandbox>` | Checks shares, mounts FUSE, starts the sandbox, and restarts its agent. |
-| `agbox stop <sandbox>` | Deletes a running or suspended sandbox and unmounts its shares. |
-| `agbox remove [-y]` | Deletes all `agbox` state. See [Delete all state](#delete-all-state-agbox-remove). |
-| `agbox status` | Shows base config, `auth`, `cached_agents`, skills, rules, profiles, `services`, `remote` (`default_policy` and live bridges), sandboxes, snapshots, and storage. |
+| Command                                                                                                         | Purpose                                                                                                                                                                                                                |
+| --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agbox setup`                                                                                                   | Checks `msb`, `/dev/kvm`, FUSE, and runs a sandbox smoke test.                                                                                                                                                         |
+| `agbox version`                                                                                                 | Prints the version. `agbox --version` does the same.                                                                                                                                                                   |
+| `agbox completion bash`                                                                                         | Prints the bash completion script to `stdout`.                                                                                                                                                                         |
+| `agbox create-base [--force] [--add <categories>] <opencode\|antigravity\|both>`                                | Creates the base sandbox and saves `agbox:vN`.                                                                                                                                                                         |
+| `agbox edit-base [--add <categories>] [--list] [--shell] [--cmd "shell"] [--no-snap] [categories...]`           | Changes the base sandbox. Saves `agbox:v<N+1>` unless you pass `--no-snap`.                                                                                                                                            |
+| `agbox update [antigravity\|opencode\|both\|status\|clear [antigravity\|opencode\|all]]`                        | Caches checked agent binaries in `$DATA_DIR/agents`.                                                                                                                                                                   |
+| `agbox auth [antigravity\|opencode\|status\|logout [antigravity\|opencode\|all]]`                               | Signs in inside a disposable sandbox and saves credentials.                                                                                                                                                            |
+| `agbox skills [list\|add [--force] <path>\|rm <name>]`                                                          | Manages global skills.                                                                                                                                                                                                 |
+| `agbox rules [list\|add [--force] [--name NAME] <file.md>\|show [<name>]\|rm <name\|--all>]`                    | Manages global rules.                                                                                                                                                                                                  |
+| `agbox profile [list\|create [--size SIZE] <name>\|rm [--force] <name>]`                                        | Manages `ext4` conversation profiles.                                                                                                                                                                                  |
+| `agbox share <list\|add\|set\|rm> <sandbox> [...]`                                                              | Manages `/workspace` shares on a running or suspended sandbox.                                                                                                                                                         |
+| `agbox service <list\|show\|set\|add\|enable\|disable\|start\|stop\|restart\|logs\|rm\|linger> [...]`           | Manages `systemd --user` services (`agbox@.service`) that start at boot and stay active after logout.                                                                                                                  |
+| `agbox remote <serve\|connect\|policy> [...]`                                                                   | Runs the remote command daemon, pairs a host approval broker with a sandbox, or manages policy files.                                                                                                                  |
+| `agbox review [options] [<HOST:PORT>]`                                                                          | Reviews and approves HTTP/HTTPS proxy requests and remote commands in one terminal.                                                                                                                                    |
+| `agbox proxy policy <init\|check\|test> [...]`                                                                  | Creates, checks, or dry-runs HTTP/HTTPS proxy policy files.                                                                                                                                                            |
+| `agbox run [options] [opencode\|antigravity] [path[:opts]...]`                                                  | Restores a sandbox and runs an agent or command.                                                                                                                                                                       |
+| `agbox suspend <sandbox>`                                                                                       | Stops a sandbox, keeps its root disk, and unmounts its shares.                                                                                                                                                         |
+| `agbox resume [-d] [-c] [-s\|--session ID] [--no-auth] [--no-skills] [--no-rules] [--no-agent-cache] <sandbox>` | Checks shares, mounts FUSE, starts the sandbox, and restarts its agent.                                                                                                                                                |
+| `agbox stop <sandbox>`                                                                                          | Deletes a running or suspended sandbox and unmounts its shares.                                                                                                                                                        |
+| `agbox remove [-y]`                                                                                             | Deletes all `agbox` state. See [Delete all state](#delete-all-state-agbox-remove).                                                                                                                                     |
+| `agbox status`                                                                                                  | Shows base config, `auth`, `cached_agents`, skills, rules, profiles, `services`, `remote` (`default_policy` and live bridges), sandboxes (with feature status), snapshots, and storage (including physical disk size). |
 
 Every mode (including `version` and `--version`) rejects host `root` unless you pass `--allow-root` or set `AGBOX_ALLOW_ROOT=1`.
 
@@ -875,39 +877,40 @@ Every mode (including `version` and `--version`) rejects host `root` unless you 
 
 Place all options before the agent name and the paths.
 
-| Option | Effect |
-|---|---|
-| `--name NAME` | Names the sandbox `agbox-NAME` instead of `agbox-run-<pid>`. |
-| `--persist` | Keeps the named sandbox on exit and resumes it on a repeat run. |
-| `--profile NAME` | Mounts the `ext4` profile `agbox-profile-NAME` for conversations. |
-| `-c`, `--continue` | Continues the latest conversation in terminal mode. |
-| `-s ID`, `--session ID` | Continues conversation `ID`. Alias: `--conversation`. |
-| `--no-auth` | Skips saved credentials from `$DATA_DIR/auth`. |
-| `--no-skills` | Skips global skills from `$DATA_DIR/skills`. |
-| `--no-rules` | Skips global rules from `$DATA_DIR/rules`. |
-| `--no-agent-cache` | Skips cached agent binaries from `$DATA_DIR/agents`. |
-| `--remote` | Requires the remote FUSE bridge (enabled by default). |
-| `--no-remote` | Disables the remote FUSE bridge (distinct from `--remote-control`). |
-| `--proxy` | Enables the in-VM HTTP/HTTPS proxy (`127.0.0.1:18080`) on top of the configured `--net` profile. |
-| `--no-proxy` | Disables the in-VM HTTP/HTTPS proxy. |
-| `--proxy-policy PATH` | Uses `PATH` as the host proxy policy or unified policy file. |
-| `--proxy-opt-in` | Exports `AGBOX_PROXY_URL` and CA trust without setting global `HTTP_PROXY` or `HTTPS_PROXY`. |
-| `--share PATH[:OPTS]` | Shares a host path. Modifiers: `ro`, `rw`, `mask`, `vcs`, `vcs-hooks`, `as=NAME`. |
-| `--share-hub` | Mounts an empty `/workspace` hub for live shares. |
-| `--ro`, `--rw` | Sets the default share access. Rejects a conflicting modifier. |
-| `--mask-vcs` | Masks VCS metadata in directory shares. This is the default. |
-| `--vcs` | Allows VCS metadata and write-protects hooks. |
-| `--vcs-hooks` | Allows VCS metadata and writable hooks on writable shares. |
-| `--no-mask` | Disables the FUSE VCS filter and exposes `.git` to the guest. |
-| `--serve` | Runs `opencode serve` and binds the web UI to `127.0.0.1`. |
-| `--port N` | Uses the fixed loopback port `N` for `--serve`. The default is random. |
-| `--probe` | With `--serve`: waits for `/doc`, then exits. Do not combine with `-d` or `--persist`. |
-| `--remote-control` | Runs `agy` with Remote Control for `antigravity.google.com`. |
-| `-d`, `--detach` | Keeps `--serve` or `--remote-control` running in the background. |
-| `--cmd "shell"` | Runs one command in the sandbox and exits. |
-| `--no-net` | Disables guest networking. |
-| `--net SPEC` | Sets a network profile or rule. Repeatable. See [Network profiles](#network-profiles). |
-| `--cpus N`, `--memory SIZE` | Overrides the vCPU count or RAM size for this run. |
+| Option                      | Effect                                                                                           |
+| --------------------------- | ------------------------------------------------------------------------------------------------ |
+| `--name NAME`               | Names the sandbox `agbox-NAME` instead of `agbox-run-<pid>`.                                     |
+| `--persist`                 | Keeps the named sandbox on exit and resumes it on a repeat run.                                  |
+| `--profile NAME`            | Mounts the `ext4` profile `agbox-profile-NAME` for conversations.                                |
+| `-c`, `--continue`          | Continues the latest conversation in terminal mode.                                              |
+| `-s ID`, `--session ID`     | Continues conversation `ID`. Alias: `--conversation`.                                            |
+| `--no-auth`                 | Skips saved credentials from `$DATA_DIR/auth`.                                                   |
+| `--no-skills`               | Skips global skills from `$DATA_DIR/skills`.                                                     |
+| `--no-rules`                | Skips global rules from `$DATA_DIR/rules`.                                                       |
+| `--no-agent-cache`          | Skips cached agent binaries from `$DATA_DIR/agents`.                                             |
+| `--remote`                  | Requires the remote FUSE bridge (enabled by default).                                            |
+| `--no-remote`               | Disables the remote FUSE bridge (distinct from `--remote-control`).                              |
+| `--proxy`                   | Enables the in-VM HTTP/HTTPS proxy (`127.0.0.1:18080`) on top of the configured `--net` profile. |
+| `--no-proxy`                | Disables the in-VM HTTP/HTTPS proxy.                                                             |
+| `--proxy-policy PATH`       | Uses `PATH` as the host proxy policy or unified policy file.                                     |
+| `--proxy-opt-in`            | Exports `AGBOX_PROXY_URL` and CA trust without setting global `HTTP_PROXY` or `HTTPS_PROXY`.     |
+| `--share PATH[:OPTS]`       | Shares a host path. Modifiers: `ro`, `rw`, `mask`, `vcs`, `vcs-hooks`, `as=NAME`.                |
+| `--share-hub`               | Requires the `/workspace` FUSE hub for live shares (enabled by default when masking is active).  |
+| `--no-share-hub`            | Disables the empty `/workspace` FUSE hub when you pass no paths.                                 |
+| `--ro`, `--rw`              | Sets the default share access. Rejects a conflicting modifier.                                   |
+| `--mask-vcs`                | Masks VCS metadata in directory shares. This is the default.                                     |
+| `--vcs`                     | Allows VCS metadata and write-protects hooks.                                                    |
+| `--vcs-hooks`               | Allows VCS metadata and writable hooks on writable shares.                                       |
+| `--no-mask`                 | Disables the FUSE VCS filter and exposes `.git` to the guest.                                    |
+| `--serve`                   | Runs `opencode serve` and binds the web UI to `127.0.0.1`.                                       |
+| `--port N`                  | Uses the fixed loopback port `N` for `--serve`. The default is random.                           |
+| `--probe`                   | With `--serve`: waits for `/doc`, then exits. Do not combine with `-d` or `--persist`.           |
+| `--remote-control`          | Runs `agy` with Remote Control for `antigravity.google.com`.                                     |
+| `-d`, `--detach`            | Keeps `--serve` or `--remote-control` running in the background.                                 |
+| `--cmd "shell"`             | Runs one command in the sandbox and exits.                                                       |
+| `--no-net`                  | Disables guest networking.                                                                       |
+| `--net SPEC`                | Sets a network profile or rule. Repeatable. See [Network profiles](#network-profiles).           |
+| `--cpus N`, `--memory SIZE` | Overrides the vCPU count or RAM size for this run.                                               |
 
 Options also accept the `--name=NAME` form. A `--` argument ends option parsing.
 
@@ -916,27 +919,27 @@ Options also accept the `--name=NAME` form. A `--` argument ends option parsing.
 
 ### Environment variables
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `AGBOX_DATA_DIR` | `~/.local/share/agbox` | Host directory for `config`, `auth`, `agents`, `skills`, `rules`, `profiles`, `services`, and `run/<id>`. |
-| `MSB_HOME` | `~/.microsandbox` | Host directory for `msb` runtime state, base snapshots, and profile volumes. |
-| `XDG_CONFIG_HOME` | `~/.config` | Base directory for systemd user units (`$XDG_CONFIG_HOME/systemd/user/agbox@.service`). Must be an absolute path. |
-| `XDG_DATA_HOME` | `~/.local/share` | Base directory for default bash completion installs. |
-| `AGBOX_INSTALL_DIR` | `~/.local/bin` (`/usr/local/bin` for `root`) | Directory where `install.sh` installs the binary. |
-| `AGBOX_COMPLETION_DIR` | `~/.local/share/bash-completion/completions` (`/usr/share/bash-completion/completions` for `root`) | Directory where `install.sh` installs the bash completion script. |
-| `AGBOX_ALLOW_ROOT` | `0` | Set to `1` to let `install.sh` and `agbox` run as `root`. |
-| `AGBOX_CPUS` | `4` | Default vCPU count for `create-base` and `run`. |
-| `AGBOX_MEMORY` | `8G` | Default guest RAM size for `create-base` and `run`. |
-| `AGBOX_ROOT_DISK` | `50G` | Default sparse root disk size for `create-base` and `edit-base`. |
-| `AGBOX_PROFILE_DISK` | `10G` | Default `ext4` disk size for `agbox profile create` and `run --profile`. |
-| `AGBOX_MASK_VCS` | `strict` | VCS filter policy: `strict`, `auto`, or `off`. |
-| `AGBOX_REMOTE` | `1` | Enables or disables the remote FUSE bridge on `agbox run` and `agbox service add`. Accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` and rejects invalid values. |
-| `AGBOX_PROXY` | `0` | Enables or disables the proxy FUSE bridge on `agbox run` and `agbox service add`. Accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` and rejects invalid values. |
-| `AGBOX_ALLOW_OUTSIDE_HOME` | `0` | Set to `1` to allow shares outside `$HOME`. The blocklists still apply. |
-| `AGBOX_OPENCODE_VERSION` | `latest` | The npm version or tag of `opencode-ai` for `create-base` and `update`. |
-| `AGBOX_AGY_INSTALLER_URL` | `https://antigravity.google/cli/install.sh` | The `agy` installer URL for `create-base` and `update`. It must use HTTPS. |
-| `OPENCODE_SERVER_PASSWORD` | unset | HTTP Basic Auth password for `agbox run --serve`. |
-| `OPENCODE_SERVER_USERNAME` | `opencode` | HTTP Basic Auth username for `agbox run --serve`. |
+| Variable                   | Default                                                                                            | Purpose                                                                                                                                                                |
+| -------------------------- | -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AGBOX_DATA_DIR`           | `~/.local/share/agbox`                                                                             | Host directory for `config`, `auth`, `agents`, `skills`, `rules`, `profiles`, `services`, and `run/<id>`.                                                              |
+| `MSB_HOME`                 | `~/.microsandbox`                                                                                  | Host directory for `msb` runtime state, base snapshots, and profile volumes.                                                                                           |
+| `XDG_CONFIG_HOME`          | `~/.config`                                                                                        | Base directory for systemd user units (`$XDG_CONFIG_HOME/systemd/user/agbox@.service`). Must be an absolute path.                                                      |
+| `XDG_DATA_HOME`            | `~/.local/share`                                                                                   | Base directory for default bash completion installs.                                                                                                                   |
+| `AGBOX_INSTALL_DIR`        | `~/.local/bin` (`/usr/local/bin` for `root`)                                                       | Directory where `install.sh` installs the binary.                                                                                                                      |
+| `AGBOX_COMPLETION_DIR`     | `~/.local/share/bash-completion/completions` (`/usr/share/bash-completion/completions` for `root`) | Directory where `install.sh` installs the bash completion script.                                                                                                      |
+| `AGBOX_ALLOW_ROOT`         | `0`                                                                                                | Set to `1` to let `install.sh` and `agbox` run as `root`.                                                                                                              |
+| `AGBOX_CPUS`               | `max(4, floor(80% host CPUs))`                                                                     | Default vCPU count for `create-base` and `run`.                                                                                                                        |
+| `AGBOX_MEMORY`             | `max(8G, floor(50% host RAM))`                                                                     | Default guest RAM size for `create-base` and `run`.                                                                                                                    |
+| `AGBOX_ROOT_DISK`          | `50G`                                                                                              | Default sparse root disk size for `create-base` and `edit-base`.                                                                                                       |
+| `AGBOX_PROFILE_DISK`       | `10G`                                                                                              | Default `ext4` disk size for `agbox profile create` and `run --profile`.                                                                                               |
+| `AGBOX_MASK_VCS`           | `strict`                                                                                           | VCS filter policy: `strict`, `auto`, or `off`.                                                                                                                         |
+| `AGBOX_REMOTE`             | `1`                                                                                                | Enables or disables the remote FUSE bridge on `agbox run` and `agbox service add`. Accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` and rejects invalid values. |
+| `AGBOX_PROXY`              | `0`                                                                                                | Enables or disables the proxy FUSE bridge on `agbox run` and `agbox service add`. Accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` and rejects invalid values.  |
+| `AGBOX_ALLOW_OUTSIDE_HOME` | `0`                                                                                                | Set to `1` to allow shares outside `$HOME`. The blocklists still apply.                                                                                                |
+| `AGBOX_OPENCODE_VERSION`   | `latest`                                                                                           | The npm version or tag of `opencode-ai` for `create-base` and `update`.                                                                                                |
+| `AGBOX_AGY_INSTALLER_URL`  | `https://antigravity.google/cli/install.sh`                                                        | The `agy` installer URL for `create-base` and `update`. It must use HTTPS.                                                                                             |
+| `OPENCODE_SERVER_PASSWORD` | unset                                                                                              | HTTP Basic Auth password for `agbox run --serve`.                                                                                                                      |
+| `OPENCODE_SERVER_USERNAME` | `opencode`                                                                                         | HTTP Basic Auth username for `agbox run --serve`.                                                                                                                      |
 
 The values `1`, `true`, and `yes` mean `strict` for `AGBOX_MASK_VCS`. The values `0`, `false`, and `no` mean `off`.
 
@@ -963,19 +966,19 @@ agbox remove --yes
 
 ## 11. Troubleshooting
 
-| Symptom or error | Cause | Fix |
-|---|---|---|
-| `/dev/kvm` permission denied | Your host user lacks read-write access to `/dev/kvm`. | Add your user to the `kvm` group (`sudo usermod -aG kvm "$USER"`), then start a new login session. |
-| `EROFS` on `/workspace` or a share | `/workspace` itself rejects direct file creation, or the share is `:ro`. | Create files inside `/workspace/<name>`. Run `agbox share set --rw <sandbox> <name>` for a read-only share. |
-| `EPERM` on `.git` or hooks | The default `:mask` policy blocks VCS paths, and `:vcs` blocks hooks and config files. | Pass `:vcs` for normal Git workflows, or `:rw,vcs-hooks` when you need writable hooks. |
-| Share rejected (`$HOME` or blocklist) | `pathsec.ValidateShare` blocks paths outside `$HOME` and sensitive directories or their parents. | Move or share a specific subdirectory under `$HOME`. Set `AGBOX_ALLOW_OUTSIDE_HOME=1` only for intentional non-`$HOME` paths. |
-| `share rm` or `share set --ro` fails on open handles | Guest processes hold open writable file descriptors inside that share. | Close the guest processes first, or pass `--force` to revoke open handles immediately. |
-| `run --persist` rejects flags or a `--profile` sandbox | Resuming with `run --persist` forbids flag changes and refuses `--profile` sandboxes. | Use `agbox resume <sandbox>` for an existing sandbox, or run `agbox stop <sandbox>` before recreating it. |
-| `resume` warns about new skills, rules, or updates | `agbox` created the sandbox before those host directories held files. | Run `agbox stop <sandbox>` and start a new sandbox to mount the new directories. |
-| `service enable` linger blocked or `--env-file` rejected | Polkit blocked unprivileged `loginctl`, or the env file is a symlink or wider than mode `0600`. | Run `sudo loginctl enable-linger "$USER"` once. Store `--env-file` as a regular file with `chmod 600`. |
-| Antigravity truncates a global rule | Antigravity caps inline loading at 24,000 bytes per rule file. | Shorten the rule file or split it into smaller `.md` files under `$DATA_DIR/rules`. |
-| `agbox-remote` exits `126` (`command denied`) | No host broker attached, or the policy or operator denied the request. | Start `agbox remote connect`, check `agbox status`, or test the command with `agbox remote policy test`. |
-| `remote bridge requires a static agbox binary` | The host binary links dynamically (`PT_INTERP` present) and cannot run inside the guest. | Rebuild with `CGO_ENABLED=0 go build ./cmd/agbox` (or run `./install.sh`), or pass `--no-remote`. |
-| `agbox requires an interactive TTY for SAS pairing` (`serve`) or `for pairing and command review` (`connect`) | Standard input or output is not a terminal (common over plain `ssh`). | Run from an interactive terminal. Pass `ssh -t` when starting `agbox remote serve` over SSH. |
-| Broker switches policy to `DENY-ALL` | Policy hot-reload failed on permissions, symlinks, missing file, or invalid JSON. | Run `chmod 600` on the policy file, fix syntax errors, and check it with `agbox remote policy check`. |
-| `remote FUSE bridge failed` | `/dev/fuse` or `fusermount3` failed while mounting `/home/agent/.agbox-remote`. | Fix FUSE access on the host, or pass `--no-remote` (or set `AGBOX_REMOTE=0`). |
+| Symptom or error                                                                                              | Cause                                                                                            | Fix                                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| `/dev/kvm` permission denied                                                                                  | Your host user lacks read-write access to `/dev/kvm`.                                            | Add your user to the `kvm` group (`sudo usermod -aG kvm "$USER"`), then start a new login session.                            |
+| `EROFS` on `/workspace` or a share                                                                            | `/workspace` itself rejects direct file creation, or the share is `:ro`.                         | Create files inside `/workspace/<name>`. Run `agbox share set --rw <sandbox> <name>` for a read-only share.                   |
+| `EPERM` on `.git` or hooks                                                                                    | The default `:mask` policy blocks VCS paths, and `:vcs` blocks hooks and config files.           | Pass `:vcs` for normal Git workflows, or `:rw,vcs-hooks` when you need writable hooks.                                        |
+| Share rejected (`$HOME` or blocklist)                                                                         | `pathsec.ValidateShare` blocks paths outside `$HOME` and sensitive directories or their parents. | Move or share a specific subdirectory under `$HOME`. Set `AGBOX_ALLOW_OUTSIDE_HOME=1` only for intentional non-`$HOME` paths. |
+| `share rm` or `share set --ro` fails on open handles                                                          | Guest processes hold open writable file descriptors inside that share.                           | Close the guest processes first, or pass `--force` to revoke open handles immediately.                                        |
+| `run --persist` rejects flags or a `--profile` sandbox                                                        | Resuming with `run --persist` forbids flag changes and refuses `--profile` sandboxes.            | Use `agbox resume <sandbox>` for an existing sandbox, or run `agbox stop <sandbox>` before recreating it.                     |
+| `resume` warns about new skills, rules, or updates                                                            | `agbox` created the sandbox before those host directories held files.                            | Run `agbox stop <sandbox>` and start a new sandbox to mount the new directories.                                              |
+| `service enable` linger blocked or `--env-file` rejected                                                      | Polkit blocked unprivileged `loginctl`, or the env file is a symlink or wider than mode `0600`.  | Run `sudo loginctl enable-linger "$USER"` once. Store `--env-file` as a regular file with `chmod 600`.                        |
+| Antigravity truncates a global rule                                                                           | Antigravity caps inline loading at 24,000 bytes per rule file.                                   | Shorten the rule file or split it into smaller `.md` files under `$DATA_DIR/rules`.                                           |
+| `agbox-remote` exits `126` (`command denied`)                                                                 | No host broker attached, or the policy or operator denied the request.                           | Start `agbox remote connect`, check `agbox status`, or test the command with `agbox remote policy test`.                      |
+| `remote bridge requires a static agbox binary`                                                                | The host binary links dynamically (`PT_INTERP` present) and cannot run inside the guest.         | Rebuild with `CGO_ENABLED=0 go build ./cmd/agbox` (or run `./install.sh`), or pass `--no-remote`.                             |
+| `agbox requires an interactive TTY for SAS pairing` (`serve`) or `for pairing and command review` (`connect`) | Standard input or output is not a terminal (common over plain `ssh`).                            | Run from an interactive terminal. Pass `ssh -t` when starting `agbox remote serve` over SSH.                                  |
+| Broker switches policy to `DENY-ALL`                                                                          | Policy hot-reload failed on permissions, symlinks, missing file, or invalid JSON.                | Run `chmod 600` on the policy file, fix syntax errors, and check it with `agbox remote policy check`.                         |
+| `remote FUSE bridge failed`                                                                                   | `/dev/fuse` or `fusermount3` failed while mounting `/home/agent/.agbox-remote`.                  | Fix FUSE access on the host, or pass `--no-remote` (or set `AGBOX_REMOTE=0`).                                                 |

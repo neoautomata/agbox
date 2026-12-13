@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -91,8 +92,56 @@ type Env struct {
 	ProxyDefault     bool
 }
 
+// DefaultCPUsForHost returns max(4, floor(80% of hostCPUs)).
+func DefaultCPUsForHost(hostCPUs int) string {
+	const minCPUs = 4
+	scaled := (hostCPUs * 80) / 100
+	if scaled < minCPUs {
+		return strconv.Itoa(minCPUs)
+	}
+	return strconv.Itoa(scaled)
+}
+
+// DefaultMemoryForHost returns max(8G, floor(50% of hostBytes in GiB)).
+func DefaultMemoryForHost(hostBytes uint64) string {
+	const minGiB = 8
+	const gib = 1024 * 1024 * 1024
+	halfGiB := (hostBytes / 2) / gib
+	if halfGiB < minGiB {
+		return strconv.Itoa(minGiB) + "G"
+	}
+	return strconv.FormatUint(halfGiB, 10) + "G"
+}
+
+func detectHostCPUs() int {
+	return runtime.NumCPU()
+}
+
+func detectHostMemoryBytes() uint64 {
+	var si syscall.Sysinfo_t
+	if err := syscall.Sysinfo(&si); err != nil {
+		return 0
+	}
+	return uint64(si.Totalram) * uint64(si.Unit)
+}
+
+// DefaultHostCPUs returns the default vCPU count for the current host.
+func DefaultHostCPUs() string {
+	return DefaultCPUsForHost(detectHostCPUs())
+}
+
+// DefaultHostMemory returns the default guest RAM size for the current host.
+func DefaultHostMemory() string {
+	return DefaultMemoryForHost(detectHostMemoryBytes())
+}
+
 // FromLookup builds an Env from getenv and the resolved home directory path.
 func FromLookup(homeReal string, getenv func(string) string) (Env, error) {
+	return FromLookupWithHost(homeReal, getenv, detectHostCPUs(), detectHostMemoryBytes())
+}
+
+// FromLookupWithHost builds an Env with explicit host CPU and RAM totals.
+func FromLookupWithHost(homeReal string, getenv func(string) string, hostCPUs int, hostMemBytes uint64) (Env, error) {
 	if homeReal == "" {
 		return Env{}, errors.New("home directory path must not be empty")
 	}
@@ -144,7 +193,7 @@ func FromLookup(homeReal string, getenv func(string) string) (Env, error) {
 		return Env{}, err
 	}
 
-	cpusRaw := defaultIfEmpty(getenv("AGBOX_CPUS"), DefaultCPUs)
+	cpusRaw := defaultIfEmpty(getenv("AGBOX_CPUS"), DefaultCPUsForHost(hostCPUs))
 	if strings.HasPrefix(cpusRaw, "+") {
 		return Env{}, fmt.Errorf("invalid AGBOX_CPUS %q: must be a positive integer", cpusRaw)
 	}
@@ -154,7 +203,7 @@ func FromLookup(homeReal string, getenv func(string) string) (Env, error) {
 	}
 	cpus := strconv.Itoa(cpuCount)
 
-	memory := defaultIfEmpty(getenv("AGBOX_MEMORY"), DefaultMemory)
+	memory := defaultIfEmpty(getenv("AGBOX_MEMORY"), DefaultMemoryForHost(hostMemBytes))
 	if !isValidSizeSpec(memory) {
 		return Env{}, fmt.Errorf("invalid AGBOX_MEMORY %q: expected size such as 2G or 2048M", memory)
 	}

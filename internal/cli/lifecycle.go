@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -956,11 +957,16 @@ func (a *appRuntime) status(ctx context.Context, args []string) error {
 
 	if a.MSB != nil {
 		a.outln("\n== sandboxes ==")
+		var msbSandboxes []msb.SandboxInfo
+		haveMSBList := false
 		if lsRes, lErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"ls"}}); lErr == nil {
 			a.out(lsRes.Stdout)
+			msbSandboxes = msb.ParseSandboxList(lsRes.Stdout)
+			haveMSBList = true
 		} else {
 			a.outf("error (%v)\n", formatMSBError("msb ls", lsRes, lErr))
 		}
+		a.printSandboxFeatureStatus(msbSandboxes, haveMSBList)
 		a.outln("\n== snapshots ==")
 		if snapRes, sErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"snap", "ls"}}); sErr == nil {
 			a.out(snapRes.Stdout)
@@ -973,8 +979,246 @@ func (a *appRuntime) status(ctx context.Context, args []string) error {
 		} else {
 			a.outf("error (%v)\n", formatMSBError("msb df", dfRes, dErr))
 		}
+		a.printPhysicalStorageStatus()
+	} else {
+		a.outln("\n== sandboxes ==")
+		a.printSandboxFeatureStatus(nil, false)
+		a.outln("\n== storage ==")
+		a.printPhysicalStorageStatus()
 	}
 	return nil
+}
+
+func onOff(v bool) string {
+	if v {
+		return "on"
+	}
+	return "off"
+}
+
+func (a *appRuntime) printSandboxFeatureStatus(msbSandboxes []msb.SandboxInfo, haveMSBList bool) {
+	type featureLine struct {
+		key  string
+		text string
+	}
+	var lines []featureLine
+
+	runRoot := filepath.Join(a.Env.DataDir, "run")
+	if entries, err := os.ReadDir(runRoot); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			runDir := filepath.Join(runRoot, entry.Name())
+			if hasMarker(filepath.Join(runDir, "deleting")) {
+				continue
+			}
+			var meta config.RunMeta
+			var mErr error
+			suspPath := filepath.Join(runDir, "suspended")
+			runMetaPath := filepath.Join(runDir, "run.meta")
+			loaded := false
+			if hasMarker(suspPath) {
+				if suspMeta, sErr := config.LoadRunMeta(suspPath); sErr == nil && suspMeta.Sandbox != "" {
+					running := false
+					if haveMSBList {
+						if sb, ok := msb.FindSandbox(msbSandboxes, suspMeta.Sandbox); ok && sb.Running {
+							running = true
+						}
+					}
+					if !running {
+						meta = suspMeta
+						loaded = true
+					}
+				}
+			}
+			if !loaded {
+				meta, mErr = config.LoadRunMeta(runMetaPath)
+				if mErr != nil || meta.Sandbox == "" {
+					continue
+				}
+			}
+			isPersisted := meta.Persist || meta.Profile != ""
+			if !isPersisted && haveMSBList {
+				if sb, ok := msb.FindSandbox(msbSandboxes, meta.Sandbox); !ok || !sb.Running {
+					continue
+				}
+			}
+			scope := "temporary"
+			switch {
+			case meta.Persist:
+				scope = "persist"
+			case meta.Profile != "":
+				scope = "profile=" + meta.Profile
+			}
+			remoteOn := meta.RemoteBridge && !meta.NoRemote
+			lines = append(lines, featureLine{
+				key: "0:" + meta.Sandbox,
+				text: fmt.Sprintf("  %s (%s): share_hub=%s, shares=%d, remote=%s",
+					meta.Sandbox, scope, onOff(meta.WorkspaceHub), len(meta.Shares), onOff(remoteOn)),
+			})
+		}
+	}
+
+	if profs, err := persist.ListProfiles(a.Env.DataDir); err == nil {
+		for _, pm := range profs {
+			if pm.Settings == nil {
+				continue
+			}
+			ps := pm.Settings
+			maskOff := ps.MaskMode == config.MaskOff
+			hubOn := !maskOff && !ps.NoShareHub
+			remoteOn := ps.Remote || (!ps.NoRemote && a.Env.RemoteDefault)
+			lines = append(lines, featureLine{
+				key: "1:" + pm.Name,
+				text: fmt.Sprintf("  profile:%s (profile): share_hub=%s, shares=%d, remote=%s",
+					pm.Name, onOff(hubOn), len(ps.Shares), onOff(remoteOn)),
+			})
+		}
+	}
+
+	if len(lines) == 0 {
+		return
+	}
+	slices.SortFunc(lines, func(a, b featureLine) int {
+		return cmp.Compare(a.key, b.key)
+	})
+	a.outln("features:")
+	for _, l := range lines {
+		a.outln(l.text)
+	}
+}
+
+type devIno struct {
+	dev uint64
+	ino uint64
+}
+
+// dirPhysicalBytes returns physical disk usage in bytes (st_blocks * 512) for root.
+// It stays on the root filesystem device, skips symlinks, and deduplicates hardlinks.
+func dirPhysicalBytes(root string) (uint64, error) {
+	if root == "" {
+		return 0, nil
+	}
+	info, err := os.Lstat(root)
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	rootStat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, nil
+	}
+	rootDev := rootStat.Dev
+	seen := make(map[devIno]struct{})
+	var total uint64
+
+	// Ignore WalkDir error because the callback handles all entry errors for best-effort sizing.
+	_ = filepath.WalkDir(root, func(p string, _ fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		stInfo, lErr := os.Lstat(p)
+		if lErr != nil {
+			return nil
+		}
+		st, ok := stInfo.Sys().(*syscall.Stat_t)
+		if !ok {
+			return nil
+		}
+		if st.Dev != rootDev {
+			if stInfo.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		key := devIno{dev: uint64(st.Dev), ino: st.Ino}
+		if _, dup := seen[key]; dup {
+			return nil
+		}
+		seen[key] = struct{}{}
+		if st.Blocks > 0 {
+			total += uint64(st.Blocks) * 512
+		}
+		return nil
+	})
+	return total, nil
+}
+
+func formatPhysicalBytes(b uint64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+		tib = 1024 * gib
+	)
+	switch {
+	case b >= tib:
+		return fmt.Sprintf("%.1f TiB", float64(b)/float64(tib))
+	case b >= gib:
+		return fmt.Sprintf("%.1f GiB", float64(b)/float64(gib))
+	case b >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(b)/float64(mib))
+	case b >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(b)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func isPathWithin(path, parent string) bool {
+	if path == "" || parent == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(path))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func (a *appRuntime) printPhysicalStorageStatus() {
+	msbBytes, msbErr := dirPhysicalBytes(a.Env.MSBHome)
+	dataBytes, dataErr := dirPhysicalBytes(a.Env.DataDir)
+	if msbErr != nil || dataErr != nil {
+		if msbErr != nil {
+			a.outf("physical_msb_home: error (%v)\n", msbErr)
+		}
+		if dataErr != nil {
+			a.outf("physical_data_dir: error (%v)\n", dataErr)
+		}
+		return
+	}
+
+	var totalBytes uint64
+	switch {
+	case isPathWithin(a.Env.DataDir, a.Env.MSBHome):
+		totalBytes = msbBytes
+	case isPathWithin(a.Env.MSBHome, a.Env.DataDir):
+		totalBytes = dataBytes
+	default:
+		totalBytes = msbBytes + dataBytes
+	}
+
+	a.outf("physical_total: %s\n", formatPhysicalBytes(totalBytes))
+	if a.Env.MSBHome != "" {
+		// Ignore subdirectory sizing errors because the physical breakdown is best-effort.
+		sbBytes, _ := dirPhysicalBytes(filepath.Join(a.Env.MSBHome, "sandboxes"))
+		// Ignore subdirectory sizing errors because the physical breakdown is best-effort.
+		snapBytes, _ := dirPhysicalBytes(filepath.Join(a.Env.MSBHome, "snapshots"))
+		// Ignore subdirectory sizing errors because the physical breakdown is best-effort.
+		volBytes, _ := dirPhysicalBytes(filepath.Join(a.Env.MSBHome, "volumes"))
+		a.outf("physical_msb_home: %s (sandboxes: %s, snapshots: %s, volumes: %s)\n",
+			formatPhysicalBytes(msbBytes),
+			formatPhysicalBytes(sbBytes),
+			formatPhysicalBytes(snapBytes),
+			formatPhysicalBytes(volBytes))
+	}
+	if a.Env.DataDir != "" {
+		a.outf("physical_data_dir: %s\n", formatPhysicalBytes(dataBytes))
+	}
 }
 
 func isAgboxSandboxName(name string) bool {

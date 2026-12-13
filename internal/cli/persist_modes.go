@@ -741,7 +741,7 @@ func (a *appRuntime) resumeFromRunPersist(ctx context.Context, runSandbox, dirID
 			metaLock.unlock()
 			return fmt.Errorf("cannot change --cpus or --memory when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
 		}
-		if opts.ShareHub {
+		if opts.ShareHub || (opts.NoShareHub && meta.WorkspaceHub) {
 			metaLock.unlock()
 			return fmt.Errorf("cannot change --share-hub when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
 		}

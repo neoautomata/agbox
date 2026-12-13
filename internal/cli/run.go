@@ -82,6 +82,13 @@ func (a *appRuntime) run(ctx context.Context, args []string) error {
 }
 
 func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
+	if !opts.Supervised {
+		var pErr error
+		opts, pErr = a.applyProfileDefaultsToRunOpts(opts)
+		if pErr != nil {
+			return pErr
+		}
+	}
 	if err := msb.ValidateNetArgs(opts.NoNet, opts.NetSpecs); err != nil {
 		return err
 	}
@@ -287,7 +294,7 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 	var shareRecords []config.ShareRecord
 	workspaceHub := false
 
-	wantHub := useMask && (len(validated) > 0 || opts.ShareHub)
+	wantHub := useMask && (len(validated) > 0 || !opts.NoShareHub)
 	if wantHub {
 		if !dataDirSupportsFilter(a.Env.DataDir) {
 			if opts.MaskMode == config.MaskStrict || opts.ShareHub {

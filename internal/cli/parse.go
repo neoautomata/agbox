@@ -349,6 +349,7 @@ type runOpts struct {
 	Paths           []string
 	ShareSpecs      []string
 	ShareHub        bool
+	NoShareHub      bool
 	AllowRoot       bool
 	ReadOnly        bool
 	LockAccess      bool
@@ -560,6 +561,8 @@ func parseRunArgs(args []string, defaultMask config.MaskMode, pathExists func(st
 			}
 		case "--share-hub":
 			opts.ShareHub = true
+		case "--no-share-hub":
+			opts.NoShareHub = true
 		case "--allow-root":
 			opts.AllowRoot = true
 		case "--ro":
@@ -641,6 +644,12 @@ func parseRunArgs(args []string, defaultMask config.MaskMode, pathExists func(st
 	}
 	if opts.MaskMode == config.MaskOff && opts.ShareHub {
 		return runOpts{}, errors.New("conflicting options: cannot combine --no-mask and --share-hub")
+	}
+	if opts.ShareHub && opts.NoShareHub {
+		return runOpts{}, errors.New("conflicting options: cannot combine --share-hub and --no-share-hub")
+	}
+	if opts.NoShareHub && opts.MaskMode != config.MaskOff && (len(opts.Paths) > 0 || len(opts.ShareSpecs) > 0) {
+		return runOpts{}, errors.New("conflicting options: cannot combine --no-share-hub with shared paths unless --no-mask is set")
 	}
 	if opts.Remote && opts.NoRemote {
 		return runOpts{}, errors.New("conflicting options: cannot combine --remote and --no-remote")
