@@ -62,7 +62,6 @@ type MuxSession struct {
 	maxStreams   int
 	globalBytes  atomic.Int64
 	streams      map[uint32]*MuxStream
-	reaping      map[uint32]bool
 	nextStreamID atomic.Uint32
 
 	// Inbound tx parser state (incomplete frame across Write calls).
@@ -86,7 +85,6 @@ func NewMuxSession(maxStreams int) *MuxSession {
 	s := &MuxSession{
 		maxStreams: maxStreams,
 		streams:    make(map[uint32]*MuxStream),
-		reaping:    make(map[uint32]bool),
 		acceptCh:   make(chan *MuxStream, maxStreams),
 		doneCh:     make(chan struct{}),
 	}
@@ -150,7 +148,7 @@ func (s *MuxSession) OpenStream() (*MuxStream, error) {
 		s.mu.Unlock()
 		return nil, errors.New("proxy stream limit reached")
 	}
-	if _, exists := s.streams[id]; exists || s.reaping[id] {
+	if _, exists := s.streams[id]; exists {
 		s.mu.Unlock()
 		return nil, errors.New("stream id collision")
 	}
@@ -228,7 +226,7 @@ func (s *MuxSession) dispatchFrameLocked(streamID uint32, frameType uint8, paylo
 		if streamID == 0 || len(payload) != 0 {
 			return errors.New("invalid OPEN frame")
 		}
-		if _, exists := s.streams[streamID]; exists || s.reaping[streamID] {
+		if _, exists := s.streams[streamID]; exists {
 			// Ignore RST enqueue error when the session is closed or over the memory cap.
 			_ = s.enqueueFrameLocked(streamID, MuxFrameRst, nil)
 			return nil
@@ -254,12 +252,8 @@ func (s *MuxSession) dispatchFrameLocked(streamID uint32, frameType uint8, paylo
 		if !ok {
 			return nil
 		}
-		s.mu.Unlock()
-		err := st.pushReadData(payload)
-		s.mu.Lock()
-		if err != nil {
+		if err := st.pushReadData(payload); err != nil {
 			delete(s.streams, streamID)
-			delete(s.reaping, streamID)
 			st.closeLocalNoRelease(true)
 			// Ignore RST enqueue error when the session is closed or over the memory cap.
 			_ = s.enqueueFrameLocked(streamID, MuxFrameRst, nil)
@@ -285,7 +279,6 @@ func (s *MuxSession) dispatchFrameLocked(streamID uint32, frameType uint8, paylo
 	case MuxFrameRst:
 		if st, ok := s.streams[streamID]; ok {
 			delete(s.streams, streamID)
-			delete(s.reaping, streamID)
 			st.closeLocalNoRelease(true)
 		}
 		return nil
@@ -371,7 +364,6 @@ func (s *MuxSession) ReadRx(dst []byte, waitDur time.Duration) (int, error) {
 func (s *MuxSession) releaseStream(id uint32) {
 	s.mu.Lock()
 	delete(s.streams, id)
-	delete(s.reaping, id)
 	s.mu.Unlock()
 }
 

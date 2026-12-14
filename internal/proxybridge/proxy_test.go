@@ -24,6 +24,7 @@ import (
 
 	"agbox/internal/remoteproto"
 
+	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
@@ -1212,5 +1213,369 @@ func TestProxyQueryStatus(t *testing.T) {
 			t.Fatalf("status did not reflect session rules in time: %+v", st2)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestProxyPolicyTOCTOUAfterPhase1Approval(t *testing.T) {
+	cases := []struct {
+		name      string
+		newPolicy string
+	}{
+		{
+			name:      "changed_to_deny_rule",
+			newPolicy: `{"version": 1, "default_action": "deny", "allow_loopback": true}`,
+		},
+		{
+			name:      "changed_to_invalid_deny_all",
+			newPolicy: `{invalid-json`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var upstreamHits atomic.Int32
+			upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamHits.Add(1)
+				if _, err := io.WriteString(w, "should-not-reach-upstream"); err != nil {
+					t.Errorf("write upstream response: %v", err)
+				}
+			}))
+			defer upSrv.Close()
+
+			dir := t.TempDir()
+			sockPath := filepath.Join(dir, "proxy.sock")
+			polPath := filepath.Join(dir, "proxy-policy.json")
+			if err := os.WriteFile(polPath, []byte(`{"version": 1, "default_action": "ask", "allow_loopback": true}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			b, err := NewBridge(Options{
+				SockPath:   sockPath,
+				PolicyPath: polPath,
+			})
+			if err != nil {
+				t.Fatalf("NewBridge: %v", err)
+			}
+			defer b.Close()
+			if err := b.StartControlSocket(); err != nil {
+				t.Fatalf("StartControlSocket: %v", err)
+			}
+
+			ctrlConn, err := DialControl(sockPath)
+			if err != nil {
+				t.Fatalf("DialControl: %v", err)
+			}
+			defer func() {
+				// Ignore close error on test control connection teardown.
+				_ = ctrlConn.Close()
+			}()
+			if _, err := remoteproto.WriteFrame(ctrlConn, "proxy", &remoteproto.ProxyBridgeMessage{Op: "attach"}, proxyControlMaxFrame); err != nil {
+				t.Fatal(err)
+			}
+			typ, payload, _, err := remoteproto.ReadFrame(ctrlConn, proxyControlMaxFrame)
+			if err != nil || typ != "proxy" {
+				t.Fatalf("attach reply failed: typ=%q err=%v", typ, err)
+			}
+			var attachMsg remoteproto.ProxyBridgeMessage
+			if err := remoteproto.DecodeStrict(payload, &attachMsg); err != nil || attachMsg.Op != "attach_ok" {
+				t.Fatalf("unexpected attach reply: %+v err=%v", attachMsg, err)
+			}
+
+			brokerErrCh := make(chan error, 1)
+			go func() {
+				_, raw, _, rErr := remoteproto.ReadFrame(ctrlConn, proxyControlMaxFrame)
+				if rErr != nil {
+					brokerErrCh <- rErr
+					return
+				}
+				var m remoteproto.ProxyBridgeMessage
+				if dErr := remoteproto.DecodeStrict(raw, &m); dErr != nil {
+					brokerErrCh <- dErr
+					return
+				}
+				if m.Op != "ask" || m.Ask == nil {
+					brokerErrCh <- errors.New("expected ask frame from bridge")
+					return
+				}
+				// Rewrite the policy file before approving Phase 1 to exercise the TOCTOU re-check.
+				if wErr := os.WriteFile(polPath, []byte(tc.newPolicy), 0o600); wErr != nil {
+					brokerErrCh <- wErr
+					return
+				}
+				future := time.Now().Add(2 * time.Second)
+				if cErr := os.Chtimes(polPath, future, future); cErr != nil {
+					brokerErrCh <- cErr
+					return
+				}
+				_, wErr := remoteproto.WriteFrame(ctrlConn, "proxy", &remoteproto.ProxyBridgeMessage{
+					Op: "decision",
+					Decision: &remoteproto.ProxyDecisionPayload{
+						ReqID: m.Ask.ReqID,
+						Allow: true,
+					},
+				}, proxyControlMaxFrame)
+				brokerErrCh <- wErr
+			}()
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				// Ignore close error on test proxy listener teardown.
+				_ = ln.Close()
+			}()
+			go func() {
+				for {
+					c, aErr := ln.Accept()
+					if aErr != nil {
+						return
+					}
+					go b.ServeConn(c)
+				}
+			}()
+
+			proxyURL, err := url.Parse("http://" + ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &http.Client{
+				Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+				Timeout:   5 * time.Second,
+			}
+			resp, err := client.Get(upSrv.URL + "/toctou")
+			if err != nil {
+				t.Fatalf("proxy GET failed: %v", err)
+			}
+			defer func() {
+				// Ignore close error on test response body teardown.
+				_ = resp.Body.Close()
+			}()
+			if err := <-brokerErrCh; err != nil {
+				t.Fatalf("broker goroutine error: %v", err)
+			}
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusForbidden)
+			}
+			if hits := upstreamHits.Load(); hits != 0 {
+				t.Fatalf("upstream received %d requests, want 0", hits)
+			}
+		})
+	}
+}
+
+func TestMuxStreamDeadlinesAndAddrs(t *testing.T) {
+	sess := NewMuxSession(4)
+	defer sess.Close()
+
+	st, err := sess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer func() {
+		// Ignore close error on test stream teardown.
+		_ = st.Close()
+	}()
+
+	if got := st.LocalAddr().Network(); got != "agbox-mux" {
+		t.Fatalf("LocalAddr().Network() = %q, want %q", got, "agbox-mux")
+	}
+	if got := st.LocalAddr().String(); !strings.HasPrefix(got, "mux:") {
+		t.Fatalf("LocalAddr().String() = %q, want mux: prefix", got)
+	}
+	if got := st.RemoteAddr().Network(); got != "agbox-mux" {
+		t.Fatalf("RemoteAddr().Network() = %q, want %q", got, "agbox-mux")
+	}
+	if got := st.RemoteAddr().String(); got != st.LocalAddr().String() {
+		t.Fatalf("RemoteAddr().String() = %q, want %q", got, st.LocalAddr().String())
+	}
+
+	// Verify SetReadDeadline expires with timeoutErr.
+	if err := st.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	buf := make([]byte, 16)
+	_, err = st.Read(buf)
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("Read after SetReadDeadline err = %v, want timeout error", err)
+	}
+	if err.Error() != "i/o timeout" {
+		t.Fatalf("timeoutErr.Error() = %q, want %q", err.Error(), "i/o timeout")
+	}
+	if !(timeoutErr{}).Temporary() {
+		t.Fatal("timeoutErr.Temporary() = false, want true")
+	}
+
+	// Exhaust the send window and verify SetWriteDeadline expires with timeoutErr.
+	fill := make([]byte, MuxStreamWindowBytes)
+	if n, err := st.Write(fill); err != nil || n != len(fill) {
+		t.Fatalf("Write(fill) = (%d, %v), want (%d, nil)", n, err, len(fill))
+	}
+	if err := st.SetWriteDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatalf("SetWriteDeadline: %v", err)
+	}
+	_, err = st.Write([]byte("x"))
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("Write after SetWriteDeadline err = %v, want timeout error", err)
+	}
+
+	// Verify SetDeadline sets both read and write deadlines.
+	if err := st.SetDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("SetDeadline: %v", err)
+	}
+	if _, err := st.Read(buf); !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("Read after past SetDeadline err = %v, want timeout error", err)
+	}
+	if _, err := st.Write([]byte("y")); !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("Write after past SetDeadline err = %v, want timeout error", err)
+	}
+}
+
+func TestProxyFUSELookupAndExeNode(t *testing.T) {
+	dir := t.TempDir()
+	polPath := filepath.Join(dir, "proxy-policy.json")
+	if err := os.WriteFile(polPath, []byte(`{"version": 1, "default_action": "deny"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewBridge(Options{
+		PolicyPath: polPath,
+		GuestUID:   1000,
+		GuestGID:   1000,
+	})
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	defer b.Close()
+
+	// Initialize the root inode through NewNodeFS for direct Lookup unit calls.
+	root := &proxyRootNode{b: b}
+	_ = fs.NewNodeFS(root, &fs.Options{})
+	ctx := context.Background()
+
+	var entry fuse.EntryOut
+	binIno, errno := root.Lookup(ctx, "bin", &entry)
+	if errno != 0 || binIno == nil || entry.Mode != fuse.S_IFDIR|0o555 {
+		t.Fatalf("root.Lookup(bin) = (%v, %v, mode=%#o), want dir 0555", binIno, errno, entry.Mode)
+	}
+	caIno, errno := root.Lookup(ctx, "ca.crt", &entry)
+	if errno != 0 || caIno == nil || entry.Mode != fuse.S_IFREG|0o444 || entry.Size == 0 {
+		t.Fatalf("root.Lookup(ca.crt) = (%v, %v, mode=%#o, size=%d)", caIno, errno, entry.Mode, entry.Size)
+	}
+	muxIno, errno := root.Lookup(ctx, "mux", &entry)
+	if errno != 0 || muxIno == nil || entry.Mode != fuse.S_IFDIR|0o700 {
+		t.Fatalf("root.Lookup(mux) = (%v, %v, mode=%#o), want dir 0700", muxIno, errno, entry.Mode)
+	}
+	if _, errno := root.Lookup(ctx, "missing", &entry); errno != syscall.ENOENT {
+		t.Fatalf("root.Lookup(missing) = %v, want ENOENT", errno)
+	}
+
+	// Verify proxyMuxDirNode.Lookup for tx, rx, and missing entries.
+	muxDir := muxIno.Operations().(*proxyMuxDirNode)
+	txIno, errno := muxDir.Lookup(ctx, "tx", &entry)
+	if errno != 0 || txIno == nil || entry.Mode != fuse.S_IFREG|0o200 {
+		t.Fatalf("muxDir.Lookup(tx) = (%v, %v, mode=%#o)", txIno, errno, entry.Mode)
+	}
+	rxIno, errno := muxDir.Lookup(ctx, "rx", &entry)
+	if errno != 0 || rxIno == nil || entry.Mode != fuse.S_IFREG|0o400 {
+		t.Fatalf("muxDir.Lookup(rx) = (%v, %v, mode=%#o)", rxIno, errno, entry.Mode)
+	}
+	if _, errno := muxDir.Lookup(ctx, "other", &entry); errno != syscall.ENOENT {
+		t.Fatalf("muxDir.Lookup(other) = %v, want ENOENT", errno)
+	}
+
+	// Verify proxyBinDirNode.Lookup returns ENOENT when exeFile is nil.
+	binDir := binIno.Operations().(*proxyBinDirNode)
+	if _, errno := binDir.Lookup(ctx, GuestClientName, &entry); errno != syscall.ENOENT {
+		t.Fatalf("binDir.Lookup with nil exeFile = %v, want ENOENT", errno)
+	}
+	if _, errno := binDir.Lookup(ctx, "other", &entry); errno != syscall.ENOENT {
+		t.Fatalf("binDir.Lookup(other) = %v, want ENOENT", errno)
+	}
+
+	// Attach a temporary backing file to exercise proxyExeNode Lookup, Getattr, and Open.
+	exePath := filepath.Join(dir, "fake-exe")
+	exeContent := []byte("fake-agbox-proxy-binary")
+	if err := os.WriteFile(exePath, exeContent, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exeF, err := os.Open(exePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.exeFile = exeF
+	b.exeSize = uint64(len(exeContent))
+
+	exeIno, errno := binDir.Lookup(ctx, GuestClientName, &entry)
+	if errno != 0 || exeIno == nil || entry.Mode != fuse.S_IFREG|0o555 || entry.Size != uint64(len(exeContent)) {
+		t.Fatalf("binDir.Lookup(%s) = (%v, %v, mode=%#o, size=%d)", GuestClientName, exeIno, errno, entry.Mode, entry.Size)
+	}
+	exeNode := exeIno.Operations().(*proxyExeNode)
+	var attr fuse.AttrOut
+	if errno := exeNode.Getattr(ctx, nil, &attr); errno != 0 || attr.Mode != fuse.S_IFREG|0o555 || attr.Size != uint64(len(exeContent)) {
+		t.Fatalf("exeNode.Getattr = (errno=%v, mode=%#o, size=%d)", errno, attr.Mode, attr.Size)
+	}
+	if _, _, errno := exeNode.Open(ctx, syscall.O_WRONLY); errno != syscall.EACCES {
+		t.Fatalf("exeNode.Open(O_WRONLY) = %v, want EACCES", errno)
+	}
+	fh, _, errno := exeNode.Open(ctx, syscall.O_RDONLY)
+	if errno != 0 {
+		t.Fatalf("exeNode.Open(O_RDONLY) = %v, want 0", errno)
+	}
+	buf := make([]byte, len(exeContent))
+	res, errno := fh.(*readerAtHandle).Read(ctx, buf, 0)
+	if errno != 0 {
+		t.Fatalf("exeNode Read = %v, want 0", errno)
+	}
+	got, st := res.Bytes(buf)
+	if st != fuse.OK || string(got) != string(exeContent) {
+		t.Fatalf("exeNode Read bytes = (%q, %v), want (%q, OK)", string(got), st, string(exeContent))
+	}
+}
+
+func TestProxyRunMainValidationAndReadLogTail(t *testing.T) {
+	if code := RunMain([]string{"-unknown-flag"}); code != 2 {
+		t.Fatalf("RunMain(-unknown-flag) = %d, want 2", code)
+	}
+	if code := RunMain([]string{"-mnt", "/tmp/only-mnt"}); code != 2 {
+		t.Fatalf("RunMain(missing -sock) = %d, want 2", code)
+	}
+	if code := RunMain([]string{"-sock", "/tmp/only-sock"}); code != 2 {
+		t.Fatalf("RunMain(missing -mnt) = %d, want 2", code)
+	}
+
+	dir := t.TempDir()
+	if got := readLogTail(filepath.Join(dir, "missing.err")); got != "" {
+		t.Fatalf("readLogTail(missing) = %q, want empty", got)
+	}
+
+	shortPath := filepath.Join(dir, "short.err")
+	if err := os.WriteFile(shortPath, []byte("  proxy startup error\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readLogTail(shortPath); got != "proxy startup error" {
+		t.Fatalf("readLogTail(short) = %q, want %q", got, "proxy startup error")
+	}
+
+	longPath := filepath.Join(dir, "long.err")
+	prefix := strings.Repeat("A", proxyErrLogTailMax+256)
+	suffix := "TAIL-MARKER"
+	if err := os.WriteFile(longPath, []byte(prefix+suffix), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotLong := readLogTail(longPath)
+	if len(gotLong) != proxyErrLogTailMax || !strings.HasSuffix(gotLong, suffix) {
+		t.Fatalf("readLogTail(long) len=%d hasSuffix=%v, want len=%d", len(gotLong), strings.HasSuffix(gotLong, suffix), proxyErrLogTailMax)
+	}
+
+	symPath := filepath.Join(dir, "sym.err")
+	if err := os.Symlink(shortPath, symPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := readLogTail(symPath); got != "" {
+		t.Fatalf("readLogTail(symlink) = %q, want empty", got)
+	}
+	if got := readLogTail(dir); got != "" {
+		t.Fatalf("readLogTail(dir) = %q, want empty", got)
 	}
 }

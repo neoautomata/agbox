@@ -519,3 +519,56 @@ func TestNewReloaderPathHashAndLoadCheckedFile(t *testing.T) {
 		t.Errorf("expected error for group-writable policy file")
 	}
 }
+
+func TestParseHostPatternCIDRCanonicalAndIPv4Mapped(t *testing.T) {
+	nonCanonical := []string{
+		"192.168.1.5/24",
+		"10.0.0.1/8",
+		"2001:db8::1/32",
+		"::ffff:10.0.0.1/104",
+		"::ffff:10.0.0.0/80",
+	}
+	for _, cidr := range nonCanonical {
+		raw := []byte(`{
+			"version": 1,
+			"rules": [{
+				"id": "cidr-check",
+				"action": "allow",
+				"hosts": ["` + cidr + `"],
+				"paths": {"allow_any_path": true}
+			}]
+		}`)
+		if _, _, err := Parse(raw); err == nil {
+			t.Errorf("Parse accepted non-canonical CIDR %q, want error", cidr)
+		} else if !strings.Contains(err.Error(), "non-canonical CIDR") {
+			t.Errorf("Parse(%q) err = %q, want 'non-canonical CIDR'", cidr, err)
+		}
+	}
+
+	// Canonical IPv4-mapped IPv6 CIDR unmaps to IPv4 so ruleMatchesHost matches both forms.
+	mappedRaw := []byte(`{
+		"version": 1,
+		"default_action": "deny",
+		"rules": [{
+			"id": "allow-mapped-v4",
+			"action": "allow",
+			"hosts": ["::ffff:10.20.0.0/112"],
+			"ports": [8080],
+			"paths": {"allow_any_path": true}
+		}]
+	}`)
+	p, _, err := Parse(mappedRaw)
+	if err != nil {
+		t.Fatalf("Parse canonical IPv4-mapped CIDR failed: %v", err)
+	}
+	for _, host := range []string{"10.20.1.5", "::ffff:10.20.1.5"} {
+		d := Evaluate(p, EvalInput{Scheme: "http", Method: "GET", Host: host, Port: 8080, Path: "/"}, nil)
+		if d.Action != ActionAllow || !d.ExplicitHostIP {
+			t.Errorf("Evaluate(%q) = %+v, want allow with ExplicitHostIP", host, d)
+		}
+	}
+	outside := Evaluate(p, EvalInput{Scheme: "http", Method: "GET", Host: "10.21.1.5", Port: 8080, Path: "/"}, nil)
+	if outside.Action != ActionDeny {
+		t.Errorf("Evaluate(10.21.1.5) = %+v, want deny", outside)
+	}
+}

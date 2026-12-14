@@ -720,10 +720,16 @@ func (a *appRuntime) dispatchParsed(ctx context.Context, globalOpts globalOpts) 
 		err = a.stop(ctx, rest)
 	case "remove":
 		err = a.remove(ctx, rest)
+	case "prune":
+		err = a.prune(ctx, rest)
+		if errors.Is(err, errHelp) {
+			a.out(pruneUsageText())
+			return 0
+		}
 	case "status":
 		err = a.status(ctx, rest)
 	default:
-		a.errf("[agbox] ERROR: unknown mode %q (try: setup version completion create-base edit-base update auth skills rules profile share service remote review proxy run suspend resume stop remove status)\n", mode)
+		a.errf("[agbox] ERROR: unknown mode %q (try: setup version completion create-base edit-base update auth skills rules profile share service remote review proxy run suspend resume stop remove prune status)\n", mode)
 		return 1
 	}
 

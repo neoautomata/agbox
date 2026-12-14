@@ -27,6 +27,11 @@ func RunMain(args []string) int {
 	if err := fsFlags.Parse(args); err != nil {
 		return 2
 	}
+	if fsFlags.NArg() > 0 {
+		// Ignore stderr write error because the process exits with status 2 immediately.
+		_, _ = fmt.Fprintln(os.Stderr, "agbox-proxy: unexpected positional arguments")
+		return 2
+	}
 	if err := Run(*listenAddr, *bridgeDir); err != nil {
 		// Ignore stderr write error because the process exits with status 1 immediately.
 		_, _ = fmt.Fprintf(os.Stderr, "agbox-proxy: %v\n", err)
@@ -122,7 +127,11 @@ func Run(listenAddr, bridgeDir string) error {
 		for {
 			conn, aErr := ln.Accept()
 			if aErr != nil {
-				errCh <- nil
+				if errors.Is(aErr, net.ErrClosed) {
+					errCh <- nil
+				} else {
+					errCh <- fmt.Errorf("accept %s: %w", listenAddr, aErr)
+				}
 				return
 			}
 			go forwardTCPToMux(conn, sess)
@@ -141,7 +150,13 @@ func Run(listenAddr, bridgeDir string) error {
 	}
 }
 
+const defaultTeardownDeadline = 2 * time.Second
+
 func forwardTCPToMux(conn net.Conn, sess *proxybridge.MuxSession) {
+	forwardTCPToMuxWithDeadline(conn, sess, defaultTeardownDeadline)
+}
+
+func forwardTCPToMuxWithDeadline(conn net.Conn, sess *proxybridge.MuxSession, teardownDeadline time.Duration) {
 	defer func() {
 		// Ignore close error on connection teardown.
 		_ = conn.Close()
@@ -177,6 +192,6 @@ func forwardTCPToMux(conn net.Conn, sess *proxybridge.MuxSession) {
 	// so a client half-close does not abort a slow upstream or reviewed response.
 	<-s2cDone
 	// Ignore deadline error because conn may already be closed.
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(teardownDeadline))
 	<-c2sDone
 }

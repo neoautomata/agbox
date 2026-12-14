@@ -8631,3 +8631,179 @@ func TestRunProfileNetProxyConflictAndCorruptProfile(t *testing.T) {
 		t.Fatalf("unexpected stderr for corrupt profile.json: %q", stderr.String())
 	}
 }
+
+func TestPruneDryRunAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	app, runner, stdout, stderr := newTestApp(t)
+
+	// Configure active base snapshot agbox:v3.
+	if err := config.SaveFile(app.Env.ConfigFile, config.State{
+		Agent:     "opencode",
+		Image:     "node:24-bookworm-slim",
+		Snapshot:  "agbox:v3",
+		SnapCount: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls []string
+	headSwitched := false
+	runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+		joined := strings.Join(req.Args, " ")
+		calls = append(calls, joined)
+		switch {
+		case len(req.Args) >= 2 && req.Args[0] == "snap" && req.Args[1] == "ls":
+			return msb.CommandResult{
+				Stdout: "NAME\nagbox:v1\nagbox:v2\nagbox:v3\nother:v1\n",
+			}, nil
+		case len(req.Args) >= 4 && req.Args[0] == "snap" && req.Args[1] == "rm" && req.Args[3] == "agbox:v2" && !headSwitched:
+			return msb.CommandResult{
+				ExitCode: 1,
+				Stderr:   "error: cannot remove current head",
+			}, errors.New("exit status 1")
+		case len(req.Args) >= 3 && req.Args[0] == "snap" && req.Args[1] == "head" && req.Args[2] == "agbox:v3":
+			headSwitched = true
+			return msb.CommandResult{}, nil
+		case len(req.Args) >= 2 && req.Args[0] == "image" && req.Args[1] == "prune":
+			return msb.CommandResult{Stdout: "reclaimed 250 MiB"}, nil
+		default:
+			return msb.CommandResult{}, nil
+		}
+	}
+
+	// 1. --help returns 0 and prints usage.
+	if rc := app.dispatch(ctx, []string{"prune", "--help"}); rc != 0 || !strings.Contains(stdout.String(), "Usage: agbox prune") {
+		t.Fatalf("prune --help failed: rc=%d out=%q stderr=%q", rc, stdout.String(), stderr.String())
+	}
+
+	// 2. Unknown flag fails closed.
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"prune", "--bogus"}); rc == 0 {
+		t.Fatal("expected unknown prune flag to fail")
+	}
+
+	// 3. --dry-run must not delete snapshots or run image prune.
+	calls = nil
+	stdout.Reset()
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"prune", "--dry-run"}); rc != 0 {
+		t.Fatalf("prune --dry-run failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	for _, c := range calls {
+		if strings.HasPrefix(c, "snap rm") || strings.HasPrefix(c, "image prune") {
+			t.Errorf("--dry-run must not mutate msb state, ran %q", c)
+		}
+	}
+	if !strings.Contains(stdout.String(), "Would delete 2 old snapshot(s): agbox:v2, agbox:v1 (keeping agbox:v3)") {
+		t.Errorf("unexpected --dry-run output:\n%s", stdout.String())
+	}
+
+	// 4. Real prune deletes agbox:v2 (switching head to agbox:v3) and agbox:v1, keeps agbox:v3 and other:v1, and runs image prune.
+	calls = nil
+	stdout.Reset()
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"prune"}); rc != 0 {
+		t.Fatalf("prune failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	for _, want := range []string{"snap head agbox:v3", "snap rm --force agbox:v2", "snap rm --force agbox:v1", "image prune -y"} {
+		if !slices.Contains(calls, want) {
+			t.Errorf("expected msb call %q, got %v", want, calls)
+		}
+	}
+	for _, forbidden := range []string{"snap rm --force agbox:v3", "snap rm --force other:v1"} {
+		if slices.Contains(calls, forbidden) {
+			t.Errorf("prune must not run %q, calls=%v", forbidden, calls)
+		}
+	}
+	if !strings.Contains(stdout.String(), "Deleted 2 old snapshot(s): agbox:v2, agbox:v1 (kept agbox:v3)") {
+		t.Errorf("unexpected prune output:\n%s", stdout.String())
+	}
+}
+
+func TestParseRunArgsDuplicateProxyPolicy(t *testing.T) {
+	_, err := parseRunArgs([]string{"--proxy-policy", "/tmp/a.json", "--proxy-policy", "/tmp/b.json"}, config.MaskStrict, nil)
+	if err == nil || !strings.Contains(err.Error(), "duplicate --proxy-policy flag") {
+		t.Fatalf("expected duplicate --proxy-policy error, got %v", err)
+	}
+}
+
+func TestHelpSubcommandUsageTexts(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"rules", "--help"}, want: "agbox rules"},
+		{args: []string{"share", "--help"}, want: "agbox share"},
+		{args: []string{"update", "--help"}, want: "agbox update"},
+	}
+	for _, tc := range cases {
+		t.Run(strings.Join(tc.args, "_"), func(t *testing.T) {
+			app, _, stdout, stderr := newTestApp(t)
+			if rc := app.dispatch(ctx, tc.args); rc != 0 {
+				t.Fatalf("dispatch(%v) = %d, stderr=%s", tc.args, rc, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), "Usage:") || !strings.Contains(stdout.String(), tc.want) {
+				t.Fatalf("dispatch(%v) stdout=%q, want Usage: and %q", tc.args, stdout.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestDefaultProbeServeUI(t *testing.T) {
+	ctx := context.Background()
+	app, _, _, _ := newTestApp(t)
+
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ok" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		switch mode.Load() {
+		case 0:
+			w.WriteHeader(http.StatusOK)
+		case 1:
+			http.Redirect(w, r, "/ok", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	_, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split server addr: %v", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("parse server port: %v", err)
+	}
+
+	mode.Store(0)
+	if !app.defaultProbeServeUI(ctx, port) {
+		t.Fatal("expected 200 OK to return true")
+	}
+
+	mode.Store(1)
+	if app.defaultProbeServeUI(ctx, port) {
+		t.Fatal("expected 302 redirect not to be followed and to return false")
+	}
+
+	mode.Store(2)
+	if app.defaultProbeServeUI(ctx, port) {
+		t.Fatal("expected 500 response to return false")
+	}
+}
+
+func TestSupportsUserXattr(t *testing.T) {
+	dir := t.TempDir()
+	// Call supportsUserXattr on a real temp directory and confirm consistent behavior.
+	got := supportsUserXattr(dir, false)
+	var buf [1]byte
+	_, err := unix.Getxattr(dir, "user.agbox.probe", buf[:])
+	want := !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP)
+	if got != want {
+		t.Fatalf("supportsUserXattr(%q) = %v, want %v (err=%v)", dir, got, want, err)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"agbox/internal/proxypolicy"
@@ -368,18 +369,38 @@ func (b *Bridge) handlePassthroughTunnel(conn net.Conn, canonHost string, port i
 	if _, err := upConn.Write(peeked); err != nil {
 		return
 	}
-	done := make(chan struct{}, 2)
+	stopCancel := context.AfterFunc(ctx, func() {
+		// Ignore close error because context cancellation aborts the client tunnel half.
+		_ = conn.Close()
+		// Ignore close error because context cancellation aborts the upstream tunnel half.
+		_ = upConn.Close()
+	})
+	defer stopCancel()
+
+	type closeWriter interface {
+		CloseWrite() error
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
 	go func() {
+		defer wg.Done()
 		// Ignore copy error because peer shutdown or reset terminates the tunnel.
 		_, _ = io.Copy(upConn, conn)
-		done <- struct{}{}
+		if cw, ok := upConn.(closeWriter); ok {
+			// Ignore CloseWrite error because the upstream peer may already be closed.
+			_ = cw.CloseWrite()
+		}
 	}()
 	go func() {
+		defer wg.Done()
 		// Ignore copy error because peer shutdown or reset terminates the tunnel.
 		_, _ = io.Copy(conn, upConn)
-		done <- struct{}{}
+		if cw, ok := conn.(closeWriter); ok {
+			// Ignore CloseWrite error because the client peer may already be closed.
+			_ = cw.CloseWrite()
+		}
 	}()
-	<-done
+	wg.Wait()
 }
 
 // peekTLSClientHelloSNI reads the first TLS record and extracts SNI without consuming it.
@@ -509,7 +530,15 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 	}
 	var bodyBytes []byte
 	if req.Body != nil && req.Body != http.NoBody {
+		reqTimeoutSec := p.Limits.RequestTimeoutSec
+		if reqTimeoutSec <= 0 {
+			reqTimeoutSec = proxypolicy.DefaultRequestTimeoutSec
+		}
+		// Ignore deadline error because the body read surfaces any connection failure.
+		_ = conn.SetReadDeadline(time.Now().Add(time.Duration(reqTimeoutSec) * time.Second))
 		limited, rErr := io.ReadAll(io.LimitReader(req.Body, int64(maxBody)+1))
+		// Ignore deadline reset error because later I/O surfaces any closed connection.
+		_ = conn.SetReadDeadline(time.Time{})
 		if rErr != nil {
 			writeSimpleHTTPResponse(conn, http.StatusBadRequest, "agbox-proxy: failed to read request body\n")
 			return false
@@ -545,6 +574,22 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 		if !ok || !askDec.Allow {
 			writeSimpleHTTPResponse(conn, http.StatusForbidden, proxyDenyBody)
 			return false
+		}
+		pAfter, denyAllAfter, sessAfter := b.snapshotPolicyAndSession()
+		if denyAllAfter {
+			writeSimpleHTTPResponse(conn, http.StatusForbidden, proxyDenyBody)
+			return false
+		}
+		reDec := proxypolicy.Evaluate(pAfter, evalIn, sessAfter)
+		if reDec.Action == proxypolicy.ActionDeny {
+			writeSimpleHTTPResponse(conn, http.StatusForbidden, proxyDenyBody)
+			return false
+		}
+		p = pAfter
+		dec.AllowPrivateIPs = reDec.AllowPrivateIPs
+		dec.AllowLoopback = reDec.AllowLoopback
+		if reDec.ReviewResponse {
+			reviewResp = true
 		}
 		if askDec.ReviewResponse {
 			reviewResp = true

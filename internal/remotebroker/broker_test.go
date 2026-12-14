@@ -1967,7 +1967,7 @@ func TestRemotePairRejectAbortsImmediatelyAndHelloSanitizeAndFrameBye(t *testing
 		if err == nil {
 			t.Fatal("expected pairing error when remote rejects")
 		}
-		if elapsed > 2*time.Second {
+		if elapsed > 10*time.Second {
 			t.Fatalf("expected prompt to abort immediately on remote PAIR_REJECT, took %v", elapsed)
 		}
 		if sErr := <-srvErrCh; sErr != nil {

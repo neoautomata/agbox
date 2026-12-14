@@ -29,6 +29,26 @@ func ExecuteCommandStream(
 	onStdout func([]byte) error,
 	onStderr func([]byte) error,
 ) remoteproto.ExecExitPayload {
+	return executeCommandStream(ctx, cfg, req, stdinCh, nil, onStdout, onStderr)
+}
+
+func executeCommandStream(
+	ctx context.Context,
+	cfg ExecConfig,
+	req remoteproto.ExecRequest,
+	stdinCh <-chan remoteproto.StreamChunkPayload,
+	stdinDone chan<- struct{},
+	onStdout func([]byte) error,
+	onStderr func([]byte) error,
+) remoteproto.ExecExitPayload {
+	var closeStdinDoneOnce sync.Once
+	closeStdinDone := func() {
+		if stdinDone != nil {
+			closeStdinDoneOnce.Do(func() { close(stdinDone) })
+		}
+	}
+	defer closeStdinDone()
+
 	start := time.Now()
 	denyExit := func(note string) remoteproto.ExecExitPayload {
 		return remoteproto.ExecExitPayload{
@@ -105,6 +125,9 @@ func ExecuteCommandStream(
 	if req.StdinB64 != "" {
 		dec, dErr := base64.StdEncoding.DecodeString(req.StdinB64)
 		if dErr != nil {
+			return denyExit("")
+		}
+		if len(dec) > maxStdin || (cfg.MaxStdinBytes > 0 && len(dec) > cfg.MaxStdinBytes) {
 			return denyExit("")
 		}
 		initialStdin = dec
@@ -195,6 +218,7 @@ func ExecuteCommandStream(
 	// Stdin pump goroutine.
 	go func() {
 		defer func() {
+			closeStdinDone()
 			// Ignore close error because the stdin pump already finished.
 			_ = stdinPipe.Close()
 		}()

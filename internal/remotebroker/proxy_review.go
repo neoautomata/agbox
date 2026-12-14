@@ -472,8 +472,33 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 				continue
 			}
 			b.outf("Allow entire host %s:%d for this session? [y/N]: ", remoteproto.SanitizeLine(ask.Host), ask.Port)
-			cLine, cErr := b.readLinePoll(ctx)
-			if cErr != nil || strings.ToLower(strings.TrimSpace(cLine)) != "y" {
+			subTimeout := min(remaining, 30*time.Second)
+			if subTimeout <= 0 {
+				b.outln("\n[agbox-review] Proxy approval timed out. Denying.")
+				b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
+					Op:       "decision",
+					Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: false},
+				})
+				return
+			}
+			subStart := time.Now()
+			subCtx, subCancel := context.WithTimeout(ctx, subTimeout)
+			cLine, cErr := b.readLinePoll(subCtx)
+			subCancel()
+			remaining -= time.Since(subStart)
+			if cErr != nil {
+				if remaining <= 0 || ctx.Err() != nil {
+					b.outln("\n[agbox-review] Proxy approval timed out. Denying.")
+					b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
+						Op:       "decision",
+						Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: false},
+					})
+					return
+				}
+				b.outln("\n[agbox-review] Confirmation timed out.")
+				continue
+			}
+			if strings.ToLower(strings.TrimSpace(cLine)) != "y" {
 				continue
 			}
 			sr := proxypolicy.SessionRule{
@@ -512,12 +537,34 @@ func (b *Broker) processProxyAsk(ctx context.Context, item *proxyQueueItem) {
 			if !canSavePolicy {
 				continue
 			}
-			if b.handleSaveProxyPolicyRule(ctx, ask) {
+			subTimeout := min(remaining, 30*time.Second)
+			if subTimeout <= 0 {
+				b.outln("\n[agbox-review] Proxy approval timed out. Denying.")
+				b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
+					Op:       "decision",
+					Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: false},
+				})
+				return
+			}
+			subStart := time.Now()
+			subCtx, subCancel := context.WithTimeout(ctx, subTimeout)
+			saved := b.handleSaveProxyPolicyRule(subCtx, ask)
+			subCancel()
+			remaining -= time.Since(subStart)
+			if saved {
 				b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
 					Op:       "decision",
 					Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: true, ReviewResponse: reviewResp},
 				})
 				b.drainQueuedProxyAsksWithSession()
+				return
+			}
+			if remaining <= 0 || ctx.Err() != nil {
+				b.outln("\n[agbox-review] Proxy approval timed out. Denying.")
+				b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
+					Op:       "decision",
+					Decision: &remoteproto.ProxyDecisionPayload{ReqID: ask.ReqID, Allow: false},
+				})
 				return
 			}
 
@@ -597,6 +644,20 @@ func (b *Broker) handleSaveProxyPolicyRule(ctx context.Context, ask *remoteproto
 		b.errf("[agbox-review] Save policy rule failed: %v\n", err)
 		return false
 	}
+	sr := proxypolicy.SessionRule{
+		Action: proxypolicy.ActionAllow,
+		Scheme: ask.Scheme,
+		Host:   ask.Host,
+		Port:   ask.Port,
+	}
+	switch scope {
+	case "1":
+		sr.Method = ask.Method
+		sr.PathPrefix = ask.Path
+	case "2":
+		sr.Method = ask.Method
+	}
+	b.addProxySessionRule(sr)
 	b.outf("[agbox-review] Saved rule to %s.\n", remoteproto.SanitizeLine(targetPath))
 	return true
 }
@@ -663,8 +724,12 @@ func (b *Broker) processProxyRespReview(ctx context.Context, item *proxyQueueIte
 
 	curBody, decErr := base64.StdEncoding.DecodeString(rv.BodyB64)
 	if decErr != nil {
-		b.errf("[agbox-review] WARN: failed to decode response body preview: %v\n", decErr)
-		curBody = nil
+		b.errf("[agbox-review] ERROR: failed to decode response body preview: %v. Denying.\n", decErr)
+		b.sendProxyMsg(&remoteproto.ProxyBridgeMessage{
+			Op:               "resp_decision",
+			ResponseDecision: &remoteproto.ProxyResponseDecisionPayload{ReqID: rv.ReqID, Approve: false},
+		})
+		return
 	}
 	bodyEdited := false
 	remaining := b.askTimeoutDuration(nil)

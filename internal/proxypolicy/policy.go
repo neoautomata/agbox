@@ -524,7 +524,13 @@ func parseHostPattern(raw string, action Action) (hostPattern, error) {
 		if err != nil {
 			return hostPattern{}, fmt.Errorf("invalid CIDR %q: %w", s, err)
 		}
-		return hostPattern{raw: s, hasPrefix: true, prefix: pfx.Masked()}, nil
+		if pfx.Masked() != pfx {
+			return hostPattern{}, fmt.Errorf("non-canonical CIDR %q (use %s)", s, pfx.Masked())
+		}
+		if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
+			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked()
+		}
+		return hostPattern{raw: s, hasPrefix: true, prefix: pfx}, nil
 	}
 	if strings.HasPrefix(s, "*.") {
 		base := s[2:]
@@ -1584,6 +1590,18 @@ func atomicWritePolicyFile(path string, data []byte) error {
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath) // Ignore remove error after a failed rename.
 		return fmt.Errorf("replace policy file: %w", err)
+	}
+	dirFD, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open policy directory for sync: %w", err)
+	}
+	syncErr := syscall.Fsync(dirFD)
+	closeErr := syscall.Close(dirFD)
+	if syncErr != nil {
+		return fmt.Errorf("sync policy directory: %w", syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close policy directory: %w", closeErr)
 	}
 	return nil
 }

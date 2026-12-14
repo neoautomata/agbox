@@ -35,9 +35,10 @@ const (
 	// StreamFrameKeepalive keeps FUSE reads bounded to 250ms so virtiofs never hangs on unmount.
 	StreamFrameKeepalive uint8 = 4
 
-	streamKeepaliveInterval = 250 * time.Millisecond
-	streamOutQueueCapBytes  = 512 * 1024
-	streamVirtualSize       = 1 << 30
+	streamKeepaliveInterval      = 250 * time.Millisecond
+	streamOutBackpressureTimeout = 10 * time.Second
+	streamOutQueueCapBytes       = 512 * 1024
+	streamVirtualSize            = 1 << 30
 )
 
 // EncodeStreamFrame encodes one host-to-guest streaming frame.
@@ -76,20 +77,23 @@ func ReadStreamFrame(r io.Reader) (uint8, []byte, error) {
 }
 
 type slotStream struct {
-	mu       sync.Mutex
-	cond     *sync.Cond
-	inOpen   bool
-	outOpen  bool
-	inSeq    uint64
-	inBytes  int64
-	outQueue [][]byte
-	outBytes int64
-	eof      bool
-	revoked  bool
+	mu             sync.Mutex
+	cond           *sync.Cond
+	inOpen         bool
+	outOpen        bool
+	inSeq          uint64
+	inBytes        int64
+	outQueue       [][]byte
+	outBytes       int64
+	eof            bool
+	revoked        bool
+	outWaitTimeout time.Duration
 }
 
 func newSlotStream() *slotStream {
-	ss := &slotStream{}
+	ss := &slotStream{
+		outWaitTimeout: streamOutBackpressureTimeout,
+	}
 	ss.cond = sync.NewCond(&ss.mu)
 	return ss
 }
@@ -97,8 +101,30 @@ func newSlotStream() *slotStream {
 func (ss *slotStream) enqueueOut(frame []byte) bool {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	for !ss.revoked && !ss.eof && ss.outBytes > 0 && ss.outBytes+int64(len(frame)) > streamOutQueueCapBytes {
-		ss.cond.Wait()
+	if !ss.revoked && !ss.eof && ss.outBytes > 0 && ss.outBytes+int64(len(frame)) > streamOutQueueCapBytes {
+		waitTimeout := ss.outWaitTimeout
+		if waitTimeout <= 0 {
+			waitTimeout = streamOutBackpressureTimeout
+		}
+		timedOut := false
+		timer := time.AfterFunc(waitTimeout, func() {
+			ss.mu.Lock()
+			timedOut = true
+			ss.cond.Broadcast()
+			ss.mu.Unlock()
+		})
+		for !ss.revoked && !ss.eof && !timedOut && ss.outBytes > 0 && ss.outBytes+int64(len(frame)) > streamOutQueueCapBytes {
+			ss.cond.Wait()
+		}
+		timer.Stop()
+		if timedOut && !ss.revoked && !ss.eof && ss.outBytes > 0 && ss.outBytes+int64(len(frame)) > streamOutQueueCapBytes {
+			ss.revoked = true
+			ss.eof = true
+			ss.outQueue = nil
+			ss.outBytes = 0
+			ss.cond.Broadcast()
+			return false
+		}
 	}
 	if ss.revoked || ss.eof {
 		return false
@@ -219,7 +245,13 @@ func (b *Bridge) PushStreamChunk(slotID string, isStderr bool, chunk remoteproto
 	if isStderr {
 		ft = StreamFrameStderr
 	}
-	ss.enqueueOut(EncodeStreamFrame(ft, raw))
+	if !ss.enqueueOut(EncodeStreamFrame(ft, raw)) {
+		b.mu.Lock()
+		if cur, ok := b.slots[slotID]; ok && cur == sl && cur.doneAt.IsZero() {
+			cur.doneAt = b.opts.Now()
+		}
+		b.mu.Unlock()
+	}
 }
 
 // FinishStreamSlot delivers the final ExecExitPayload to an active streaming slot.

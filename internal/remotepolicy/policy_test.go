@@ -851,3 +851,134 @@ func TestNewReloaderAndReadCheckedFileBoundaries(t *testing.T) {
 		t.Fatal("expected explicit false AutoRedactConfig.Enabled to return false")
 	}
 }
+
+func TestParseOrUnifiedAndStreamingPolicyRules(t *testing.T) {
+	// ParseOrUnified rejects empty and oversize inputs.
+	if _, _, err := ParseOrUnified(nil); err == nil {
+		t.Error("expected error for empty ParseOrUnified input")
+	}
+	if _, _, err := ParseOrUnified(make([]byte, MaxPolicyFileBytes+1)); err == nil {
+		t.Error("expected error for oversize ParseOrUnified input")
+	}
+
+	// ParseOrUnified accepts a standalone policy.
+	standalone := []byte(`{"version": 1, "default_action": "deny"}`)
+	if p, _, err := ParseOrUnified(standalone); err != nil || p.DefaultAction != ActionDeny {
+		t.Fatalf("ParseOrUnified(standalone) = (%+v, %v), want deny", p, err)
+	}
+
+	// ParseOrUnified returns DefaultPolicy when unified commands section is omitted or null.
+	for _, raw := range [][]byte{
+		[]byte(`{"version": 1, "proxy": {"version": 1, "default_action": "ask"}}`),
+		[]byte(`{"version": 1, "commands": null, "proxy": {"version": 1}}`),
+	} {
+		p, _, err := ParseOrUnified(raw)
+		if err != nil {
+			t.Fatalf("ParseOrUnified(%s) failed: %v", string(raw), err)
+		}
+		if p.DefaultAction != ActionAsk {
+			t.Errorf("ParseOrUnified(%s) default_action = %q, want ask", string(raw), p.DefaultAction)
+		}
+	}
+
+	// ParseOrUnified rejects unsupported unified version and unknown top-level fields.
+	if _, _, err := ParseOrUnified([]byte(`{"version": 2, "commands": {"version": 1}}`)); err == nil {
+		t.Error("expected error for unified version 2")
+	}
+	if _, _, err := ParseOrUnified([]byte(`{"version": 1, "commands": {"version": 1}, "extra": true}`)); err == nil {
+		t.Error("expected error for unknown unified envelope field")
+	}
+
+	// Reject stream=true on ask and deny rules.
+	for _, act := range []string{"ask", "deny"} {
+		raw := []byte(`{
+			"version": 1,
+			"rules": [{
+				"id": "bad-stream-action",
+				"action": "` + act + `",
+				"stream": true,
+				"executables": ["pytest"]
+			}]
+		}`)
+		if _, _, err := Parse(raw); err == nil {
+			t.Errorf("expected Parse error for stream=true on %s rule", act)
+		}
+	}
+
+	// Validate stream byte limit bounds.
+	badLimitCases := []string{
+		`{"version": 1, "limits": {"max_stream_stdin_bytes": 512}}`,
+		`{"version": 1, "limits": {"max_stream_stdin_bytes": 999999999}}`,
+		`{"version": 1, "limits": {"max_stream_output_bytes": 512}}`,
+		`{"version": 1, "limits": {"max_stream_output_bytes": 999999999}}`,
+	}
+	for _, tc := range badLimitCases {
+		if _, _, err := Parse([]byte(tc)); err == nil {
+			t.Errorf("expected Parse error for %s", tc)
+		}
+	}
+
+	// Valid custom stream limits propagate to Decision and allow_stdin gates streaming allow.
+	streamPolRaw := []byte(`{
+		"version": 1,
+		"default_action": "ask",
+		"limits": {
+			"max_stream_stdin_bytes": 4096,
+			"max_stream_output_bytes": 8192
+		},
+		"rules": [
+			{
+				"id": "ask-review-out",
+				"action": "ask",
+				"output_review": true,
+				"executables": ["cat"]
+			},
+			{
+				"id": "allow-no-stdin",
+				"action": "allow",
+				"stream": true,
+				"allow_stdin": false,
+				"executables": ["pytest"],
+				"args": {"allow_any_args": true}
+			},
+			{
+				"id": "allow-with-stdin",
+				"action": "allow",
+				"stream": true,
+				"allow_stdin": true,
+				"executables": ["go"],
+				"args": {"prefix": ["test"]}
+			}
+		]
+	}`)
+	sp, _, err := Parse(streamPolRaw)
+	if err != nil {
+		t.Fatalf("Parse(streamPolRaw) failed: %v", err)
+	}
+
+	// allow + stream=true + allow_stdin=false must not auto-allow streaming.
+	dNoStdin := Evaluate(sp, EvalInput{Executable: "pytest", Args: []string{"-q"}, Stream: true}, nil)
+	if dNoStdin.Action != ActionAsk || dNoStdin.Stream {
+		t.Errorf("allow_stdin=false streaming decision = %+v, want ask without stream", dNoStdin)
+	}
+	// Non-streaming request without stdin still matches allow-no-stdin.
+	dNonStream := Evaluate(sp, EvalInput{Executable: "pytest", Args: []string{"-q"}, Stream: false}, nil)
+	if dNonStream.Action != ActionAllow || dNonStream.Stream {
+		t.Errorf("non-streaming decision = %+v, want allow without stream", dNonStream)
+	}
+
+	// allow + stream=true + allow_stdin=true auto-allows streaming with configured limits.
+	dWithStdin := Evaluate(sp, EvalInput{Executable: "go", Args: []string{"test", "./..."}, Stream: true}, nil)
+	if dWithStdin.Action != ActionAllow || !dWithStdin.Stream {
+		t.Errorf("allow_stdin=true streaming decision = %+v, want allow+stream", dWithStdin)
+	}
+	if dWithStdin.MaxStreamStdinBytes != 4096 || dWithStdin.MaxStreamOutputBytes != 8192 {
+		t.Errorf("stream limits = (%d, %d), want (4096, 8192)", dWithStdin.MaxStreamStdinBytes, dWithStdin.MaxStreamOutputBytes)
+	}
+
+	// Ask rule with output_review=true denies streaming with active-voice reason.
+	dAskConflict := Evaluate(sp, EvalInput{Executable: "cat", Args: []string{"file"}, Stream: true}, nil)
+	if dAskConflict.Action != ActionDeny || !strings.Contains(dAskConflict.Reason, "do not combine streaming with output review") {
+		t.Errorf("ask+output_review streaming decision = %+v, want deny with active-voice reason", dAskConflict)
+	}
+}

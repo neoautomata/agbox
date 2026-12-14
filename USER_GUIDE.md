@@ -88,7 +88,7 @@ Run `agbox edit-base --list` to print the categories. You can also read the tabl
 | `chrome`        | `browser`, `chromium`, `devtools` | `chromium`, `chromium-driver`, `xvfb`, `fonts-liberation`, `fonts-noto-color-emoji`, `libnss3`, `libatk-bridge2.0-0`, `libdrm2`, `libxkbcommon0`, and `libgbm1`. Sets headless flags (`--no-sandbox --disable-dev-shm-usage`) and `google-chrome` and `chrome` symlinks.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `hugo`          | `static-site`                     | The Hugo Extended binary (`/usr/local/bin/hugo`) with Sass and SCSS support.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `caddy`         | `xcaddy`                          | A custom `caddy` binary that `xcaddy` builds with `github.com/caddy-dns/cloudflare`, `github.com/greenpau/caddy-security`, and `github.com/mholt/caddy-l4`. Includes `go`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `audit`         | `review`, `security`, `lint`      | `clang-format`, `clang-tidy`, `cppcheck`, `mypy`, `bandit`, `python3-pytest`, `python3-pytest-cov`, `semgrep` and `ruff` (through `pipx`), `gitleaks`, `osv-scanner`, `hadolint`, `actionlint` (in `/usr/local/bin`), global `typescript` (`tsc`), `@biomejs/biome`, and `knip` (through `npm`), plus `cargo-audit` and `cargo-llvm-cov` when Rust is installed.                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `audit`         | `review`, `security`, `lint`      | `clang-format`, `clang-tidy`, `cppcheck`, `mypy`, `bandit`, `python3-pytest`, `python3-pytest-cov`, `semgrep` and `ruff` (through `pipx`), `gitleaks`, `osv-scanner`, `hadolint`, `actionlint` (in `/usr/local/bin`), global `typescript` (`tsc`), `@biomejs/biome`, and `knip` (through `npm`), plus `cargo-audit` and `cargo-llvm-cov` when the image includes Rust.                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 </details>
 
@@ -514,6 +514,8 @@ The supervisor sends `READY=1` after the first healthy check and `WATCHDOG=1` on
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `add <name> [run-opts] ...`   | Saves a headless spec. Accepts `--force`, `--enable`, `--now`, `--no-linger`, and `--env-file PATH`.                   |
 | `list`, `status`              | Lists configured services and prints `systemd-logind` user linger state.                                               |
+| `show <name>`                 | Prints effective service settings from the spec and linked profile or persist state.                                   |
+| `set <name> [options...]`     | Updates an existing service and its linked profile. Accepts `--cpus`, `--memory`, share, proxy, net, and `--restart`.  |
 | `enable <name>`               | Installs `agbox@.service`, enables user linger (unless `--no-linger`), and enables the unit. Pass `--now` to start it. |
 | `disable <name>`              | Disables `agbox@<name>.service` at boot. Pass `--now` to stop it immediately.                                          |
 | `start\|stop\|restart <name>` | Starts, stops, or restarts `agbox@<name>.service`.                                                                     |
@@ -869,6 +871,7 @@ Run `agbox <mode> --help` for the flags of each mode. Run `agbox --help` for the
 | `agbox resume [-d] [-c] [-s\|--session ID] [--no-auth] [--no-skills] [--no-rules] [--no-agent-cache] <sandbox>` | Checks shares, mounts FUSE, starts the sandbox, and restarts its agent.                                                                                                                                                |
 | `agbox stop <sandbox>`                                                                                          | Deletes a running or suspended sandbox and unmounts its shares.                                                                                                                                                        |
 | `agbox remove [-y]`                                                                                             | Deletes all `agbox` state. See [Delete all state](#delete-all-state-agbox-remove).                                                                                                                                     |
+| `agbox prune [-n\|--dry-run]`                                                                                   | Deletes old unused `agbox:v*` snapshots (keeping the active base snapshot), prunes unused OCI images, and cleans stale run directories.                                                                                |
 | `agbox status`                                                                                                  | Shows base config, `auth`, `cached_agents`, skills, rules, profiles, `services`, `remote` (`default_policy` and live bridges), sandboxes (with feature status), snapshots, and storage (including physical disk size). |
 
 Every mode (including `version` and `--version`) rejects host `root` unless you pass `--allow-root` or set `AGBOX_ALLOW_ROOT=1`.
@@ -877,40 +880,40 @@ Every mode (including `version` and `--version`) rejects host `root` unless you 
 
 Place all options before the agent name and the paths.
 
-| Option                      | Effect                                                                                           |
-| --------------------------- | ------------------------------------------------------------------------------------------------ |
-| `--name NAME`               | Names the sandbox `agbox-NAME` instead of `agbox-run-<pid>`.                                     |
-| `--persist`                 | Keeps the named sandbox on exit and resumes it on a repeat run.                                  |
-| `--profile NAME`            | Mounts the `ext4` profile `agbox-profile-NAME` for conversations.                                |
-| `-c`, `--continue`          | Continues the latest conversation in terminal mode.                                              |
-| `-s ID`, `--session ID`     | Continues conversation `ID`. Alias: `--conversation`.                                            |
-| `--no-auth`                 | Skips saved credentials from `$DATA_DIR/auth`.                                                   |
-| `--no-skills`               | Skips global skills from `$DATA_DIR/skills`.                                                     |
-| `--no-rules`                | Skips global rules from `$DATA_DIR/rules`.                                                       |
-| `--no-agent-cache`          | Skips cached agent binaries from `$DATA_DIR/agents`.                                             |
-| `--remote`                  | Requires the remote FUSE bridge (enabled by default).                                            |
-| `--no-remote`               | Disables the remote FUSE bridge (distinct from `--remote-control`).                              |
-| `--proxy`                   | Enables the in-VM HTTP/HTTPS proxy (`127.0.0.1:18080`) on top of the configured `--net` profile. |
-| `--no-proxy`                | Disables the in-VM HTTP/HTTPS proxy.                                                             |
-| `--proxy-policy PATH`       | Uses `PATH` as the host proxy policy or unified policy file.                                     |
-| `--proxy-opt-in`            | Exports `AGBOX_PROXY_URL` and CA trust without setting global `HTTP_PROXY` or `HTTPS_PROXY`.     |
-| `--share PATH[:OPTS]`       | Shares a host path. Modifiers: `ro`, `rw`, `mask`, `vcs`, `vcs-hooks`, `as=NAME`.                |
-| `--share-hub`               | Requires the `/workspace` FUSE hub for live shares (enabled by default when masking is active).  |
-| `--no-share-hub`            | Disables the empty `/workspace` FUSE hub when you pass no paths.                                 |
-| `--ro`, `--rw`              | Sets the default share access. Rejects a conflicting modifier.                                   |
-| `--mask-vcs`                | Masks VCS metadata in directory shares. This is the default.                                     |
-| `--vcs`                     | Allows VCS metadata and write-protects hooks.                                                    |
-| `--vcs-hooks`               | Allows VCS metadata and writable hooks on writable shares.                                       |
-| `--no-mask`                 | Disables the FUSE VCS filter and exposes `.git` to the guest.                                    |
-| `--serve`                   | Runs `opencode serve` and binds the web UI to `127.0.0.1`.                                       |
-| `--port N`                  | Uses the fixed loopback port `N` for `--serve`. The default is random.                           |
-| `--probe`                   | With `--serve`: waits for `/doc`, then exits. Do not combine with `-d` or `--persist`.           |
-| `--remote-control`          | Runs `agy` with Remote Control for `antigravity.google.com`.                                     |
-| `-d`, `--detach`            | Keeps `--serve` or `--remote-control` running in the background.                                 |
-| `--cmd "shell"`             | Runs one command in the sandbox and exits.                                                       |
-| `--no-net`                  | Disables guest networking.                                                                       |
-| `--net SPEC`                | Sets a network profile or rule. Repeatable. See [Network profiles](#network-profiles).           |
-| `--cpus N`, `--memory SIZE` | Overrides the vCPU count or RAM size for this run.                                               |
+| Option                      | Effect                                                                                          |
+| --------------------------- | ----------------------------------------------------------------------------------------------- |
+| `--name NAME`               | Names the sandbox `agbox-NAME` instead of `agbox-run-<pid>`.                                    |
+| `--persist`                 | Keeps the named sandbox on exit and resumes it on a repeat run.                                 |
+| `--profile NAME`            | Mounts the `ext4` profile `agbox-profile-NAME` for conversations.                               |
+| `-c`, `--continue`          | Continues the latest conversation in terminal mode.                                             |
+| `-s ID`, `--session ID`     | Continues conversation `ID`. Alias: `--conversation`.                                           |
+| `--no-auth`                 | Skips saved credentials from `$DATA_DIR/auth`.                                                  |
+| `--no-skills`               | Skips global skills from `$DATA_DIR/skills`.                                                    |
+| `--no-rules`                | Skips global rules from `$DATA_DIR/rules`.                                                      |
+| `--no-agent-cache`          | Skips cached agent binaries from `$DATA_DIR/agents`.                                            |
+| `--remote`                  | Requires the remote FUSE bridge (enabled by default).                                           |
+| `--no-remote`               | Disables the remote FUSE bridge (distinct from `--remote-control`).                             |
+| `--proxy`                   | Requires the in-VM HTTP/HTTPS proxy (enabled by default, fails closed).                         |
+| `--no-proxy`                | Disables the in-VM HTTP/HTTPS proxy.                                                            |
+| `--proxy-policy PATH`       | Uses `PATH` as the host proxy policy or unified policy file.                                    |
+| `--proxy-opt-in`            | Exports `AGBOX_PROXY_URL` and CA trust without setting global `HTTP_PROXY` or `HTTPS_PROXY`.    |
+| `--share PATH[:OPTS]`       | Shares a host path. Modifiers: `ro`, `rw`, `mask`, `vcs`, `vcs-hooks`, `as=NAME`.               |
+| `--share-hub`               | Requires the `/workspace` FUSE hub for live shares (enabled by default when masking is active). |
+| `--no-share-hub`            | Disables the empty `/workspace` FUSE hub when you pass no paths.                                |
+| `--ro`, `--rw`              | Sets the default share access. Rejects a conflicting modifier.                                  |
+| `--mask-vcs`                | Masks VCS metadata in directory shares. This is the default.                                    |
+| `--vcs`                     | Allows VCS metadata and write-protects hooks.                                                   |
+| `--vcs-hooks`               | Allows VCS metadata and writable hooks on writable shares.                                      |
+| `--no-mask`                 | Disables the FUSE VCS filter and exposes `.git` to the guest.                                   |
+| `--serve`                   | Runs `opencode serve` and binds the web UI to `127.0.0.1`.                                      |
+| `--port N`                  | Uses the fixed loopback port `N` for `--serve`. The default is random.                          |
+| `--probe`                   | With `--serve`: waits for `/doc`, then exits. Do not combine with `-d` or `--persist`.          |
+| `--remote-control`          | Runs `agy` with Remote Control for `antigravity.google.com`.                                    |
+| `-d`, `--detach`            | Keeps `--serve` or `--remote-control` running in the background.                                |
+| `--cmd "shell"`             | Runs one command in the sandbox and exits.                                                      |
+| `--no-net`                  | Disables guest networking.                                                                      |
+| `--net SPEC`                | Sets a network profile or rule. Repeatable. See [Network profiles](#network-profiles).          |
+| `--cpus N`, `--memory SIZE` | Overrides the vCPU count or RAM size for this run.                                              |
 
 Options also accept the `--name=NAME` form. A `--` argument ends option parsing.
 

@@ -111,6 +111,10 @@ Modes:
       Delete all agbox-* sandboxes, snapshots, and profile volumes.
       Delete managed systemd user services (agbox@.service, agbox@*.service), FUSE mounts, and $DATA_DIR.
 
+  agbox prune [--allow-root] [-n|--dry-run]
+      Delete old unused agbox:v* snapshots, prune unused OCI images, and clean stale run directories.
+      Keep the active base snapshot, agbox-base, persistent sandboxes, profiles, auth, skills, rules, and services.
+
   agbox status [--allow-root]
       Show base settings, persistence, services, remote bridges, sandboxes, snapshots, and disk usage.
 `
@@ -309,5 +313,18 @@ func serviceUsageText() string {
 
   agbox service [--allow-root] linger [status|enable]
       Show or enable user linger in systemd-logind. Services then start at boot and stay active after logout.
+`
+}
+
+func pruneUsageText() string {
+	return `Usage: agbox prune [--allow-root] [-n|--dry-run]
+
+Delete old unused agbox:v* snapshots (keeping the active base snapshot),
+prune unused cached OCI images (msb image prune), and clean stale run directories.
+Active sandboxes, suspended sandboxes, profiles, auth, skills, rules, and services stay intact.
+
+Options:
+  -n, --dry-run    Show what agbox prune would delete without removing anything
+  --allow-root     Allow agbox to run as the root user
 `
 }

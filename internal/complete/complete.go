@@ -72,6 +72,7 @@ var allModes = []string{
 	"resume",
 	"stop",
 	"remove",
+	"prune",
 	"status",
 	"help",
 }
@@ -80,6 +81,7 @@ var (
 	globalFlags     = []string{"--allow-root", "-h", "--help", "--version"}
 	basicFlags      = []string{"--allow-root", "-h", "--help"}
 	removeFlags     = []string{"-y", "--yes", "--allow-root", "-h", "--help"}
+	pruneFlags      = []string{"-n", "--dry-run", "--allow-root", "-h", "--help"}
 	createBaseFlags = []string{"--force", "--allow-root", "--add", "--categories", "-h", "--help"}
 	editBaseFlags   = []string{"--allow-root", "--add", "--categories", "--list", "--list-categories", "--shell", "--cmd", "--no-snap", "-h", "--help"}
 	resumeFlags     = []string{
@@ -197,6 +199,8 @@ func completeNormalized(args []string, p Providers) Result {
 		return completeFlagsOnly(basicFlags, cur)
 	case "remove":
 		return completeFlagsOnly(removeFlags, cur)
+	case "prune":
+		return completeFlagsOnly(pruneFlags, cur)
 	case "version":
 		if strings.HasPrefix(cur, "-") {
 			return filterResult(basicFlags, cur, DirectiveNoFiles)

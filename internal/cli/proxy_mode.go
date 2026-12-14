@@ -198,6 +198,9 @@ func parseReviewArgs(args []string, requireRemoteAddr bool) (reviewOpts, error) 
 	if opts.NoProxy && opts.RemoteAddr == "" {
 		return reviewOpts{}, errors.New("cannot use --no-proxy without <HOST:PORT>")
 	}
+	if opts.NoRemote && opts.RemoteAddr != "" {
+		return reviewOpts{}, errors.New("cannot combine --no-remote with <HOST:PORT>")
+	}
 	if requireRemoteAddr && opts.RemoteAddr == "" {
 		return reviewOpts{}, errors.New("missing <HOST:PORT>")
 	}
@@ -318,12 +321,17 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 	switch sub {
 	case "init":
 		outPath := defaultPath
+		sawOutput := false
 		force := false
 		for i := 0; i < len(tail); i++ {
 			if val, ok, err := consumeFlagValue(tail, &i, "-o", "--output"); ok {
 				if err != nil || strings.TrimSpace(val) == "" {
 					return errors.New("--output requires a file path")
 				}
+				if sawOutput {
+					return errors.New("duplicate --output flag")
+				}
+				sawOutput = true
 				outPath = strings.TrimSpace(val)
 				continue
 			}
@@ -382,6 +390,9 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 				if err != nil || strings.TrimSpace(val) == "" {
 					return errors.New("--policy requires a file path")
 				}
+				if sawPath {
+					return errors.New("duplicate policy path")
+				}
 				polPath = strings.TrimSpace(val)
 				sawPath = true
 				continue
@@ -426,13 +437,19 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 
 	case "test":
 		polPath := ""
+		sawPolicy := false
 		method := "GET"
+		sawMethod := false
 		var targetURL string
 		for i := 0; i < len(tail); i++ {
 			if val, ok, err := consumeFlagValue(tail, &i, "--policy"); ok {
 				if err != nil || strings.TrimSpace(val) == "" {
 					return errors.New("--policy requires a file path")
 				}
+				if sawPolicy {
+					return errors.New("duplicate --policy flag")
+				}
+				sawPolicy = true
 				polPath = strings.TrimSpace(val)
 				continue
 			}
@@ -440,6 +457,10 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 				if err != nil || strings.TrimSpace(val) == "" {
 					return errors.New("--method requires an HTTP method")
 				}
+				if sawMethod {
+					return errors.New("duplicate --method flag")
+				}
+				sawMethod = true
 				method = strings.ToUpper(strings.TrimSpace(val))
 				continue
 			}
@@ -487,9 +508,11 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 		}
 		port := proxypolicy.DefaultPortForScheme(u.Scheme)
 		if pStr := u.Port(); pStr != "" {
-			if parsedPort, pErr := strconv.Atoi(pStr); pErr == nil {
-				port = parsedPort
+			parsedPort, pErr := strconv.Atoi(pStr)
+			if pErr != nil || !isDigits(pStr) || parsedPort < 1 || parsedPort > 65535 {
+				return fmt.Errorf("invalid URL port %q", pStr)
 			}
+			port = parsedPort
 		}
 		path := u.EscapedPath()
 		if path == "" {

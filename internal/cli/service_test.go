@@ -2032,6 +2032,26 @@ func TestServiceSetAuditRegressions(t *testing.T) {
 			args:    []string{"service", "set", "confsvc", "--no-share-hub"},
 			wantErr: "cannot combine --no-share-hub with shared paths",
 		},
+		{
+			name:    "clear-net then net",
+			args:    []string{"service", "set", "confsvc", "--clear-net", "--net", "public"},
+			wantErr: "conflicting network flags",
+		},
+		{
+			name:    "net then clear-net",
+			args:    []string{"service", "set", "confsvc", "--net", "public", "--clear-net"},
+			wantErr: "conflicting network flags",
+		},
+		{
+			name:    "clear-net then net-rule",
+			args:    []string{"service", "set", "confsvc", "--clear-net", "--net-rule", "allow@dns"},
+			wantErr: "conflicting network flags",
+		},
+		{
+			name:    "net-rule then clear-net",
+			args:    []string{"service", "set", "confsvc", "--net-rule", "allow@dns", "--clear-net"},
+			wantErr: "conflicting network flags",
+		},
 	} {
 		stderr.Reset()
 		if rc := app.dispatch(ctx, tc.args); rc == 0 {

@@ -90,7 +90,7 @@ Use ` + "`agbox-remote`" + ` to run a command on a pre-connected remote machine.
 
 - Pass the executable and arguments directly. Do not use shell pipes, redirects, or shell expansion.
 - Syntax: ` + "`agbox-remote [--cwd <ABS_DIR>] [--exec-timeout <DUR>] [--reason \"<TEXT>\"] [--stdin | --stdin-file <PATH> | --stream] [--] <EXECUTABLE> [ARG...]`" + `.
-- Pass ` + "`--stream`" + ` for real-time bidirectional stdin, stdout, and stderr over pipes (no PTY). Streaming cannot be used when host output review is active.
+- Pass ` + "`--stream`" + ` for real-time bidirectional stdin, stdout, and stderr over pipes (no PTY). Do not use ` + "`--stream`" + ` when host output review is active.
 - Pass an absolute remote path to ` + "`--cwd <ABS_DIR>`" + `.
 - Use ` + "`--stdin-file <PATH>`" + ` instead of ` + "`--stdin`" + ` when you send input.
 - Never pass ` + "`--stdin`" + ` without a pipe, heredoc, or input redirect.

@@ -149,6 +149,9 @@ func FromLookupWithHost(homeReal string, getenv func(string) string, hostCPUs in
 		return Env{}, fmt.Errorf("invalid home directory path %q: must not contain control characters", homeReal)
 	}
 	cleanHome := filepath.Clean(homeReal)
+	if !filepath.IsAbs(cleanHome) {
+		return Env{}, fmt.Errorf("home directory path %q must be an absolute path", homeReal)
+	}
 
 	rawDataDir := getenv("AGBOX_DATA_DIR")
 	if hasControlOrBidiChar(rawDataDir) {
@@ -335,6 +338,9 @@ func loadEnvWith(userHomeDir func() (string, error), evalSymlinks func(string) (
 	home, err := userHomeDir()
 	if err != nil {
 		return Env{}, fmt.Errorf("determine $HOME: %w", err)
+	}
+	if !filepath.IsAbs(home) {
+		return Env{}, fmt.Errorf("home directory path %q must be an absolute path", home)
 	}
 	homeReal, err := evalSymlinks(home)
 	if err != nil {

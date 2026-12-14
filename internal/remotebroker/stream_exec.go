@@ -16,18 +16,21 @@ import (
 )
 
 type activeStreamJob struct {
-	reqID    string
-	slotID   string
-	sandbox  string
-	preview  string
-	cancel   context.CancelFunc
-	outRed   *remoteproto.StreamRedactor
-	errRed   *remoteproto.StreamRedactor
-	exitCh   chan remoteproto.ExecExitPayload
-	mu       sync.Mutex
-	outSeq   uint64
-	errSeq   uint64
-	finished bool
+	reqID       string
+	slotID      string
+	sandbox     string
+	preview     string
+	cancel      context.CancelFunc
+	outRed      *remoteproto.StreamRedactor
+	errRed      *remoteproto.StreamRedactor
+	cliOutRed   *remoteproto.StreamRedactor
+	cliErrRed   *remoteproto.StreamRedactor
+	cliRedacted int
+	exitCh      chan remoteproto.ExecExitPayload
+	mu          sync.Mutex
+	outSeq      uint64
+	errSeq      uint64
+	finished    bool
 }
 
 func (b *Broker) sendBridgeStreamMsg(msg remoteproto.BridgeMessage) {
@@ -60,23 +63,52 @@ func (b *Broker) startStreamingExec(
 		staged.MaxStreamOutputBytes = dec.MaxStreamOutputBytes
 	}
 
-	var red *remoteproto.Redactor
-	if pol != nil {
-		if r, err := remoteproto.NewRedactor(pol.AutoRedact.AutoRedactEnabled(), append(append([]string(nil), pol.AutoRedact.ExtraPatterns...), b.cfg.ExtraRedactPatterns...)); err == nil {
-			red = r
+	// Ignore denyAll and err here. If hot-reload entered DENY-ALL after dispatch, redaction uses the pre-dispatch snapshot pol.
+	polNow, _, _ := b.reloader.Current()
+	if polNow == nil {
+		polNow = pol
+	}
+	enableBuiltin := true
+	var polExtra []string
+	if polNow != nil {
+		enableBuiltin = polNow.AutoRedact.AutoRedactEnabled()
+		polExtra = polNow.AutoRedact.ExtraPatterns
+	}
+	polRedactor, rErr := remoteproto.NewRedactor(enableBuiltin, polExtra)
+	if rErr != nil {
+		b.errf("[agbox-remote] WARN: policy redactor failed (%v). Falling back to built-in redactor.\n", rErr)
+		var fbErr error
+		polRedactor, fbErr = remoteproto.NewRedactor(true, nil)
+		if fbErr != nil {
+			b.errf("[agbox-remote] ERROR: built-in redactor failed (%v). Denying.\n", fbErr)
+			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(staged.ReqID, ""))
+			return
 		}
+	}
+	var cliOutRed, cliErrRed *remoteproto.StreamRedactor
+	if len(b.cfg.ExtraRedactPatterns) > 0 {
+		cliRed, cErr := remoteproto.NewRedactor(false, b.cfg.ExtraRedactPatterns)
+		if cErr != nil {
+			b.errf("[agbox-remote] ERROR: CLI redactor failed (%v). Denying.\n", cErr)
+			b.sendBridgeResp(item.sandbox, item.slotID, remoteproto.DeniedResponse(staged.ReqID, ""))
+			return
+		}
+		cliOutRed = remoteproto.NewStreamRedactor(cliRed)
+		cliErrRed = remoteproto.NewStreamRedactor(cliRed)
 	}
 
 	jobCtx, cancel := context.WithCancel(parentCtx)
 	job := &activeStreamJob{
-		reqID:   staged.ReqID,
-		slotID:  item.slotID,
-		sandbox: item.sandbox,
-		preview: remoteproto.FormatShellPreview(staged.Executable, staged.Args),
-		cancel:  cancel,
-		outRed:  remoteproto.NewStreamRedactor(red),
-		errRed:  remoteproto.NewStreamRedactor(red),
-		exitCh:  make(chan remoteproto.ExecExitPayload, 1),
+		reqID:     staged.ReqID,
+		slotID:    item.slotID,
+		sandbox:   item.sandbox,
+		preview:   remoteproto.FormatShellPreview(staged.Executable, staged.Args),
+		cancel:    cancel,
+		outRed:    remoteproto.NewStreamRedactor(polRedactor),
+		errRed:    remoteproto.NewStreamRedactor(polRedactor),
+		cliOutRed: cliOutRed,
+		cliErrRed: cliErrRed,
+		exitCh:    make(chan remoteproto.ExecExitPayload, 1),
 	}
 
 	b.streamMu.Lock()
@@ -141,12 +173,77 @@ func (b *Broker) startStreamingExec(
 
 			case ep := <-job.exitCh:
 				b.flushStreamRedactors(job, true)
-				ep.RedactedCount = job.outRed.RedactedCount() + job.errRed.RedactedCount()
+				job.mu.Lock()
+				totalRedacted := job.outRed.RedactedCount() + job.errRed.RedactedCount() + job.cliRedacted
+				if job.cliOutRed != nil {
+					totalRedacted += job.cliOutRed.RedactedCount()
+				}
+				if job.cliErrRed != nil {
+					totalRedacted += job.cliErrRed.RedactedCount()
+				}
+				job.mu.Unlock()
+				ep.RedactedCount = totalRedacted
 				b.finishStreamJob(job, ep, remoteID)
 				return
 			}
 		}
 	}()
+}
+
+func (b *Broker) redactStreamChunkLocked(job *activeStreamJob, isStderr bool, raw []byte) []byte {
+	polRed, cliRed := job.outRed, job.cliOutRed
+	if isStderr {
+		polRed, cliRed = job.errRed, job.cliErrRed
+	}
+	out := polRed.Write(raw)
+	if len(out) == 0 {
+		return nil
+	}
+	if cliRed != nil {
+		return cliRed.Write(out)
+	}
+	if len(b.cliRedactRules) > 0 {
+		var n int
+		out, n = b.applyCLIRedact(out)
+		job.cliRedacted += n
+	}
+	return out
+}
+
+func (b *Broker) flushOneStreamRedactorLocked(job *activeStreamJob, isStderr bool, eof bool) []byte {
+	polRed, cliRed := job.outRed, job.cliOutRed
+	if isStderr {
+		polRed, cliRed = job.errRed, job.cliErrRed
+	}
+	var out []byte
+	if eof {
+		out = polRed.Close()
+		if cliRed != nil {
+			if len(out) > 0 {
+				out = append(cliRed.Write(out), cliRed.Close()...)
+			} else {
+				out = cliRed.Close()
+			}
+			return out
+		}
+	} else {
+		out = polRed.FlushIdle()
+		if cliRed != nil {
+			if len(out) > 0 {
+				out = cliRed.Write(out)
+			}
+			if idle := cliRed.FlushIdle(); len(idle) > 0 {
+				out = append(out, idle...)
+			}
+			return out
+		}
+	}
+	if len(out) > 0 && len(b.cliRedactRules) > 0 {
+		var n int
+		out, n = b.applyCLIRedact(out)
+		job.cliRedacted += n
+	}
+	return out
 }
 
 func (b *Broker) flushStreamRedactors(job *activeStreamJob, eof bool) {
@@ -155,14 +252,8 @@ func (b *Broker) flushStreamRedactors(job *activeStreamJob, eof bool) {
 		job.mu.Unlock()
 		return
 	}
-	var outBytes, errBytes []byte
-	if eof {
-		outBytes = job.outRed.Close()
-		errBytes = job.errRed.Close()
-	} else {
-		outBytes = job.outRed.FlushIdle()
-		errBytes = job.errRed.FlushIdle()
-	}
+	outBytes := b.flushOneStreamRedactorLocked(job, false, eof)
+	errBytes := b.flushOneStreamRedactorLocked(job, true, eof)
 	var outSeq, errSeq uint64
 	if len(outBytes) > 0 {
 		job.outSeq++
@@ -260,17 +351,13 @@ func (b *Broker) handleRemoteStreamChunk(isStderr bool, chunk remoteproto.Stream
 		job.mu.Unlock()
 		return
 	}
-	var out []byte
+	out := b.redactStreamChunkLocked(job, isStderr, raw)
 	var seq uint64
-	if isStderr {
-		out = job.errRed.Write(raw)
-		if len(out) > 0 {
+	if len(out) > 0 {
+		if isStderr {
 			job.errSeq++
 			seq = job.errSeq
-		}
-	} else {
-		out = job.outRed.Write(raw)
-		if len(out) > 0 {
+		} else {
 			job.outSeq++
 			seq = job.outSeq
 		}
@@ -360,12 +447,19 @@ func (b *Broker) handleConnectRemotePrompt(ctx context.Context, runCtx context.C
 			return
 		}
 		b.cancelActiveStreamBySlot("")
-		b.sendByeAndClose()
 		b.remoteMu.Lock()
 		b.paired = false
 		b.remoteAddr = ""
 		b.noRemote = true
+		rCancel := b.remoteCancel
+		b.remoteCancel = nil
 		b.remoteMu.Unlock()
+		if rCancel != nil {
+			rCancel()
+		}
+		b.sendByeAndCloseRemote()
+		b.failAllRespWaiters()
+		b.triggerSandboxReattach()
 		b.outln("[agbox-review] Disconnected from remote daemon.")
 		return
 	}
@@ -395,7 +489,7 @@ func (b *Broker) handleConnectRemotePrompt(ctx context.Context, runCtx context.C
 	b.remoteMu.Lock()
 	b.noRemote = false
 	b.remoteMu.Unlock()
-	go b.remoteSupervisorLoop(runCtx, cancelRun)
+	b.startRemoteSupervisor(runCtx, cancelRun)
 	b.triggerSandboxReattach()
 	b.outf("[agbox-review] Connected to remote %s.\n", remoteproto.SanitizeLine(target))
 }

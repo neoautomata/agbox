@@ -8,12 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"agbox/internal/remoteproto"
 
+	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
@@ -558,5 +562,170 @@ func TestStreamStdinLargeBackpressureAndEOF(t *testing.T) {
 	}
 	if got.Len() != totalBytes {
 		t.Fatalf("received %d bytes, want %d", got.Len(), totalBytes)
+	}
+}
+
+func TestPushStreamChunkAndBackpressureTimeout(t *testing.T) {
+	b := newTestStreamBridge(t, time.Now)
+	defer closeTestBridge(t, b)
+
+	slotID := "44444444444444444444444444444444"
+	sl, fh, errno := b.createSlot(slotID)
+	if errno != 0 {
+		t.Fatalf("createSlot errno=%d", errno)
+	}
+	rawReq := mustMarshal(t, remoteproto.GuestRequest{
+		Version:    remoteproto.ProtocolVersion,
+		Executable: "cat",
+		Stream:     true,
+	})
+	if _, errno := b.writeSlot(fh, rawReq, 0); errno != 0 {
+		t.Fatalf("writeSlot errno=%d", errno)
+	}
+	b.mu.Lock()
+	b.broker = &brokerSession{sendCh: make(chan remoteproto.BridgeMessage, 8), closed: make(chan struct{})}
+	b.mu.Unlock()
+	if errno := b.flushSlot(fh); errno != 0 {
+		t.Fatalf("flushSlot errno=%d", errno)
+	}
+	b.StartStreamSlot(slotID)
+
+	// Push stdout and stderr chunks and verify both arrive on .out.
+	b.PushStreamChunk(slotID, false, remoteproto.StreamChunkPayload{
+		ReqID:   slotID,
+		Seq:     1,
+		DataB64: base64.StdEncoding.EncodeToString([]byte("out-data")),
+	})
+	b.PushStreamChunk(slotID, true, remoteproto.StreamChunkPayload{
+		ReqID:   slotID,
+		Seq:     2,
+		DataB64: base64.StdEncoding.EncodeToString([]byte("err-data")),
+	})
+	// Invalid base64, empty data, and unknown slot are ignored safely.
+	b.PushStreamChunk(slotID, false, remoteproto.StreamChunkPayload{ReqID: slotID, Seq: 3, DataB64: "%%%invalid%%%"})
+	b.PushStreamChunk(slotID, false, remoteproto.StreamChunkPayload{ReqID: slotID, Seq: 4, DataB64: ""})
+	b.PushStreamChunk("ffffffffffffffffffffffffffffffff", false, remoteproto.StreamChunkPayload{
+		ReqID:   "ffffffffffffffffffffffffffffffff",
+		Seq:     1,
+		DataB64: base64.StdEncoding.EncodeToString([]byte("ignored")),
+	})
+
+	rdr := &slotStreamReader{ss: sl.stream}
+	ft1, p1, err := ReadStreamFrame(rdr)
+	if err != nil || ft1 != StreamFrameStdout || string(p1) != "out-data" {
+		t.Fatalf("first frame = (%d, %q, %v), want stdout/out-data", ft1, string(p1), err)
+	}
+	ft2, p2, err := ReadStreamFrame(rdr)
+	if err != nil || ft2 != StreamFrameStderr || string(p2) != "err-data" {
+		t.Fatalf("second frame = (%d, %q, %v), want stderr/err-data", ft2, string(p2), err)
+	}
+
+	// Verify backpressure timeout revokes the stalled stream instead of deadlocking serveBrokerStream.
+	sl.stream.mu.Lock()
+	sl.stream.outWaitTimeout = 40 * time.Millisecond
+	sl.stream.mu.Unlock()
+
+	bigChunk := remoteproto.StreamChunkPayload{
+		ReqID:   slotID,
+		Seq:     5,
+		DataB64: base64.StdEncoding.EncodeToString(make([]byte, 200*1024)),
+	}
+	// First two 200 KiB chunks fit under 512 KiB streamOutQueueCapBytes.
+	b.PushStreamChunk(slotID, false, bigChunk)
+	b.PushStreamChunk(slotID, false, bigChunk)
+
+	// Third 200 KiB chunk hits backpressure and must wake up after outWaitTimeout.
+	done := make(chan struct{})
+	go func() {
+		b.PushStreamChunk(slotID, false, bigChunk)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("PushStreamChunk deadlocked on stalled guest reader")
+	}
+
+	sl.stream.mu.Lock()
+	revoked := sl.stream.revoked
+	eof := sl.stream.eof
+	sl.stream.mu.Unlock()
+	if !revoked || !eof {
+		t.Fatalf("expected stalled stream to be revoked and eof, got revoked=%v eof=%v", revoked, eof)
+	}
+	if _, err := sl.stream.readOut(make([]byte, 64)); !errors.Is(err, syscall.ESTALE) {
+		t.Fatalf("expected ESTALE after backpressure revocation, got %v", err)
+	}
+}
+
+func TestStreamDirNodeLookup(t *testing.T) {
+	b := newTestStreamBridge(t, time.Now)
+	defer closeTestBridge(t, b)
+
+	slotID := "55555555555555555555555555555555"
+	_, fh, errno := b.createSlot(slotID)
+	if errno != 0 {
+		t.Fatalf("createSlot errno=%d", errno)
+	}
+	rawReq := mustMarshal(t, remoteproto.GuestRequest{
+		Version:    remoteproto.ProtocolVersion,
+		Executable: "cat",
+		Stream:     true,
+	})
+	if _, errno := b.writeSlot(fh, rawReq, 0); errno != 0 {
+		t.Fatalf("writeSlot errno=%d", errno)
+	}
+	b.mu.Lock()
+	b.broker = &brokerSession{sendCh: make(chan remoteproto.BridgeMessage, 8), closed: make(chan struct{})}
+	b.mu.Unlock()
+	if errno := b.flushSlot(fh); errno != 0 {
+		t.Fatalf("flushSlot errno=%d", errno)
+	}
+	b.StartStreamSlot(slotID)
+
+	dirNode := &streamDirNode{b: b}
+	// NewNodeFS initializes the embedded inode for direct Lookup calls.
+	_ = fs.NewNodeFS(dirNode, nil)
+
+	ctx := context.Background()
+	var out fuse.EntryOut
+
+	if _, errno := dirNode.Lookup(ctx, "invalid.txt", &out); errno != syscall.ENOENT {
+		t.Fatalf("expected ENOENT for invalid name, got %v", errno)
+	}
+	if _, errno := dirNode.Lookup(ctx, "ffffffffffffffffffffffffffffffff.in", &out); errno != syscall.ENOENT {
+		t.Fatalf("expected ENOENT for missing slot, got %v", errno)
+	}
+
+	inInode, errno := dirNode.Lookup(ctx, slotID+".in", &out)
+	if errno != 0 || inInode == nil {
+		t.Fatalf("Lookup(.in) failed: inode=%v errno=%v", inInode, errno)
+	}
+	if out.Mode != fuse.S_IFREG|0o200 {
+		t.Fatalf("Lookup(.in) mode=%o, want %o", out.Mode, fuse.S_IFREG|0o200)
+	}
+
+	outInode, errno := dirNode.Lookup(ctx, slotID+".out", &out)
+	if errno != 0 || outInode == nil {
+		t.Fatalf("Lookup(.out) failed: inode=%v errno=%v", outInode, errno)
+	}
+	if out.Mode != fuse.S_IFREG|0o400 {
+		t.Fatalf("Lookup(.out) mode=%o, want %o", out.Mode, fuse.S_IFREG|0o400)
+	}
+}
+
+func TestStartSubprocessEarlyExitZero(t *testing.T) {
+	truePath, err := exec.LookPath("true")
+	if err != nil {
+		t.Skip("true binary not found in PATH")
+	}
+	tmp := t.TempDir()
+	mntDir := filepath.Join(tmp, "mnt")
+	sockPath := filepath.Join(tmp, "remote.sock")
+	pidFile := filepath.Join(tmp, "remote.pid")
+
+	_, err = StartSubprocess(truePath, mntDir, sockPath, pidFile, true)
+	if err == nil || !strings.Contains(err.Error(), "remote bridge exited early with status 0") {
+		t.Fatalf("expected early exit status 0 error, got %v", err)
 	}
 }

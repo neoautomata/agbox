@@ -15,10 +15,10 @@ import (
 )
 
 func run(args []string, filterMain, cliMain func([]string) int) int {
-	return runWithRemote(args, filterMain, remotebridge.RunMain, remoteclient.RunMain, cliMain)
+	return runWithRemote(args, filterMain, remotebridge.RunMain, remoteclient.RunMain, proxybridge.RunMain, proxyclient.RunMain, cliMain)
 }
 
-func runWithRemote(args []string, filterMain, bridgeMain, guestClientMain, cliMain func([]string) int) int {
+func runWithRemote(args []string, filterMain, bridgeMain, guestClientMain, proxyBridgeMain, proxyClientMain, cliMain func([]string) int) int {
 	if len(args) == 0 {
 		return cliMain(nil)
 	}
@@ -26,20 +26,20 @@ func runWithRemote(args []string, filterMain, bridgeMain, guestClientMain, cliMa
 		return guestClientMain(args[1:])
 	}
 	if filepath.Base(args[0]) == proxybridge.GuestClientName {
-		return proxyclient.RunMain(args[1:])
+		return proxyClientMain(args[1:])
 	}
 	if len(args) > 1 && args[1] == remotebridge.GuestSubcommandName {
 		return guestClientMain(args[2:])
 	}
 	if len(args) > 1 && args[1] == proxybridge.GuestSubcommandName {
-		return proxyclient.RunMain(args[2:])
+		return proxyClientMain(args[2:])
 	}
 	if len(args) > 1 && args[1] == vcsfuse.SubcommandName {
 		if len(args) > 2 && args[2] == "-bridge" {
 			return bridgeMain(args[2:])
 		}
 		if len(args) > 2 && args[2] == "-proxy" {
-			return proxybridge.RunMain(args[3:])
+			return proxyBridgeMain(args[3:])
 		}
 		return filterMain(args[2:])
 	}

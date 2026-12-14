@@ -109,6 +109,7 @@ func parseServiceSetArgs(opts serviceOpts, args []string) (serviceOpts, error) {
 	sawProxyPolicy := false
 	sawProxyOptIn := false
 	sawNet := false
+	sawClearNet := false
 	sawEnvFile := false
 	sawAuth := false
 	sawSkills := false
@@ -198,6 +199,9 @@ func parseServiceSetArgs(opts serviceOpts, args []string) (serviceOpts, error) {
 			}
 			if set.NoNet {
 				return serviceOpts{}, errors.New("conflicting options: cannot combine --no-net and --net")
+			}
+			if sawClearNet {
+				return serviceOpts{}, errors.New("conflicting network flags")
 			}
 			sawNet = true
 			set.SetNet = true
@@ -364,6 +368,7 @@ func parseServiceSetArgs(opts serviceOpts, args []string) (serviceOpts, error) {
 			if sawNet {
 				return serviceOpts{}, errors.New("conflicting network flags")
 			}
+			sawClearNet = true
 			sawNet = true
 			set.SetNet = true
 			set.NoNet = false

@@ -417,3 +417,211 @@ func TestDaemonBusyStreamingReply(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDaemonLiveTLSStreamingFeedActiveStdinAndCaps(t *testing.T) {
+	wd := t.TempDir()
+	d, err := New(Config{
+		ListenAddr:     "127.0.0.1:0",
+		AllowCWD:       []string{wd},
+		MaxStdinBytes:  128,
+		ExecTimeout:    10 * time.Second,
+		IdleTimeout:    30 * time.Second,
+		ReconnectGrace: 5 * time.Second,
+		Stdout:         io.Discard,
+		Stderr:         io.Discard,
+		PromptConfirm: func(_ context.Context, _, _ string) (bool, error) {
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := d.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		// Ignore serve error because test cancels daemon context on teardown.
+		_ = d.Serve(ctx)
+	}()
+	defer d.Close()
+
+	cliID, err := remoteproto.GenerateEphemeralIdentity("live-stream-client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := pairTestClient(t, addr.String(), cliID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeIgnoreTestErr(sess.conn)
+
+	readUntilExit := func(t *testing.T, wantReqID string) (string, string, remoteproto.ExecExitPayload) {
+		t.Helper()
+		var outBuf, errBuf bytes.Buffer
+		for {
+			if err := sess.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			typ, payload, _, err := remoteproto.ReadFrame(sess.conn, remoteproto.PostAuthMaxFrameBytes)
+			if err != nil {
+				t.Fatalf("ReadFrame failed while waiting for %s: %v", wantReqID, err)
+			}
+			switch typ {
+			case remoteproto.FramePing:
+				continue
+			case remoteproto.FrameExecStdout:
+				var ch remoteproto.StreamChunkPayload
+				if err := remoteproto.DecodeStrict(payload, &ch); err != nil {
+					t.Fatalf("decode stdout chunk: %v", err)
+				}
+				raw, err := base64.StdEncoding.DecodeString(ch.DataB64)
+				if err != nil {
+					t.Fatalf("decode stdout base64: %v", err)
+				}
+				outBuf.Write(raw)
+			case remoteproto.FrameExecStderr:
+				var ch remoteproto.StreamChunkPayload
+				if err := remoteproto.DecodeStrict(payload, &ch); err != nil {
+					t.Fatalf("decode stderr chunk: %v", err)
+				}
+				raw, err := base64.StdEncoding.DecodeString(ch.DataB64)
+				if err != nil {
+					t.Fatalf("decode stderr base64: %v", err)
+				}
+				errBuf.Write(raw)
+			case remoteproto.FrameExecExit:
+				var ep remoteproto.ExecExitPayload
+				if err := remoteproto.DecodeStrict(payload, &ep); err != nil {
+					t.Fatalf("decode exit payload: %v", err)
+				}
+				if ep.ReqID != wantReqID {
+					t.Fatalf("exit ReqID = %q, want %q", ep.ReqID, wantReqID)
+				}
+				return outBuf.String(), errBuf.String(), ep
+			default:
+				t.Fatalf("unexpected frame %q while waiting for %s", typ, wantReqID)
+			}
+		}
+	}
+
+	t.Run("stdin_chunks_and_eof", func(t *testing.T) {
+		const reqID = "tls-stdin-1"
+		if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FrameExecReq, remoteproto.ExecRequest{
+			ReqID:      reqID,
+			Executable: "cat",
+			CWD:        wd,
+			Stream:     true,
+		}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FrameExecStdin, remoteproto.StreamChunkPayload{
+			ReqID:   reqID,
+			Seq:     1,
+			DataB64: base64.StdEncoding.EncodeToString([]byte("hello ")),
+		}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FrameExecStdin, remoteproto.StreamChunkPayload{
+			ReqID:   reqID,
+			Seq:     2,
+			DataB64: base64.StdEncoding.EncodeToString([]byte("tls-stream\n")),
+			EOF:     true,
+		}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+			t.Fatal(err)
+		}
+
+		stdout, stderr, ep := readUntilExit(t, reqID)
+		if ep.Status != remoteproto.StatusCompleted || ep.ExitCode != 0 {
+			t.Fatalf("unexpected exit payload: %+v stderr=%q", ep, stderr)
+		}
+		if stdout != "hello tls-stream\n" {
+			t.Fatalf("stdout = %q, want %q", stdout, "hello tls-stream\n")
+		}
+	})
+
+	t.Run("early_stdin_close_does_not_kill_child", func(t *testing.T) {
+		const reqID = "tls-early-close"
+		if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FrameExecReq, remoteproto.ExecRequest{
+			ReqID:      reqID,
+			Executable: "sh",
+			Args:       []string{"-c", "head -n 1; sleep 0.2; echo AFTER_HEAD"},
+			CWD:        wd,
+			Stream:     true,
+		}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+			t.Fatal(err)
+		}
+		// Send the first line, then flood >64 trailing chunks after head -n 1 closes stdin.
+		if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FrameExecStdin, remoteproto.StreamChunkPayload{
+			ReqID:   reqID,
+			Seq:     1,
+			DataB64: base64.StdEncoding.EncodeToString([]byte("first-line\n")),
+		}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+			t.Fatal(err)
+		}
+		trailing := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("T"), 64))
+		for seq := uint64(2); seq <= 100; seq++ {
+			if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FrameExecStdin, remoteproto.StreamChunkPayload{
+				ReqID:   reqID,
+				Seq:     seq,
+				DataB64: trailing,
+				EOF:     seq == 100,
+			}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		stdout, stderr, ep := readUntilExit(t, reqID)
+		if ep.Status != remoteproto.StatusCompleted || ep.ExitCode != 0 {
+			t.Fatalf("child failed after early stdin close: %+v stderr=%q", ep, stderr)
+		}
+		if !strings.Contains(stdout, "first-line\n") || !strings.Contains(stdout, "AFTER_HEAD\n") {
+			t.Fatalf("unexpected stdout after early stdin close: %q", stdout)
+		}
+	})
+
+	t.Run("oversized_initial_stdin_b64_denied", func(t *testing.T) {
+		const reqID = "tls-oversize-stdin"
+		// Exceeds daemon MaxStdinBytes (128).
+		if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FrameExecReq, remoteproto.ExecRequest{
+			ReqID:      reqID,
+			Executable: "cat",
+			CWD:        wd,
+			Stream:     true,
+			StdinB64:   base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("X"), 256)),
+		}, remoteproto.PostAuthMaxFrameBytes); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, ep := readUntilExit(t, reqID)
+		if ep.Status != remoteproto.StatusDenied || ep.ExitCode != remoteproto.DenyExitCode {
+			t.Fatalf("expected StatusDenied for oversized StdinB64, got %+v", ep)
+		}
+
+		// Also verify MaxStreamStdinBytes cap on initial StdinB64 directly.
+		directCfg := ExecConfig{
+			SanitizedPATH: "/usr/bin:/bin",
+			DefaultCWD:    wd,
+			AllowCWD:      []string{wd},
+			ExecTimeout:   5 * time.Second,
+		}
+		directEP := ExecuteCommandStream(context.Background(), directCfg, remoteproto.ExecRequest{
+			ReqID:               "direct-oversize-stdin",
+			Executable:          "cat",
+			CWD:                 wd,
+			Stream:              true,
+			MaxStreamStdinBytes: 16,
+			StdinB64:            base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("Y"), 32)),
+		}, nil, nil, nil)
+		if directEP.Status != remoteproto.StatusDenied || directEP.ExitCode != remoteproto.DenyExitCode {
+			t.Fatalf("expected StatusDenied when initial StdinB64 exceeds MaxStreamStdinBytes, got %+v", directEP)
+		}
+	})
+
+	// Send FrameBye so the daemon exits cleanly.
+	if _, err := remoteproto.WriteFrame(sess.conn, remoteproto.FrameBye, nil, remoteproto.PostAuthMaxFrameBytes); err != nil {
+		t.Fatal(err)
+	}
+}

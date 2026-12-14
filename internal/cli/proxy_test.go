@@ -523,3 +523,94 @@ func TestRunProxyAndNetComposition(t *testing.T) {
 		t.Fatalf("expected runUsageText to document proxy flags and --net proxy")
 	}
 }
+
+func TestParseReviewArgsRejectsNoRemoteWithAddr(t *testing.T) {
+	_, err := parseReviewArgs([]string{"--no-remote", "127.0.0.1:9443"}, false)
+	if err == nil || !strings.Contains(err.Error(), "cannot combine --no-remote with <HOST:PORT>") {
+		t.Fatalf("expected --no-remote + <HOST:PORT> conflict, got %v", err)
+	}
+}
+
+func TestProxyPolicyDuplicateFlagsAndPortValidation(t *testing.T) {
+	dataDir := t.TempDir()
+	polA := filepath.Join(dataDir, "a.json")
+	polB := filepath.Join(dataDir, "b.json")
+
+	var out, errBuf bytes.Buffer
+	app := &appRuntime{
+		Env:     config.Env{DataDir: dataDir},
+		Stdout:  &out,
+		Stderr:  &errBuf,
+		GetEUID: func() int { return 1000 },
+	}
+	if err := app.proxyPolicy([]string{"init", "-o", polA}); err != nil {
+		t.Fatalf("proxyPolicy init failed: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "init_duplicate_output",
+			args:    []string{"init", "-o", polA, "--output", polB},
+			wantErr: "duplicate --output flag",
+		},
+		{
+			name:    "check_duplicate_policy_flag",
+			args:    []string{"check", "--policy", polA, "--policy", polB},
+			wantErr: "duplicate policy path",
+		},
+		{
+			name:    "check_positional_then_policy_flag",
+			args:    []string{"check", polA, "--policy", polB},
+			wantErr: "duplicate policy path",
+		},
+		{
+			name:    "check_policy_flag_then_positional",
+			args:    []string{"check", "--policy", polA, polB},
+			wantErr: "unexpected extra argument",
+		},
+		{
+			name:    "test_duplicate_policy_flag",
+			args:    []string{"test", "--policy", polA, "--policy", polB, "https://example.com/"},
+			wantErr: "duplicate --policy flag",
+		},
+		{
+			name:    "test_duplicate_method_flag",
+			args:    []string{"test", "--policy", polA, "--method", "GET", "--method", "POST", "https://example.com/"},
+			wantErr: "duplicate --method flag",
+		},
+		{
+			name:    "test_invalid_port_zero",
+			args:    []string{"test", "--policy", polA, "https://example.com:0/"},
+			wantErr: `invalid URL port "0"`,
+		},
+		{
+			name:    "test_invalid_port_overflow",
+			args:    []string{"test", "--policy", polA, "https://example.com:70000/"},
+			wantErr: `invalid URL port "70000"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out.Reset()
+			errBuf.Reset()
+			err := app.proxyPolicy(tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("proxyPolicy(%v) = %v, want error containing %q", tc.args, err, tc.wantErr)
+			}
+		})
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := app.proxyPolicy([]string{"test", "--policy", polA, "https://example.com:8443/"}); err != nil {
+		t.Fatalf("proxyPolicy test with valid port 8443 failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Decision:") {
+		t.Fatalf("expected Decision output, got %q", out.String())
+	}
+}

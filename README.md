@@ -50,7 +50,7 @@ The installer runs these steps:
 
 ### 2. Create the base snapshot
 
-Build the base snapshot with `opencode`, `antigravity` (`agy`), or `both`. Add developer toolchains with `--add`. The categories are `core`, `go`, `rust`, `esphome`, `embedded-rust`, `chrome`, `hugo`, `caddy`, and `all`.
+Build the base snapshot with `opencode`, `antigravity` (`agy`), or `both`. Add developer toolchains with `--add`. The categories are `core`, `go`, `rust`, `esphome`, `embedded-rust`, `chrome`, `hugo`, `caddy`, `audit`, and `all`.
 
 ```bash
 agbox create-base --add core,go,rust,esphome both
@@ -224,6 +224,7 @@ agbox/
 │   ├── remotepolicy/  Strict JSON policy evaluator and fail-closed hot-reloader.
 │   ├── remoteproto/   Wire framing, TLS 1.3 mTLS, Vaudenay SAS, sanitizer, secret redactor.
 │   ├── service/       Template unit for systemd --user, mode 0600 specs, env-file parser.
+│   ├── termcolor/     TTY-aware ANSI color helpers respecting NO_COLOR and TERM=dumb.
 │   └── vcsfuse/       Workspace Hub, VCS and hook filter, control socket.
 ├── AGBOX_ENV_RULES.md Default guest rules that install.sh and agbox setup install.
 ├── install.sh         Idempotent host check, static build, and atomic install (--remote-only supported).

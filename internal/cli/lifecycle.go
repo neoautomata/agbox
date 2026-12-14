@@ -923,6 +923,132 @@ func (a *appRuntime) remove(ctx context.Context, args []string) error {
 	return nil
 }
 
+func (a *appRuntime) combinedPhysicalBytes() (uint64, bool) {
+	msbBytes, msbErr := dirPhysicalBytes(a.Env.MSBHome)
+	dataBytes, dataErr := dirPhysicalBytes(a.Env.DataDir)
+	if msbErr != nil || dataErr != nil {
+		return 0, false
+	}
+	switch {
+	case isPathWithin(a.Env.DataDir, a.Env.MSBHome):
+		return msbBytes, true
+	case isPathWithin(a.Env.MSBHome, a.Env.DataDir):
+		return dataBytes, true
+	default:
+		return msbBytes + dataBytes, true
+	}
+}
+
+func (a *appRuntime) prune(ctx context.Context, args []string) error {
+	opts, err := parsePruneArgs(args)
+	if err != nil {
+		return err
+	}
+	if err := a.verifyUser(opts.AllowRoot); err != nil {
+		return err
+	}
+
+	beforeBytes, haveBefore := a.combinedPhysicalBytes()
+
+	var activeSnap string
+	if st, cErr := config.LoadFile(a.Env.ConfigFile); cErr == nil {
+		activeSnap = strings.TrimSpace(st.Snapshot)
+	} else if !os.IsNotExist(cErr) {
+		return fmt.Errorf("load base config %s: %w", a.Env.ConfigFile, cErr)
+	}
+
+	var removedSnaps []string
+	var snapRMFailed bool
+	if mErr := a.ensureMSB(); mErr != nil {
+		a.warnf("Skipping msb snapshot and image prune because msb is unavailable: %v", mErr)
+	} else {
+		if snapRes, sErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"snap", "ls"}}); sErr != nil {
+			a.warnf("Could not list snapshots during prune: %v", formatMSBError("msb snap ls", snapRes, sErr))
+		} else {
+			agboxSnaps, _ := partitionGroupSnapshots(msb.ParseSnapshotList(snapRes.Stdout))
+			var staleSnaps []string
+			for _, snap := range agboxSnaps {
+				if activeSnap != "" && snap == activeSnap {
+					continue
+				}
+				staleSnaps = append(staleSnaps, snap)
+			}
+			if activeSnap == "" && len(staleSnaps) > 0 {
+				a.warnf("Skipping snapshot deletion because base_snapshot is not configured in %s.", a.Env.ConfigFile)
+				staleSnaps = nil
+			}
+			if opts.DryRun {
+				if len(staleSnaps) == 0 {
+					a.logf("[dry-run] No old agbox snapshots to delete (active: %s).", defaultStr(activeSnap, "none"))
+				} else {
+					a.logf("[dry-run] Would delete %d old snapshot(s): %s (keeping %s).", len(staleSnaps), strings.Join(staleSnaps, ", "), activeSnap)
+				}
+			} else {
+				for _, snap := range staleSnaps {
+					rmRes, rmErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"snap", "rm", "--force", snap}})
+					if rmErr != nil && isMSBCurrentHeadError(rmRes) && activeSnap != "" {
+						if headRes, headErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"snap", "head", activeSnap}}); headErr == nil {
+							rmRes, rmErr = a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"snap", "rm", "--force", snap}})
+						} else {
+							a.warnf("Could not switch snapshot head to %s before deleting %s: %v", activeSnap, snap, formatMSBError("msb snap head", headRes, headErr))
+						}
+					}
+					if rmErr != nil {
+						snapRMFailed = true
+						a.warnf("Could not delete old snapshot %s: %v", snap, formatMSBError("msb snap rm", rmRes, rmErr))
+					} else {
+						removedSnaps = append(removedSnaps, snap)
+					}
+				}
+				if len(removedSnaps) > 0 {
+					a.logf("Deleted %d old snapshot(s): %s (kept %s).", len(removedSnaps), strings.Join(removedSnaps, ", "), activeSnap)
+				} else if !snapRMFailed {
+					a.logf("No old agbox snapshots to delete (active: %s).", defaultStr(activeSnap, "none"))
+				}
+			}
+		}
+
+		if opts.DryRun {
+			a.logf("[dry-run] Would prune unused cached OCI images (msb image prune).")
+		} else {
+			if prRes, prErr := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"image", "prune", "-y"}}); prErr != nil {
+				a.warnf("Could not prune unused cached images: %v", formatMSBError("msb image prune", prRes, prErr))
+			} else {
+				out := strings.TrimSpace(prRes.Stdout)
+				if out != "" {
+					a.logf("Pruned unused cached images: %s", out)
+				} else {
+					a.logf("Pruned unused cached images.")
+				}
+			}
+		}
+	}
+
+	if opts.DryRun {
+		a.logf("[dry-run] Would reap orphan runs and stale FUSE run directories under %s.", filepath.Join(a.Env.DataDir, "run"))
+		if haveBefore {
+			a.logf("[dry-run] Current physical storage usage: %s.", formatPhysicalBytes(beforeBytes))
+		}
+		return nil
+	}
+
+	a.reapOrphanRuns(ctx)
+	a.reapStaleFilterDirs(ctx)
+
+	afterBytes, haveAfter := a.combinedPhysicalBytes()
+	if haveBefore && haveAfter {
+		var reclaimed uint64
+		if beforeBytes > afterBytes {
+			reclaimed = beforeBytes - afterBytes
+		}
+		a.logf("Prune complete. Reclaimed %s (before: %s, after: %s).",
+			formatPhysicalBytes(reclaimed), formatPhysicalBytes(beforeBytes), formatPhysicalBytes(afterBytes))
+	} else {
+		a.logf("Prune complete.")
+	}
+	return nil
+}
+
 func (a *appRuntime) status(ctx context.Context, args []string) error {
 	opts, err := parseStatusArgs(args)
 	if err != nil {

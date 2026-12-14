@@ -689,6 +689,9 @@ func TestIsStdinTerminalAndCancelExitCode(t *testing.T) {
 	if code := cancelExitCode(ctxHUP); code != 129 {
 		t.Fatalf("expected SIGHUP exit code 129, got %d", code)
 	}
+	if !errors.Is(context.Cause(ctxHUP), context.Canceled) {
+		t.Fatalf("expected signalError to unwrap to context.Canceled, got %v", context.Cause(ctxHUP))
+	}
 	if !strings.Contains(context.Cause(ctxHUP).Error(), "signal 1 stopped the client") {
 		t.Fatalf("unexpected signalError string: %q", context.Cause(ctxHUP).Error())
 	}

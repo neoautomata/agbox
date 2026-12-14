@@ -1031,3 +1031,32 @@ func TestDefaultResourcesForHost(t *testing.T) {
 		t.Errorf("FromLookupWithHost overrides = (cpus=%q, mem=%q), want (2, 4G)", envOverride.CPUs, envOverride.Memory)
 	}
 }
+
+func TestFromLookupAndLoadEnvRejectRelativeHome(t *testing.T) {
+	relPaths := []string{".", "relative/home", "../alice", "home"}
+	for _, rel := range relPaths {
+		if _, err := FromLookupWithHost(rel, func(string) string { return "" }, 4, 8*1024*1024*1024); err == nil {
+			t.Errorf("FromLookupWithHost(%q) succeeded, want error for relative home path", rel)
+		} else if !strings.Contains(err.Error(), "must be an absolute path") {
+			t.Errorf("FromLookupWithHost(%q) err = %q, want 'must be an absolute path'", rel, err)
+		}
+
+		evalCalled := false
+		_, err := loadEnvWith(
+			func() (string, error) { return rel, nil },
+			func(p string) (string, error) {
+				evalCalled = true
+				return p, nil
+			},
+			func(string) string { return "" },
+		)
+		if err == nil {
+			t.Errorf("loadEnvWith(%q) succeeded, want error for relative $HOME", rel)
+		} else if !strings.Contains(err.Error(), "must be an absolute path") {
+			t.Errorf("loadEnvWith(%q) err = %q, want 'must be an absolute path'", rel, err)
+		}
+		if evalCalled {
+			t.Errorf("loadEnvWith(%q) called evalSymlinks before checking IsAbs", rel)
+		}
+	}
+}

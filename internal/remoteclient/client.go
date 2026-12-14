@@ -639,7 +639,7 @@ func emitStreamExit(ep remoteproto.ExecExitPayload, stderr io.Writer) int {
 		return remoteproto.TimeoutExitCode
 	default:
 		if ep.Truncated {
-			writeTextf(stderr, "agbox-remote: stream stopped because byte cap was exceeded\n")
+			writeTextf(stderr, "agbox-remote: stream stopped because the command exceeded the byte cap\n")
 		}
 		if ep.ExitCode < 0 || ep.ExitCode > 255 {
 			return 1

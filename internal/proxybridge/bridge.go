@@ -638,6 +638,14 @@ func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
 			sendCh:  make(chan *remoteproto.ProxyBridgeMessage, 64),
 			closeCh: make(chan struct{}),
 		}
+		res := b.reloader.CheckReload()
+		b.muxMu.Lock()
+		activeStreams := 0
+		if b.mux != nil {
+			activeStreams = b.mux.ActiveStreamCount()
+		}
+		b.muxMu.Unlock()
+
 		b.mu.Lock()
 		if b.broker != nil {
 			b.mu.Unlock()
@@ -653,6 +661,10 @@ func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
 		b.broker = sess
 		st := b.StatusLockedNoReloader()
 		b.mu.Unlock()
+		st.PolicyDenyAll = res.DenyAll
+		st.PolicyRuleCnt = res.RuleCount
+		st.ActiveStreams = activeStreams
+		st.PolicyWarnings = len(res.Warnings)
 
 		// Ignore deadline error because WriteFrame checks and returns any connection error.
 		_ = conn.SetWriteDeadline(time.Now().Add(proxyStatusQueryTimeout))
@@ -1285,7 +1297,7 @@ func StartDaemon(exePath, mountDir, sockPath, policyPath, netMode string, dieWit
 		return nil, err
 	}
 	errFile := filepath.Join(runDir, "proxy.err")
-	ef, err := os.OpenFile(errFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	ef, err := openRegularNoFollow(errFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("create proxy daemon log %s: %w", errFile, err)
 	}
@@ -1321,7 +1333,7 @@ func StartDaemon(exePath, mountDir, sockPath, policyPath, netMode string, dieWit
 	_ = ef.Close()
 	pid := cmd.Process.Pid
 	pidFile := filepath.Join(runDir, "proxy.pid")
-	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
+	if err := writeRegularNoFollow(pidFile, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
 		// Ignore signal error because the child may have already exited.
 		_ = syscall.Kill(pid, syscall.SIGTERM)
 		return nil, fmt.Errorf("write proxy pid file: %w", err)
@@ -1358,13 +1370,54 @@ func StartDaemon(exePath, mountDir, sockPath, policyPath, netMode string, dieWit
 	return nil, errors.New("proxy bridge failed to start before timeout")
 }
 
+func openRegularNoFollow(path string, flags int, perm os.FileMode) (*os.File, error) {
+	f, err := os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, perm)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		// Ignore close error because stat already failed.
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		// Ignore close error because the opened path is not a regular file.
+		_ = f.Close()
+		return nil, fmt.Errorf("path %s is not a regular file", path)
+	}
+	return f, nil
+}
+
+func writeRegularNoFollow(path string, data []byte, perm os.FileMode) error {
+	f, err := openRegularNoFollow(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		// Ignore close error because write already failed.
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 func readLogTail(path string) string {
-	data, err := os.ReadFile(path)
+	f, err := openRegularNoFollow(path, os.O_RDONLY, 0)
 	if err != nil {
 		return ""
 	}
-	if len(data) > proxyErrLogTailMax {
-		data = data[len(data)-proxyErrLogTailMax:]
+	defer func() {
+		// Ignore close error after reading the daemon log tail.
+		_ = f.Close()
+	}()
+	if info, err := f.Stat(); err == nil && info.Size() > proxyErrLogTailMax {
+		// Ignore seek error because LimitReader still bounds the read below.
+		_, _ = f.Seek(info.Size()-proxyErrLogTailMax, io.SeekStart)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, proxyErrLogTailMax))
+	if err != nil {
+		return ""
 	}
 	return strings.TrimSpace(string(data))
 }

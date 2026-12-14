@@ -677,7 +677,7 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 				Action:               ActionDeny,
 				RuleID:               r.ID,
 				RuleDescription:      r.Description,
-				Reason:               "streaming cannot be combined with output review (rule " + r.ID + ")",
+				Reason:               "do not combine streaming with output review (rule " + r.ID + ")",
 				OutputReview:         true,
 				DenyCWDScopes:        denyCWDScopes,
 				MaxOutputBytes:       maxOut,
@@ -714,7 +714,7 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 		if r.Action != ActionAllow {
 			continue
 		}
-		if req.StdinSize > 0 && !r.AllowStdin {
+		if (req.StdinSize > 0 || req.Stream) && !r.AllowStdin {
 			continue
 		}
 		if req.Stream && !r.Stream {
@@ -790,7 +790,7 @@ func Evaluate(p *Policy, req EvalInput, sessionAllows []SessionGrant) Decision {
 	if req.Stream && outReview {
 		return Decision{
 			Action:               ActionDeny,
-			Reason:               "streaming cannot be combined with output review",
+			Reason:               "do not combine streaming with output review",
 			OutputReview:         true,
 			DenyCWDScopes:        denyCWDScopes,
 			MaxOutputBytes:       maxOut,

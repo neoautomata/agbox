@@ -1528,7 +1528,7 @@ check_05_cli_help_and_categories() {
   local help_out=""
   help_out="$(with_timeout 15 agbox_exec "${TEST_BIN}" --help)"
   assert_contains "${help_out}" "Usage: agbox" "global --help"
-  for sub in setup completion create-base edit-base update auth skills rules profile share service remote review proxy run suspend resume stop remove status; do
+  for sub in setup completion create-base edit-base update auth skills rules profile share service remote review proxy run suspend resume stop prune remove status; do
     help_out="$(with_timeout 15 agbox_exec "${TEST_BIN}" "${sub}" --help)"
     assert_contains "${help_out}" "Usage:" "${sub} --help"
     assert_contains "${help_out}" "agbox ${sub}" "${sub} --help command line"
@@ -1637,6 +1637,10 @@ check_05_cli_help_and_categories() {
       COMP_CWORD=2
       _agbox_completions
       printf "run_proxy=%s\n" "${COMPREPLY[*]}"
+      COMP_WORDS=("$2" "prune" "--d")
+      COMP_CWORD=2
+      _agbox_completions
+      printf "prune_flags=%s\n" "${COMPREPLY[*]}"
     ' _ "${comp_script}" "${TEST_BIN}"
   )"
   assert_contains "${comp_check}" "mode=completion" "bash completion mode"
@@ -1677,6 +1681,7 @@ check_05_cli_help_and_categories() {
   assert_contains "${run_proxy_line}" "--proxy" "bash completion run --proxy"
   assert_contains "${run_proxy_line}" "--proxy-policy" "bash completion run --proxy-policy"
   assert_contains "${run_proxy_line}" "--proxy-opt-in" "bash completion run --proxy-opt-in"
+  assert_contains "${comp_check}" "prune_flags=--dry-run" "bash completion prune --dry-run"
 
   # Check agbox --version and agbox version.
   local ver_out=""
@@ -2379,6 +2384,60 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
   [[ "${rc}" -ne 0 ]] || { echo "Expected symlinked proxy policy file to fail closed" >&2; return 1; }
   assert_contains "${err_out}" "symlink" "proxy policy symlink tamper error"
   rm -f "${bad_proxy_link}" "${proxy_pol}"
+
+  # Check remote policy init, check, and test (allow, deny, and ask).
+  local remote_pol="${sec_data}/remote-policy.json"
+  rm -f "${remote_pol}"
+  out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" remote policy init)"
+  assert_contains "${out}" "Wrote starter remote policy" "remote policy init"
+  [[ -f "${remote_pol}" && ! -L "${remote_pol}" ]] || { echo "Expected regular remote policy file at ${remote_pol}" >&2; return 1; }
+  local remote_pol_mode=""
+  remote_pol_mode="$(stat -c '%a' -- "${remote_pol}")"
+  [[ "${remote_pol_mode}" == "600" ]] || { echo "Expected remote policy mode 600, got ${remote_pol_mode}" >&2; return 1; }
+
+  out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" remote policy check)"
+  assert_contains "${out}" "Policy OK:" "remote policy check default"
+  out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" remote policy check --policy "${remote_pol}")"
+  assert_contains "${out}" "Policy OK:" "remote policy check --policy"
+
+  out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" remote policy test -- uname -a)"
+  assert_contains "${out}" "action:        allow" "remote policy test allow"
+  out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" remote policy test -- rm -rf /)"
+  assert_contains "${out}" "action:        deny" "remote policy test deny"
+  out="$(AGBOX_DATA_DIR="${sec_data}" with_timeout 15 agbox_exec "${TEST_BIN}" remote policy test -- echo hello)"
+  assert_contains "${out}" "action:        ask" "remote policy test ask"
+  rm -f "${remote_pol}"
+
+  # Check offline service add, list, show, set, and rm with isolated XDG_CONFIG_HOME and AGBOX_DATA_DIR.
+  local svc_xdg="${TEST_ROOT}/svc-xdg"
+  local svc_data="${TEST_ROOT}/svc-data"
+  local svc_share="${TEST_ROOT}/svc-share"
+  rm -rf "${svc_xdg}" "${svc_data}" "${svc_share}"
+  mkdir -p "${svc_xdg}" "${svc_data}" "${svc_share}"
+  chmod 0700 "${svc_xdg}" "${svc_data}" "${svc_share}"
+
+  out="$(XDG_CONFIG_HOME="${svc_xdg}" AGBOX_DATA_DIR="${svc_data}" with_timeout 15 agbox_exec "${TEST_BIN}" service add e2esvc --cmd "sleep 60")"
+  assert_contains "${out}" "Saved service e2esvc" "service add"
+  [[ -f "${svc_xdg}/systemd/user/agbox@.service" ]] || { echo "Expected isolated template unit under ${svc_xdg}" >&2; return 1; }
+
+  out="$(XDG_CONFIG_HOME="${svc_xdg}" AGBOX_DATA_DIR="${svc_data}" with_timeout 15 agbox_exec "${TEST_BIN}" service list)"
+  assert_contains "${out}" "e2esvc" "service list"
+
+  out="$(XDG_CONFIG_HOME="${svc_xdg}" AGBOX_DATA_DIR="${svc_data}" with_timeout 15 agbox_exec "${TEST_BIN}" service show e2esvc)"
+  assert_contains "${out}" "service: e2esvc" "service show initial"
+
+  out="$(XDG_CONFIG_HOME="${svc_xdg}" AGBOX_DATA_DIR="${svc_data}" with_timeout 15 agbox_exec "${TEST_BIN}" service set e2esvc --cpus 4 --memory 4G --add-share "${svc_share}:ro" --no-remote)"
+  assert_contains "${out}" 'Updated service "e2esvc"' "service set"
+
+  out="$(XDG_CONFIG_HOME="${svc_xdg}" AGBOX_DATA_DIR="${svc_data}" with_timeout 15 agbox_exec "${TEST_BIN}" service show e2esvc)"
+  assert_contains "${out}" "cpus: 4" "service show updated cpus"
+  assert_contains "${out}" "memory: 4G" "service show updated memory"
+  assert_contains "${out}" "${svc_share}" "service show updated share"
+  assert_contains "${out}" "remote: disabled" "service show updated no-remote"
+
+  out="$(XDG_CONFIG_HOME="${svc_xdg}" AGBOX_DATA_DIR="${svc_data}" with_timeout 15 agbox_exec "${TEST_BIN}" service rm --force e2esvc)"
+  assert_contains "${out}" "Deleted service e2esvc" "service rm"
+  rm -rf "${svc_xdg}" "${svc_data}" "${svc_share}"
 }
 
 check_07_msb_error_diagnostics_not_swallowed() {
@@ -2563,6 +2622,7 @@ case "${sub}" in
     exit 0
     ;;
   image)
+    printf 'image %s\n' "$*" >> "${state_dir}/calls.log"
     exit 0
     ;;
   df)
@@ -2643,6 +2703,52 @@ EOF
     echo "Expected agbox status not to create ${ok_data}" >&2
     return 1
   fi
+
+  # Check agbox prune --dry-run and agbox prune against the stateful fake msb.
+  local prune_data="${TEST_ROOT}/prune-data"
+  local prune_msb="${TEST_ROOT}/prune-msb"
+  rm -rf "${prune_data}" "${prune_msb}"
+  mkdir -p "${prune_data}" "${prune_msb}/state"
+  chmod 0700 "${prune_data}" "${prune_msb}" "${prune_msb}/state"
+  cat > "${prune_data}/config" <<'EOF'
+agent=opencode
+image=node:24-bookworm-slim
+snapshot=agbox:v2
+snap_count=2
+EOF
+  chmod 0600 "${prune_data}/config"
+  printf 'agbox:v2\n' > "${prune_msb}/state/head_agbox"
+  printf 'other:v1\n' > "${prune_msb}/state/head_other"
+  printf 'parent=agbox:v1\n' > "${prune_msb}/state/agbox_v2"
+  printf 'child_count=1\n' > "${prune_msb}/state/agbox_v1"
+  printf 'group=other\n' > "${prune_msb}/state/other_v1"
+  : > "${prune_msb}/state/calls.log"
+  chmod 0600 "${prune_msb}/state/head_agbox" "${prune_msb}/state/head_other" "${prune_msb}/state/agbox_v2" "${prune_msb}/state/agbox_v1" "${prune_msb}/state/other_v1" "${prune_msb}/state/calls.log"
+
+  local prune_out=""
+  PATH="${ok_fake_bin}:${PATH}" MSB_HOME="${prune_msb}" AGBOX_DATA_DIR="${prune_data}" \
+    run_capture prune_out with_timeout 30 agbox_exec "${TEST_BIN}" prune --dry-run
+  assert_contains "${prune_out}" "Would delete 1 old snapshot(s): agbox:v1 (keeping agbox:v2)" "prune --dry-run output"
+  [[ -f "${prune_msb}/state/agbox_v1" ]] || { echo "Expected prune --dry-run to keep agbox:v1" >&2; return 1; }
+  assert_not_contains "$(<"${prune_msb}/state/calls.log")" "image prune" "prune --dry-run skips image prune"
+
+  PATH="${ok_fake_bin}:${PATH}" MSB_HOME="${prune_msb}" AGBOX_DATA_DIR="${prune_data}" \
+    run_capture prune_out with_timeout 30 agbox_exec "${TEST_BIN}" prune
+  assert_contains "${prune_out}" "Deleted 1 old snapshot(s): agbox:v1 (kept agbox:v2)" "prune output"
+  if [[ -e "${prune_msb}/state/agbox_v1" ]]; then
+    echo "Expected agbox prune to delete agbox:v1" >&2
+    return 1
+  fi
+  if [[ ! -f "${prune_msb}/state/agbox_v2" || ! -f "${prune_msb}/state/other_v1" ]]; then
+    echo "Expected agbox prune to keep agbox:v2 and other:v1" >&2
+    return 1
+  fi
+  local prune_calls=""
+  prune_calls="$(<"${prune_msb}/state/calls.log")"
+  assert_contains "${prune_calls}" "rm force=1 agbox:v1" "prune deleted agbox:v1"
+  assert_contains "${prune_calls}" "image prune -y" "prune ran image prune -y"
+  rm -rf "${prune_data}" "${prune_msb}"
+
   rm -rf "${ok_fake_bin}" "${ok_msb}"
 
   if [[ -r /dev/kvm && -w /dev/kvm ]]; then
@@ -3703,6 +3809,258 @@ finally:
   unmount_tree "${rbase}"
   if [[ -n "$(list_active_mounts_under "${mnt}")" ]]; then
     echo "Remote FUSE bridge mount remained active after teardown" >&2
+    return 1
+  fi
+}
+
+check_08c_proxy_bridge_and_loopback() {
+  build_test_binaries
+
+  if [[ ! -r /dev/fuse || ! -w /dev/fuse ]]; then
+    if [[ "${SKIP_VM}" -eq 1 ]]; then
+      skip_check "/dev/fuse is not accessible by uid ${EUID_VAL}"
+    fi
+    echo "/dev/fuse is not accessible by uid ${EUID_VAL}" >&2
+    return 1
+  fi
+
+  local fm=""
+  fm="$(resolve_fusermount_bin 2>/dev/null || true)"
+  if [[ "${EUID_VAL}" -ne 0 && -z "${fm}" ]]; then
+    if [[ "${SKIP_VM}" -eq 1 ]]; then
+      skip_check "fusermount3/fusermount is not installed"
+    fi
+    echo "fusermount3/fusermount is required for unprivileged FUSE mounts" >&2
+    return 1
+  fi
+
+  pbase="${TEST_ROOT}/proxy-bridge-test"
+  local pdata="${pbase}/data"
+  local prun="${pdata}/run/e2e"
+  local mnt="${prun}/proxy"
+  local sock="${prun}/proxy.sock"
+  local pol="${pbase}/proxy-policy.json"
+  local bridge_log="${pbase}/bridge.log"
+  local client_log="${pbase}/client.log"
+  local http_log="${pbase}/http.log"
+  local http_port_file="${pbase}/http.port"
+
+  rm -rf "${pbase}"
+  mkdir -p "${prun}" "${mnt}"
+  chmod 0700 "${pbase}" "${pdata}" "${pdata}/run" "${prun}" "${mnt}"
+
+  http_pid=""
+  pbridge_pid=""
+  pclient_pid=""
+  cleanup_proxy_bridge_check() {
+    if [[ -n "${pclient_pid:-}" ]]; then
+      kill -TERM "${pclient_pid}" 2>/dev/null || true
+      wait "${pclient_pid}" 2>/dev/null || true
+    fi
+    if [[ -n "${pbridge_pid:-}" ]]; then
+      kill -TERM "${pbridge_pid}" 2>/dev/null || true
+      wait "${pbridge_pid}" 2>/dev/null || true
+    fi
+    if [[ -n "${http_pid:-}" ]]; then
+      kill -TERM "${http_pid}" 2>/dev/null || true
+      wait "${http_pid}" 2>/dev/null || true
+    fi
+    if [[ -n "${pbase:-}" ]]; then
+      unmount_tree "${pbase}"
+    fi
+  }
+  trap cleanup_proxy_bridge_check EXIT
+
+  python3 -u - "${http_port_file}" >"${http_log}" 2>&1 <<'PYEOF' &
+import http.server, sys
+
+port_file = sys.argv[1]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"PROXY_LOOPBACK_ALLOWED_OK\n" if self.path.startswith("/allowed") else b"SHOULD_BE_DENIED\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, format, *args):
+        pass
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w", encoding="utf-8") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+PYEOF
+  http_pid=$!
+
+  local http_port=""
+  local i=0
+  while [[ "${i}" -lt 30 ]]; do
+    if [[ -s "${http_port_file}" ]]; then
+      http_port="$(<"${http_port_file}")"
+      break
+    fi
+    if ! kill -0 "${http_pid}" 2>/dev/null; then
+      echo "Local HTTP test server exited early:" >&2
+      cat "${http_log}" >&2 || true
+      return 1
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if [[ -z "${http_port}" ]]; then
+    echo "Timed out waiting for local HTTP test server port" >&2
+    return 1
+  fi
+
+  local proxy_port=""
+  proxy_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+
+  cat > "${pol}" <<EOF
+{
+  "version": 1,
+  "default_action": "deny",
+  "allow_loopback": true,
+  "rules": [
+    {
+      "id": "allow-local-ok",
+      "action": "allow",
+      "schemes": ["http"],
+      "methods": ["GET"],
+      "hosts": ["127.0.0.1"],
+      "ports": [${http_port}],
+      "paths": {"prefix": ["/allowed"]}
+    },
+    {
+      "id": "deny-local-secret",
+      "action": "deny",
+      "schemes": ["http"],
+      "methods": ["GET"],
+      "hosts": ["127.0.0.1"],
+      "ports": [${http_port}],
+      "paths": {"prefix": ["/denied"]}
+    }
+  ]
+}
+EOF
+  chmod 0600 "${pol}"
+
+  "${TEST_BIN}" __filter -proxy -mnt "${mnt}" -sock "${sock}" -policy "${pol}" -net-mode public -guest-uid "${EUID_VAL}" -guest-gid "$(id -g)" >"${bridge_log}" 2>&1 </dev/null &
+  pbridge_pid=$!
+
+  local mounted=0
+  i=0
+  while [[ "${i}" -lt 30 ]]; do
+    if [[ -n "$(list_active_mounts_under "${mnt}")" && -S "${sock}" ]]; then
+      mounted=1
+      break
+    fi
+    if ! kill -0 "${pbridge_pid}" 2>/dev/null; then
+      echo "Proxy bridge exited early:" >&2
+      cat "${bridge_log}" >&2 || true
+      return 1
+    fi
+    sleep 0.2
+    i=$((i + 1))
+  done
+  if [[ "${mounted}" -ne 1 ]]; then
+    echo "Timed out waiting for proxy bridge mount:" >&2
+    cat "${bridge_log}" >&2 || true
+    return 1
+  fi
+
+  [[ -s "${mnt}/ca.crt" ]] || { echo "Expected proxy bridge ca.crt at ${mnt}/ca.crt" >&2; return 1; }
+  [[ -x "${mnt}/bin/agbox-proxy" ]] || { echo "Expected executable agbox-proxy at ${mnt}/bin/agbox-proxy" >&2; return 1; }
+
+  "${mnt}/bin/agbox-proxy" -listen "127.0.0.1:${proxy_port}" -bridge-dir "${mnt}" >"${client_log}" 2>&1 </dev/null &
+  pclient_pid=$!
+
+  local proxy_ready=0
+  i=0
+  while [[ "${i}" -lt 30 ]]; do
+    if python3 -c 'import socket, sys; s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=0.5); s.close()' "${proxy_port}" 2>/dev/null; then
+      proxy_ready=1
+      break
+    fi
+    if ! kill -0 "${pclient_pid}" 2>/dev/null; then
+      echo "agbox-proxy exited early:" >&2
+      cat "${client_log}" >&2 || true
+      return 1
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if [[ "${proxy_ready}" -ne 1 ]]; then
+    echo "Timed out waiting for agbox-proxy listener on 127.0.0.1:${proxy_port}:" >&2
+    cat "${client_log}" >&2 || true
+    return 1
+  fi
+
+  local allow_body=""
+  local allow_code=""
+  allow_body="${pbase}/allow.body"
+  allow_code="$(with_timeout 15 curl -sS --proxy "http://127.0.0.1:${proxy_port}" -o "${allow_body}" -w '%{http_code}' "http://127.0.0.1:${http_port}/allowed/test")"
+  if [[ "${allow_code}" != "200" ]]; then
+    printf 'Expected HTTP 200 for allowed proxy request, got %s\nBody:\n%s\n' "${allow_code}" "$(cat "${allow_body}" 2>/dev/null || true)" >&2
+    return 1
+  fi
+  assert_contains "$(<"${allow_body}")" "PROXY_LOOPBACK_ALLOWED_OK" "proxy loopback allowed response body"
+
+  local deny_body=""
+  local deny_code=""
+  deny_body="${pbase}/deny.body"
+  deny_code="$(with_timeout 15 curl -sS --proxy "http://127.0.0.1:${proxy_port}" -o "${deny_body}" -w '%{http_code}' "http://127.0.0.1:${http_port}/denied/secret")"
+  if [[ "${deny_code}" != "403" ]]; then
+    printf 'Expected HTTP 403 for denied proxy request, got %s\nBody:\n%s\n' "${deny_code}" "$(cat "${deny_body}" 2>/dev/null || true)" >&2
+    return 1
+  fi
+
+  # Query proxy.sock status frame and verify live policy metadata.
+  python3 - "${sock}" <<'PYEOF'
+import json, socket, struct, sys
+
+sock_path = sys.argv[1]
+req = json.dumps({"type": "proxy", "payload": {"op": "status"}}).encode("utf-8")
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5.0)
+try:
+    s.connect(sock_path)
+    s.sendall(struct.pack(">I", len(req)) + req)
+    hdr = b""
+    while len(hdr) < 4:
+        chunk = s.recv(4 - len(hdr))
+        assert chunk, "unexpected EOF reading proxy_status header"
+        hdr += chunk
+    n = struct.unpack(">I", hdr)[0]
+    assert 0 < n < 65536, f"unexpected frame length {n}"
+    buf = b""
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        assert chunk, "unexpected EOF reading proxy_status payload"
+        buf += chunk
+    env = json.loads(buf.decode("utf-8"))
+    assert env.get("type") == "proxy_status", env
+    st = env.get("payload") or {}
+    assert st.get("policy_rule_count") == 2, st
+    assert not st.get("policy_deny_all", False), st
+    assert st.get("net_mode") == "public", st
+finally:
+    s.close()
+PYEOF
+
+  kill -TERM "${pclient_pid}" 2>/dev/null || true
+  wait "${pclient_pid}" 2>/dev/null || true
+  pclient_pid=""
+  kill -TERM "${pbridge_pid}" 2>/dev/null || true
+  wait "${pbridge_pid}" 2>/dev/null || true
+  pbridge_pid=""
+  kill -TERM "${http_pid}" 2>/dev/null || true
+  wait "${http_pid}" 2>/dev/null || true
+  http_pid=""
+  unmount_tree "${pbase}"
+  if [[ -n "$(list_active_mounts_under "${mnt}")" ]]; then
+    echo "Proxy FUSE bridge mount remained active after teardown" >&2
     return 1
   fi
 }
@@ -5367,6 +5725,7 @@ main() {
   # Phase 3: Standalone embedded FUSE Workspace Hub and remote bridge.
   maybe_run_phase_check "08-fuse-workspace-hub" "Verify live FUSE Workspace Hub VCS masking and ro enforcement" check_08_fuse_workspace_hub 0
   maybe_run_phase_check "08b-remote-bridge-and-loopback" "Verify live remote FUSE bridge, static ELF execve, and PTY pairing loopback" check_08b_remote_bridge_and_loopback 0
+  maybe_run_phase_check "08c-proxy-bridge-and-loopback" "Verify live proxy FUSE bridge, agbox-proxy loopback, policy allow/deny, and proxy.sock status" check_08c_proxy_bridge_and_loopback 0
 
   # Phases 4-6: Virtualization preflight and live microVM integration suite.
   local pair=""

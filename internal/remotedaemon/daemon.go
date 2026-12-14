@@ -93,6 +93,7 @@ type Daemon struct {
 	activeCancel     context.CancelFunc
 	activeCmdDone    chan struct{}
 	activeStdinCh    chan remoteproto.StreamChunkPayload
+	activeStdinDone  chan struct{}
 	graceTimer       *time.Timer
 	doneCh           chan struct{}
 	doneOnce         sync.Once
@@ -946,13 +947,16 @@ func (d *Daemon) dispatchExec(connCtx context.Context, tlsConn *tls.Conn, mySeq 
 	cmdCtx, cancel := context.WithCancel(connCtx)
 	cmdDone := make(chan struct{})
 	var stdinCh chan remoteproto.StreamChunkPayload
+	var stdinDone chan struct{}
 	if req.Stream {
 		stdinCh = make(chan remoteproto.StreamChunkPayload, 64)
+		stdinDone = make(chan struct{})
 	}
 	d.activeCmdID = req.ReqID
 	d.activeCancel = cancel
 	d.activeCmdDone = cmdDone
 	d.activeStdinCh = stdinCh
+	d.activeStdinDone = stdinDone
 	d.cmdMu.Unlock()
 	d.sessMu.Unlock()
 
@@ -965,6 +969,7 @@ func (d *Daemon) dispatchExec(connCtx context.Context, tlsConn *tls.Conn, mySeq 
 				d.activeCancel = nil
 				d.activeCmdDone = nil
 				d.activeStdinCh = nil
+				d.activeStdinDone = nil
 			}
 			d.cmdMu.Unlock()
 			close(cmdDone)
@@ -975,7 +980,7 @@ func (d *Daemon) dispatchExec(connCtx context.Context, tlsConn *tls.Conn, mySeq 
 		if req.Stream {
 			var outSeq uint64
 			var errSeq uint64
-			exitPayload := ExecuteCommandStream(cmdCtx, d.execCfg, req, stdinCh,
+			exitPayload := executeCommandStream(cmdCtx, d.execCfg, req, stdinCh, stdinDone,
 				func(chunk []byte) error {
 					outSeq++
 					return d.writeActiveFrame(tlsConn, mySeq, remoteproto.FrameExecStdout, remoteproto.StreamChunkPayload{
@@ -1014,12 +1019,23 @@ func (d *Daemon) feedActiveStdin(connCtx context.Context, chunk remoteproto.Stre
 		return
 	}
 	ch := d.activeStdinCh
+	stdinDone := d.activeStdinDone
 	done := d.activeCmdDone
 	cancel := d.activeCancel
 	d.cmdMu.Unlock()
 
+	if stdinDone != nil {
+		select {
+		case <-stdinDone:
+			return
+		default:
+		}
+	}
+
 	select {
 	case ch <- chunk:
+		return
+	case <-stdinDone:
 		return
 	default:
 	}
@@ -1028,6 +1044,7 @@ func (d *Daemon) feedActiveStdin(connCtx context.Context, chunk remoteproto.Stre
 	defer timer.Stop()
 	select {
 	case ch <- chunk:
+	case <-stdinDone:
 	case <-done:
 	case <-connCtx.Done():
 	case <-timer.C:

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"agbox/internal/proxybridge"
 	"agbox/internal/remotebridge"
 	"agbox/internal/vcsfuse"
 )
@@ -159,6 +160,34 @@ func TestRunWithRemoteDispatch(t *testing.T) {
 			wantCode:      5,
 		},
 		{
+			name:          "argv0_basename_agbox_proxy",
+			args:          []string{"/usr/local/bin/" + proxybridge.GuestClientName, "-listen", "127.0.0.1:18080"},
+			wantTarget:    "proxyclient",
+			wantForwarded: []string{"-listen", "127.0.0.1:18080"},
+			wantCode:      8,
+		},
+		{
+			name:          "argv0_plain_agbox_proxy",
+			args:          []string{proxybridge.GuestClientName, "--help"},
+			wantTarget:    "proxyclient",
+			wantForwarded: []string{"--help"},
+			wantCode:      0,
+		},
+		{
+			name:          "guest_proxy_subcommand",
+			args:          []string{"agbox", proxybridge.GuestSubcommandName, "-mnt", "/home/agent/.agbox-proxy"},
+			wantTarget:    "proxyclient",
+			wantForwarded: []string{"-mnt", "/home/agent/.agbox-proxy"},
+			wantCode:      9,
+		},
+		{
+			name:          "filter_proxy_mode",
+			args:          []string{"agbox", vcsfuse.SubcommandName, "-proxy", "-mnt", "/tmp/pm", "-sock", "/tmp/ps"},
+			wantTarget:    "proxybridge",
+			wantForwarded: []string{"-mnt", "/tmp/pm", "-sock", "/tmp/ps"},
+			wantCode:      10,
+		},
+		{
 			name:          "normal_cli_remote_mode",
 			args:          []string{"agbox", "remote", "serve", "--help"},
 			wantTarget:    "cli",
@@ -178,7 +207,7 @@ func TestRunWithRemoteDispatch(t *testing.T) {
 					return tc.wantCode
 				}
 			}
-			rc := runWithRemote(tc.args, mk("filter"), mk("bridge"), mk("guest"), mk("cli"))
+			rc := runWithRemote(tc.args, mk("filter"), mk("bridge"), mk("guest"), mk("proxybridge"), mk("proxyclient"), mk("cli"))
 			if rc != tc.wantCode {
 				t.Fatalf("runWithRemote(%v) = %d, want %d", tc.args, rc, tc.wantCode)
 			}

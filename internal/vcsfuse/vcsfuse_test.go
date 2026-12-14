@@ -5980,7 +5980,10 @@ func TestOpenAndCreateRegularWithONoFollow(t *testing.T) {
 	if rErr != 0 {
 		t.Fatalf("Read(existing.txt): %v", rErr)
 	}
-	data, _ := res.Bytes(buf)
+	data, st := res.Bytes(buf)
+	if st != fuse.OK {
+		t.Fatalf("res.Bytes(existing.txt): %v", st)
+	}
 	if string(data) != "hello" {
 		t.Fatalf("Read(existing.txt) = %q, want %q", string(data), "hello")
 	}
@@ -6042,5 +6045,35 @@ func TestProtectedVCSHookPathsHgSlPijul(t *testing.T) {
 		if got := isProtectedVCSHookRelPath(tc.rel); got != tc.want {
 			t.Errorf("isProtectedVCSHookRelPath(%q) = %v, want %v", tc.rel, got, tc.want)
 		}
+	}
+}
+
+func TestCopyUnixStat(t *testing.T) {
+	u := unix.Stat_t{
+		Dev:     11,
+		Ino:     22,
+		Nlink:   3,
+		Mode:    syscall.S_IFREG | 0o640,
+		Uid:     1000,
+		Gid:     1001,
+		Rdev:    7,
+		Size:    4096,
+		Blksize: 512,
+		Blocks:  8,
+		Atim:    unix.Timespec{Sec: 100, Nsec: 101},
+		Mtim:    unix.Timespec{Sec: 200, Nsec: 202},
+		Ctim:    unix.Timespec{Sec: 300, Nsec: 303},
+	}
+	var st syscall.Stat_t
+	copyUnixStat(&u, &st)
+
+	if st.Dev != uint64(u.Dev) || st.Ino != u.Ino || st.Nlink != uint64(u.Nlink) ||
+		st.Mode != u.Mode || st.Uid != u.Uid || st.Gid != u.Gid ||
+		st.Rdev != uint64(u.Rdev) || st.Size != u.Size ||
+		st.Blksize != int64(u.Blksize) || st.Blocks != u.Blocks ||
+		st.Atim.Sec != u.Atim.Sec || st.Atim.Nsec != u.Atim.Nsec ||
+		st.Mtim.Sec != u.Mtim.Sec || st.Mtim.Nsec != u.Mtim.Nsec ||
+		st.Ctim.Sec != u.Ctim.Sec || st.Ctim.Nsec != u.Ctim.Nsec {
+		t.Fatalf("copyUnixStat mismatch: got %+v, want fields matching %+v", st, u)
 	}
 }

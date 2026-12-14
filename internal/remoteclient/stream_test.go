@@ -176,7 +176,7 @@ func TestEmitStreamExitStatuses(t *testing.T) {
 			name:     "completed_truncated",
 			payload:  remoteproto.ExecExitPayload{Status: remoteproto.StatusCompleted, ExitCode: 7, Truncated: true},
 			wantCode: 7,
-			wantSub:  "byte cap was exceeded",
+			wantSub:  "the command exceeded the byte cap",
 		},
 		{
 			name:     "completed_out_of_range_exit_code",

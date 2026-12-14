@@ -504,6 +504,9 @@ func StartSubprocess(exePath, mntDir, sockPath, pidFile string, dieWithParent bo
 			if detail != "" {
 				return 0, fmt.Errorf("remote bridge exited early: %s", detail)
 			}
+			if res.err == nil {
+				return 0, errors.New("remote bridge exited early with status 0")
+			}
 			return 0, fmt.Errorf("remote bridge exited early: %v", res.err)
 		default:
 		}

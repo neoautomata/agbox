@@ -112,19 +112,20 @@ type Broker struct {
 	cliRedactRules []*regexp.Regexp
 
 	// Remote TLS link state.
-	remoteMu    sync.Mutex
-	remoteAddr  string
-	noRemote    bool
-	remoteConn  *tls.Conn
-	remoteHello remoteproto.HelloPayload
-	pinnedSrvFP [32]byte
-	sessionID   [32]byte
-	connSeq     uint64
-	paired      bool
-	remoteWrite sync.Mutex
-	respMu      sync.Mutex
-	respWaiters map[string]chan remoteproto.ExecResponse
-	reqCounter  atomic.Uint64
+	remoteMu     sync.Mutex
+	remoteAddr   string
+	noRemote     bool
+	remoteConn   *tls.Conn
+	remoteCancel context.CancelFunc
+	remoteHello  remoteproto.HelloPayload
+	pinnedSrvFP  [32]byte
+	sessionID    [32]byte
+	connSeq      uint64
+	paired       bool
+	remoteWrite  sync.Mutex
+	respMu       sync.Mutex
+	respWaiters  map[string]chan remoteproto.ExecResponse
+	reqCounter   atomic.Uint64
 
 	// Sandbox bridge attachment state.
 	sbMu          sync.Mutex
@@ -524,7 +525,7 @@ func (b *Broker) Run(ctx context.Context) error {
 
 	// Background remote reader + automatic reconnect loop when paired.
 	if b.getRemoteAddr() != "" && !b.isNoRemote() {
-		go b.remoteSupervisorLoop(runCtx, cancelRun)
+		b.startRemoteSupervisor(runCtx, cancelRun)
 	}
 
 	// Background sandbox bridge attach/re-attach supervisor.
@@ -743,7 +744,19 @@ func (b *Broker) confirmPairing(ctx context.Context, peerAddr string, hello remo
 	return ans == "y" || ans == "yes", nil
 }
 
-func (b *Broker) sendByeAndClose() {
+func (b *Broker) startRemoteSupervisor(runCtx context.Context, cancelRun context.CancelFunc) {
+	remoteCtx, remoteCancel := context.WithCancel(runCtx)
+	b.remoteMu.Lock()
+	prev := b.remoteCancel
+	b.remoteCancel = remoteCancel
+	b.remoteMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	go b.remoteSupervisorLoop(remoteCtx, cancelRun)
+}
+
+func (b *Broker) sendByeAndCloseRemote() {
 	b.remoteMu.Lock()
 	conn := b.remoteConn
 	b.remoteConn = nil
@@ -758,6 +771,17 @@ func (b *Broker) sendByeAndClose() {
 		// Ignore close error during shutdown.
 		_ = conn.Close()
 	}
+}
+
+func (b *Broker) sendByeAndClose() {
+	b.remoteMu.Lock()
+	rCancel := b.remoteCancel
+	b.remoteCancel = nil
+	b.remoteMu.Unlock()
+	if rCancel != nil {
+		rCancel()
+	}
+	b.sendByeAndCloseRemote()
 	b.sbMu.Lock()
 	bc := b.bridgeConn
 	b.bridgeConn = nil
@@ -793,15 +817,15 @@ func (b *Broker) remoteSupervisorLoop(ctx context.Context, cancelRun context.Can
 		if conn != nil {
 			remoteBye = b.readRemoteUntilDrop(ctx, conn)
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		if remoteBye {
 			b.failAllRespWaiters()
 			b.cancelActiveStreamBySlot("")
 			b.queueLog("[agbox-remote] Remote daemon closed the session cleanly.")
 			cancelRun()
 			b.signalWake()
-			return
-		}
-		if ctx.Err() != nil {
 			return
 		}
 
@@ -1125,11 +1149,14 @@ func (b *Broker) sandboxAttachLoop(ctx context.Context) {
 		// Proxy-only sandbox or --no-remote: stay attached to proxy.sock until disconnect or switch.
 		if !chosen.HasBridge || b.isNoRemote() {
 			b.sbMu.Lock()
-			if b.switchSeq == mySeq {
-				b.activeSB = chosen.Name
-				b.activeSBEph = chosen.Ephemeral
-				b.needSBSelect = false
+			if b.switchSeq != mySeq {
+				b.sbMu.Unlock()
+				b.detachProxyBridge()
+				continue
 			}
+			b.activeSB = chosen.Name
+			b.activeSBEph = chosen.Ephemeral
+			b.needSBSelect = false
 			b.sbMu.Unlock()
 			b.waitProxyOnlySession(ctx, chosen.Name, mySeq)
 			b.detachProxyBridge()
@@ -1147,6 +1174,7 @@ func (b *Broker) sandboxAttachLoop(ctx context.Context) {
 
 		conn, err := remotebridge.DialAttach(chosen.SockPath, remoteAddr, remoteID, b.reloader.Path())
 		if err != nil {
+			b.detachProxyBridge()
 			b.queueLog(fmt.Sprintf("[agbox-remote] Could not attach to %s (%v). Retrying...", chosen.Name, err))
 			b.signalWake()
 			timer := time.NewTimer(time.Second)
@@ -1166,6 +1194,7 @@ func (b *Broker) sandboxAttachLoop(ctx context.Context) {
 			b.sbMu.Unlock()
 			// Ignore close error on superseded bridge socket.
 			_ = conn.Close()
+			b.detachProxyBridge()
 			continue
 		}
 		b.activeSB = chosen.Name

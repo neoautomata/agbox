@@ -129,6 +129,28 @@ func parseStatusArgs(args []string) (statusOpts, error) {
 	return opts, nil
 }
 
+type pruneOpts struct {
+	AllowRoot bool
+	DryRun    bool
+}
+
+func parsePruneArgs(args []string) (pruneOpts, error) {
+	var opts pruneOpts
+	for _, a := range args {
+		switch a {
+		case "-h", "--help":
+			return pruneOpts{}, errHelp
+		case "--allow-root":
+			opts.AllowRoot = true
+		case "-n", "--dry-run":
+			opts.DryRun = true
+		default:
+			return pruneOpts{}, fmt.Errorf("unknown prune option: %s (expected --dry-run, -n, or --allow-root)", a)
+		}
+	}
+	return opts, nil
+}
+
 type createBaseOpts struct {
 	Agent      string
 	Force      bool
@@ -412,6 +434,7 @@ func parseRunArgs(args []string, defaultMask config.MaskMode, pathExists func(st
 	sawCmd := false
 	sawCPUs := false
 	sawMemory := false
+	sawProxyPolicy := false
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -549,6 +572,10 @@ func parseRunArgs(args []string, defaultMask config.MaskMode, pathExists func(st
 			if err != nil || strings.TrimSpace(val) == "" {
 				return runOpts{}, errors.New("--proxy-policy requires a file path")
 			}
+			if sawProxyPolicy {
+				return runOpts{}, errors.New("duplicate --proxy-policy flag")
+			}
+			sawProxyPolicy = true
 			opts.ProxyPolicy = strings.TrimSpace(val)
 			continue
 		}

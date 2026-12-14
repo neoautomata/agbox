@@ -704,6 +704,12 @@ func TestCompleteModeCoverageAndSymmetricShareConflict(t *testing.T) {
 			wantCands: []string{"default"},
 			wantDir:   DirectiveNoFiles,
 		},
+		{
+			name:      "prune flags",
+			args:      []string{"prune", "--d"},
+			wantCands: []string{"--dry-run"},
+			wantDir:   DirectiveNoFiles,
+		},
 		// Top-level edge cases and simple modes.
 		{
 			name:      "leading unknown flag returns empty",
