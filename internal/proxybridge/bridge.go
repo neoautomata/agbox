@@ -143,8 +143,13 @@ type Bridge struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	listener *net.UnixListener
-	server   *fuse.Server
+	listener  *net.UnixListener
+	sockDev   uint64
+	sockIno   uint64
+	hasSockID bool
+	server    *fuse.Server
+	closeOnce sync.Once
+	fuseExit  atomic.Bool
 
 	reqSeq atomic.Uint64
 
@@ -564,12 +569,20 @@ func (b *Bridge) StartControlSocket() error {
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", b.opts.SockPath, err)
 	}
+	ln.SetUnlinkOnClose(false)
 	if err := os.Chmod(b.opts.SockPath, 0o600); err != nil {
 		// Ignore cleanup errors because chmod already failed.
 		_ = ln.Close()
 		// Ignore cleanup errors because chmod already failed.
 		_ = os.Remove(b.opts.SockPath)
 		return fmt.Errorf("chmod %s: %w", b.opts.SockPath, err)
+	}
+	if info, err := os.Lstat(b.opts.SockPath); err == nil {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			b.sockDev = uint64(st.Dev)
+			b.sockIno = st.Ino
+			b.hasSockID = true
+		}
 	}
 	b.listener = ln
 	b.wg.Add(1)
@@ -844,43 +857,61 @@ func (b *Bridge) handleBrokerMessage(msg *remoteproto.ProxyBridgeMessage) {
 	}
 }
 
+// Wait blocks until the FUSE server exits.
+func (b *Bridge) Wait() {
+	if b.server != nil {
+		b.server.Wait()
+		b.fuseExit.Store(true)
+	}
+}
+
 // Close shuts down the FUSE mount, mux session, control socket, and pinned binary FD.
 func (b *Bridge) Close() {
-	b.cancel()
-	if b.listener != nil {
-		// Ignore close error during bridge shutdown.
-		_ = b.listener.Close()
-	}
-	b.mu.Lock()
-	sess := b.broker
-	b.broker = nil
-	b.denyAllPendingLocked()
-	b.mu.Unlock()
-	if sess != nil {
-		sess.close()
-	}
-	b.muxMu.Lock()
-	if b.mux != nil {
-		b.mux.Close()
-		b.mux = nil
-	}
-	b.muxMu.Unlock()
-	if b.server != nil {
-		// Ignore unmount error because the mount may already be detached on shutdown.
-		_ = b.server.Unmount()
-	}
-	if b.opts.SockPath != "" {
-		if info, err := os.Lstat(b.opts.SockPath); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode()&os.ModeSocket != 0 {
-			// Ignore remove error because the socket path may already be removed.
-			_ = os.Remove(b.opts.SockPath)
+	b.closeOnce.Do(func() {
+		b.cancel()
+		if b.listener != nil {
+			// Ignore close error during bridge shutdown.
+			_ = b.listener.Close()
 		}
-	}
-	if b.exeFile != nil {
-		// Ignore close error on pinned executable teardown.
-		_ = b.exeFile.Close()
-	}
-	b.wg.Wait()
-	b.muxAcceptW.Wait()
+		b.mu.Lock()
+		sess := b.broker
+		b.broker = nil
+		b.denyAllPendingLocked()
+		b.mu.Unlock()
+		if sess != nil {
+			sess.close()
+		}
+		b.muxMu.Lock()
+		if b.mux != nil {
+			b.mux.Close()
+			b.mux = nil
+		}
+		b.muxMu.Unlock()
+		if b.server != nil && !b.fuseExit.Load() {
+			// Ignore unmount error because the mount may already be detached on shutdown.
+			_ = b.server.Unmount()
+		}
+		if b.opts.SockPath != "" {
+			if info, err := os.Lstat(b.opts.SockPath); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode()&os.ModeSocket != 0 {
+				shouldRemove := !b.hasSockID
+				if b.hasSockID {
+					if st, ok := info.Sys().(*syscall.Stat_t); ok && uint64(st.Dev) == b.sockDev && st.Ino == b.sockIno {
+						shouldRemove = true
+					}
+				}
+				if shouldRemove {
+					// Ignore remove error because the socket path may already be removed.
+					_ = os.Remove(b.opts.SockPath)
+				}
+			}
+		}
+		if b.exeFile != nil {
+			// Ignore close error on pinned executable teardown.
+			_ = b.exeFile.Close()
+		}
+		b.wg.Wait()
+		b.muxAcceptW.Wait()
+	})
 }
 
 func (b *Bridge) resetMuxLocked(old *MuxSession) {
@@ -922,6 +953,7 @@ func (b *Bridge) Mount() error {
 			FsName:        "agbox-proxy",
 			Name:          "agbox-proxy",
 			Options:       []string{"nosuid", "nodev"},
+			DirectMount:   os.Geteuid() == 0,
 		},
 		EntryTimeout:    &zero,
 		AttrTimeout:     &zero,
@@ -1332,21 +1364,78 @@ func StartDaemon(exePath, mountDir, sockPath, policyPath, netMode string, dieWit
 	// Ignore parent close error because the child inherited the error log FD.
 	_ = ef.Close()
 	pid := cmd.Process.Pid
-	pidFile := filepath.Join(runDir, "proxy.pid")
-	if err := writeRegularNoFollow(pidFile, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
-		// Ignore signal error because the child may have already exited.
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-		return nil, fmt.Errorf("write proxy pid file: %w", err)
-	}
+	exitCh := make(chan error, 1)
 	go func() {
-		// Ignore wait error because the background goroutine only reaps the child process.
-		_ = cmd.Wait()
+		exitCh <- cmd.Wait()
 	}()
 
+	pidFile := filepath.Join(runDir, "proxy.pid")
+	cleanupFailedStart := func(alreadyExited bool) {
+		if !alreadyExited {
+			select {
+			case <-exitCh:
+				alreadyExited = true
+			default:
+			}
+		}
+		if !alreadyExited {
+			// Ignore SIGTERM error because the child may have exited concurrently.
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+			select {
+			case <-exitCh:
+			case <-time.After(500 * time.Millisecond):
+				// Ignore SIGKILL error because the child may have exited concurrently.
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+				select {
+				case <-exitCh:
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
+		}
+		// Ignore best-effort PID file removal error during failed-start cleanup.
+		_ = os.Remove(pidFile)
+		if info, err := os.Lstat(sockPath); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode()&os.ModeSocket != 0 {
+			// Ignore best-effort socket removal error during failed-start cleanup.
+			_ = os.Remove(sockPath)
+		}
+		if mounted, err := mounttab.IsPathMounted(mountDir); mounted || err != nil {
+			ctl := mounttab.OSController{}
+			if ctl.Unmount(mountDir, false) != nil {
+				// Ignore lazy unmount error because cleanup already tried normal unmount.
+				_ = ctl.Unmount(mountDir, true)
+			}
+		}
+	}
+
+	if err := writeRegularNoFollow(pidFile, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
+		cleanupFailedStart(false)
+		return nil, fmt.Errorf("write proxy pid file: %w", err)
+	}
+
+	var lastStatusErr error
+	var lastMountErr error
+	lastMounted := false
 	deadline := time.Now().Add(proxyDaemonStartTimeout)
 	for time.Now().Before(deadline) {
-		if _, err := QueryStatus(sockPath); err == nil {
+		select {
+		case exitErr := <-exitCh:
+			cleanupFailedStart(true)
+			tail := readLogTail(errFile)
+			if tail != "" {
+				return nil, fmt.Errorf("proxy bridge failed to start: %s", tail)
+			}
+			if exitErr == nil {
+				return nil, errors.New("proxy bridge exited early with status 0")
+			}
+			return nil, fmt.Errorf("proxy bridge exited early: %v", exitErr)
+		default:
+		}
+		_, statusErr := QueryStatus(sockPath)
+		lastStatusErr = statusErr
+		if statusErr == nil {
 			mounted, mErr := mounttab.IsPathMounted(mountDir)
+			lastMountErr = mErr
+			lastMounted = mounted
 			if mErr == nil && mounted {
 				return &DaemonInfo{
 					PID:      pid,
@@ -1356,16 +1445,21 @@ func StartDaemon(exePath, mountDir, sockPath, policyPath, netMode string, dieWit
 				}, nil
 			}
 		}
-		if err := syscall.Kill(pid, 0); err != nil {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
-	// Ignore signal error because the timed-out daemon may have already exited.
-	_ = syscall.Kill(pid, syscall.SIGTERM)
+	cleanupFailedStart(false)
 	tail := readLogTail(errFile)
 	if tail != "" {
 		return nil, fmt.Errorf("proxy bridge failed to start: %s", tail)
+	}
+	if lastStatusErr != nil {
+		return nil, fmt.Errorf("proxy bridge failed to start before timeout (status: %v)", lastStatusErr)
+	}
+	if lastMountErr != nil {
+		return nil, fmt.Errorf("proxy bridge failed to start before timeout (mount check: %v)", lastMountErr)
+	}
+	if !lastMounted {
+		return nil, errors.New("proxy bridge failed to start before timeout (mount not ready)")
 	}
 	return nil, errors.New("proxy bridge failed to start before timeout")
 }
@@ -1475,7 +1569,18 @@ func RunMain(args []string) int {
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	<-sigCh
+	defer signal.Stop(sigCh)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-sigCh:
+			b.Close()
+		case <-done:
+		}
+	}()
+
+	b.Wait()
 	b.Close()
 	return 0
 }

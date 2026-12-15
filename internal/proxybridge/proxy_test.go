@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"agbox/internal/mounttab"
 	"agbox/internal/remoteproto"
 
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -1577,5 +1579,99 @@ func TestProxyRunMainValidationAndReadLogTail(t *testing.T) {
 	}
 	if got := readLogTail(dir); got != "" {
 		t.Fatalf("readLogTail(dir) = %q, want empty", got)
+	}
+}
+
+func TestProxyClosePreservesReboundSocket(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "proxy.sock")
+
+	oldBridge, err := NewBridge(Options{SockPath: sockPath, NetMode: "public + proxy"})
+	if err != nil {
+		t.Fatalf("NewBridge(old): %v", err)
+	}
+	if err := oldBridge.StartControlSocket(); err != nil {
+		oldBridge.Close()
+		t.Fatalf("StartControlSocket(old): %v", err)
+	}
+
+	// Simulate a new daemon replacing proxy.sock before the old daemon finishes Close().
+	newBridge, err := NewBridge(Options{SockPath: sockPath, NetMode: "resumed"})
+	if err != nil {
+		oldBridge.Close()
+		t.Fatalf("NewBridge(new): %v", err)
+	}
+	if err := newBridge.StartControlSocket(); err != nil {
+		oldBridge.Close()
+		newBridge.Close()
+		t.Fatalf("StartControlSocket(new): %v", err)
+	}
+	defer newBridge.Close()
+
+	oldBridge.Close()
+	// Verify Close is idempotent.
+	oldBridge.Close()
+
+	st, err := QueryStatus(sockPath)
+	if err != nil {
+		t.Fatalf("QueryStatus after oldBridge.Close: %v", err)
+	}
+	if st.NetMode != "resumed" {
+		t.Fatalf("NetMode = %q, want resumed", st.NetMode)
+	}
+}
+
+func TestProxyStartDaemonSuspendResumeCycle(t *testing.T) {
+	fuseDev, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0)
+	if err != nil {
+		t.Skipf("/dev/fuse unavailable: %v", err)
+	}
+	_ = fuseDev.Close()
+	if _, err := exec.LookPath("fusermount3"); err != nil {
+		if _, err2 := exec.LookPath("fusermount"); err2 != nil {
+			t.Skip("fusermount3/fusermount unavailable")
+		}
+	}
+
+	binDir := t.TempDir()
+	agboxBin := filepath.Join(binDir, "agbox")
+	buildCmd := exec.Command("go", "build", "-o", agboxBin, "../../cmd/agbox")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build agbox: %v\n%s", err, out)
+	}
+
+	runDir := filepath.Join(t.TempDir(), "run-cycle")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mntDir := filepath.Join(runDir, "proxy")
+	sockPath := filepath.Join(runDir, "proxy.sock")
+	t.Cleanup(func() {
+		_ = mounttab.UnmountFilterDir(runDir, mounttab.OSController{})
+	})
+
+	for i := 0; i < 5; i++ {
+		netMode := "public + proxy"
+		if i > 0 {
+			netMode = "resumed"
+		}
+		info, err := StartDaemon(agboxBin, mntDir, sockPath, "", netMode, false)
+		if err != nil {
+			t.Fatalf("cycle %d: StartDaemon: %v", i, err)
+		}
+		st, err := QueryStatus(sockPath)
+		if err != nil {
+			t.Fatalf("cycle %d: QueryStatus: %v", i, err)
+		}
+		if st.NetMode != netMode {
+			t.Fatalf("cycle %d: NetMode = %q, want %q", i, st.NetMode, netMode)
+		}
+		if err := mounttab.UnmountFilterDir(runDir, mounttab.OSController{}); err != nil {
+			t.Fatalf("cycle %d: UnmountFilterDir: %v", i, err)
+		}
+		if err := syscall.Kill(info.PID, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Fatalf("cycle %d: expected proxy daemon PID %d to exit before UnmountFilterDir returned, kill(0) err = %v", i, info.PID, err)
+		}
 	}
 }

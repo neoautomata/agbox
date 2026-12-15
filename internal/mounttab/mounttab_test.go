@@ -424,11 +424,15 @@ func TestIsFilterCmdlineAndOSControllerDI(t *testing.T) {
 	}
 
 	var killed []int
+	pid101Dead := false
 	diCtl := OSController{
 		AllowTestBinary: true,
 		ReadCmdline: func(pid int) ([]byte, error) {
 			switch pid {
 			case 101:
+				if pid101Dead {
+					return nil, os.ErrNotExist
+				}
 				return []byte("/tmp/agbox.test\x00__filter\x00-hub\x00-mnt=" + filepath.Join(runDir1Real, "ws") + "\x00"), nil
 			case 202:
 				// PID reused by another sandbox's FUSE daemon!
@@ -441,8 +445,17 @@ func TestIsFilterCmdlineAndOSControllerDI(t *testing.T) {
 				return nil, os.ErrNotExist
 			}
 		},
-		KillPID: func(pid int, _ syscall.Signal) error {
+		KillPID: func(pid int, sig syscall.Signal) error {
+			if sig == 0 {
+				if pid == 101 && pid101Dead {
+					return syscall.ESRCH
+				}
+				return nil
+			}
 			killed = append(killed, pid)
+			if pid == 101 && sig == syscall.SIGTERM {
+				pid101Dead = true
+			}
 			return nil
 		},
 	}
@@ -452,6 +465,7 @@ func TestIsFilterCmdlineAndOSControllerDI(t *testing.T) {
 	if !slices.Equal(killed, []int{101}) {
 		t.Errorf("killed PIDs = %v, want only [101] (PID 202 belongs to sbx2)", killed)
 	}
+	pid101Dead = false
 
 	// Direct SignalPID and signalPIDForDir edge cases: pid <= 0, ESRCH/EACCES from ReadCmdline, ESRCH/EPERM from KillPID, non-filter process.
 	if err := diCtl.SignalPID(0, syscall.SIGTERM); err != nil {
@@ -918,5 +932,60 @@ func TestResolvePathWithAncestorRelativeDanglingUnderSymlinkedParent(t *testing.
 	found := MountsUnder(entries, filepath.Join(base, "sym-links", "active"))
 	if !slices.Equal(found, []string{want}) {
 		t.Errorf("MountsUnder = %v, want [%s]", found, want)
+	}
+}
+
+func TestUnmountFilterDirWaitsForFilterPIDsAndEscalatesToSIGKILL(t *testing.T) {
+	runDir := filepath.Join(t.TempDir(), "run", "sbx-wait")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDirReal, err := filepath.EvalSymlinks(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDirReal, "proxy.pid"), []byte("515\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	alive := true
+	var sigs []syscall.Signal
+	var polls int
+	ctl := OSController{
+		ReadCmdline: func(pid int) ([]byte, error) {
+			if pid == 515 && alive {
+				return []byte("/usr/local/bin/agbox\x00__filter\x00-proxy\x00-mnt\x00" + filepath.Join(runDirReal, "proxy") + "\x00"), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		KillPID: func(pid int, sig syscall.Signal) error {
+			if pid != 515 {
+				return syscall.ESRCH
+			}
+			if sig == 0 {
+				polls++
+				if !alive {
+					return syscall.ESRCH
+				}
+				return nil
+			}
+			sigs = append(sigs, sig)
+			if sig == syscall.SIGKILL {
+				alive = false
+			}
+			return nil
+		},
+	}
+	if err := UnmountFilterDir(runDirReal, ctl); err != nil {
+		t.Fatalf("UnmountFilterDir: %v", err)
+	}
+	if !slices.Equal(sigs, []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL}) {
+		t.Fatalf("signals sent = %v, want [SIGTERM SIGKILL]", sigs)
+	}
+	if polls < 20 {
+		t.Fatalf("expected at least 20 liveness polls before SIGKILL escalation, got %d", polls)
+	}
+	if alive {
+		t.Fatal("expected PID 515 to be marked dead after SIGKILL")
 	}
 }

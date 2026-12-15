@@ -243,6 +243,10 @@ type dirScopedSignaler interface {
 	signalPIDForDir(pid int, cleanDir, resolvedDir string, sig syscall.Signal) error
 }
 
+type dirScopedLivenessChecker interface {
+	isFilterPIDAliveForDir(pid int, cleanDir, resolvedDir string) bool
+}
+
 // IsFilterCmdline reports whether raw /proc/<pid>/cmdline bytes belong to an
 // `agbox __filter` daemon process.
 func IsFilterCmdline(cmdline []byte) bool {
@@ -403,6 +407,31 @@ func (c OSController) signalPIDForDir(pid int, cleanDir, resolvedDir string, sig
 	return err
 }
 
+func (c OSController) isFilterPIDAliveForDir(pid int, cleanDir, resolvedDir string) bool {
+	if pid <= 0 {
+		return false
+	}
+	readCmd := c.ReadCmdline
+	if readCmd == nil {
+		readCmd = func(p int) ([]byte, error) {
+			return os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", p))
+		}
+	}
+	cmdline, err := readCmd(pid)
+	if err != nil {
+		return false
+	}
+	if !isFilterCmdlineForDir(cmdline, cleanDir, resolvedDir, c.AllowTestBinary) {
+		return false
+	}
+	killFn := c.KillPID
+	if killFn == nil {
+		killFn = syscall.Kill
+	}
+	err = killFn(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
 func (c OSController) Unmount(mountpoint string, lazy bool) error {
 	runCmd := c.RunCommand
 	if runCmd == nil {
@@ -559,6 +588,7 @@ func UnmountFilterDir(dir string, ctl Controller) error {
 		return fmt.Errorf("%d %s active under %s (%s)", len(remaining), noun, cleanDir, strings.Join(remaining, ", "))
 	}
 
+	waitRecordedPIDsExit(cleanDir, resolvedDir, ctl)
 	removePIDFiles(resolvedDir)
 	for _, sockName := range []string{"ws.sock", "remote.sock", "proxy.sock"} {
 		sockPath := filepath.Join(resolvedDir, sockName)
@@ -617,11 +647,12 @@ func removePIDFiles(dir string) {
 	}
 }
 
-func signalRecordedPIDs(cleanDir, resolvedDir string, sig syscall.Signal, ctl Controller) {
+func readRecordedPIDs(resolvedDir string) []int {
 	entries, err := os.ReadDir(resolvedDir)
 	if err != nil {
-		return
+		return nil
 	}
+	var pids []int
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pid") {
 			continue
@@ -630,6 +661,13 @@ func signalRecordedPIDs(cleanDir, resolvedDir string, sig syscall.Signal, ctl Co
 		if !ok {
 			continue
 		}
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+func signalRecordedPIDs(cleanDir, resolvedDir string, sig syscall.Signal, ctl Controller) {
+	for _, pid := range readRecordedPIDs(resolvedDir) {
 		if scoped, ok := ctl.(dirScopedSignaler); ok {
 			// Ignore signal errors because daemons may exit before teardown signals them.
 			_ = scoped.signalPIDForDir(pid, cleanDir, resolvedDir, sig)
@@ -637,6 +675,41 @@ func signalRecordedPIDs(cleanDir, resolvedDir string, sig syscall.Signal, ctl Co
 			// Ignore signal errors because daemons may exit before teardown signals them.
 			_ = ctl.SignalPID(pid, sig)
 		}
+	}
+}
+
+func anyFilterPIDAlive(pids []int, cleanDir, resolvedDir string, checker dirScopedLivenessChecker) bool {
+	for _, pid := range pids {
+		if checker.isFilterPIDAliveForDir(pid, cleanDir, resolvedDir) {
+			return true
+		}
+	}
+	return false
+}
+
+// waitRecordedPIDsExit waits for signaled filter daemons in resolvedDir to exit so
+// a subsequent resume cannot race with a delayed daemon's socket or mount cleanup.
+func waitRecordedPIDsExit(cleanDir, resolvedDir string, ctl Controller) {
+	checker, ok := ctl.(dirScopedLivenessChecker)
+	if !ok {
+		return
+	}
+	pids := readRecordedPIDs(resolvedDir)
+	if len(pids) == 0 {
+		return
+	}
+	for i := 0; i < 20; i++ {
+		if !anyFilterPIDAlive(pids, cleanDir, resolvedDir, checker) {
+			return
+		}
+		ctl.Sleep(50 * time.Millisecond)
+	}
+	signalRecordedPIDs(cleanDir, resolvedDir, syscall.SIGKILL, ctl)
+	for i := 0; i < 20; i++ {
+		if !anyFilterPIDAlive(pids, cleanDir, resolvedDir, checker) {
+			return
+		}
+		ctl.Sleep(50 * time.Millisecond)
 	}
 }
 
