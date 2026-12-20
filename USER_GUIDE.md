@@ -317,6 +317,7 @@ Rules for `agbox share`:
 - `agbox share rm` and `agbox share set --ro` fail when the guest holds open writable descriptors.
 - `agbox share set --mask-vcs` revokes open descriptors to VCS control files and hides them from listings.
 - Live changes persist in `$DATA_DIR/run/<id>/run.meta` across `suspend` and `resume`. They also flush the guest VFS lookup caches.
+- When a sandbox matches a service or uses `--profile`, `agbox share add|set|rm` also syncs the share list to the service spec and profile. Pass `--transient` to keep a change session-only.
 
 > [!WARNING]
 > Pass `--force` to revoke open handles at once. Open handles then fail with `ESTALE` after a detach and with `EROFS` after a downgrade.
@@ -551,6 +552,7 @@ Rules for `agbox service`:
 - `agbox service enable` activates `systemd-logind` user linger (`loginctl enable-linger <user>`) unless you pass `--no-linger`. If polkit blocks unprivileged linger, run `sudo loginctl enable-linger <user>` once. Services then start at boot without login and survive logout.
 - Saved `agbox auth` credentials stream automatically at boot. Every `--env-file` must be a regular file with mode `0600` or stricter and zero symlinks. `agbox` never writes secrets into `agbox@.service`.
 - After an unclean host reboot, the supervisor recovers stopped `--persist` sandboxes and deletes stale ephemeral sandboxes before startup.
+- `agbox service set` applies share edits live to a running Workspace Hub and updates `run.meta`. On supervised `--persist` restarts, `agbox` reconciles Workspace Hub shares from the service spec. `agbox service show` reports any remaining share or VM-level drift.
 
 ## 8. Run approved commands on a remote machine
 

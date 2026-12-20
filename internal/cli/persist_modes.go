@@ -825,6 +825,28 @@ func (a *appRuntime) resumeFromRunPersist(ctx context.Context, runSandbox, dirID
 	origRC := meta.RemoteControl
 	origAgent := meta.Agent
 
+	if opts.Supervised && meta.WorkspaceHub {
+		// Reconcile Workspace Hub shares from the service spec on supervised restart
+		// so deferred service edits apply and --transient shares are cleared.
+		if len(opts.Paths) == 0 && len(opts.ShareSpecs) == 0 {
+			meta.Shares = nil
+		} else {
+			validated, vErr := a.resolveRunShareTargets(opts)
+			if vErr != nil {
+				metaLock.unlock()
+				return vErr
+			}
+			maskMode := meta.MaskMode
+			if maskMode == "" {
+				maskMode = opts.MaskMode
+			}
+			if maskMode == "" {
+				maskMode = config.MaskStrict
+			}
+			meta.Shares = shareRecordsFromTargets(validated, maskMode)
+		}
+	}
+
 	if opts.Agent != "" || opts.Serve || opts.RemoteControl {
 		effAgent, aErr := selectEffectiveAgent(baseState.Agent, opts)
 		if aErr != nil {

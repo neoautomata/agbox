@@ -770,7 +770,133 @@ func (a *appRuntime) serviceShow(_ context.Context, opts serviceOpts) error {
 			a.outf("  - %s\n", sh)
 		}
 	}
+	if drifts := a.detectServiceDrift(spec); len(drifts) > 0 {
+		a.outln("drift:")
+		for _, d := range drifts {
+			a.outf("  - %s\n", d)
+		}
+	}
 	return nil
+}
+
+func (a *appRuntime) detectServiceDrift(rawSpec service.Spec) []string {
+	configured := rawSpec
+	if configured.Profile != "" {
+		if pm, err := persist.LoadProfileMeta(a.Env.DataDir, configured.Profile); err == nil && pm.Settings != nil {
+			configured = applyProfileSettingsToSpec(configured, pm.Settings)
+		}
+	}
+
+	sandbox := formatRunSandboxName(configured.Name, 0)
+	dirID, err := runDirIDFromSandbox(sandbox)
+	if err != nil {
+		return nil
+	}
+	runDir := filepath.Join(a.Env.DataDir, "run", dirID)
+	suspPath := filepath.Join(runDir, "suspended")
+	metaPath := filepath.Join(runDir, "run.meta")
+
+	var meta config.RunMeta
+	var hasMeta bool
+	isSuspended := false
+	if hasMarker(suspPath) {
+		if m, mErr := config.LoadRunMeta(suspPath); mErr == nil && m.Sandbox == sandbox {
+			meta = m
+			hasMeta = true
+			isSuspended = true
+		}
+	}
+	if !hasMeta {
+		if m, mErr := config.LoadRunMeta(metaPath); mErr == nil && m.Sandbox == sandbox {
+			meta = m
+			hasMeta = true
+		}
+	}
+	if !hasMeta {
+		return nil
+	}
+
+	cfgMaskMode := configured.MaskMode
+	if cfgMaskMode == "" {
+		cfgMaskMode = config.MaskStrict
+	}
+	cfgDefaultVCS := configured.DefaultVCS
+	if cfgDefaultVCS == "" {
+		cfgDefaultVCS = config.VCSMask
+	}
+	metaMaskMode := meta.MaskMode
+	if metaMaskMode == "" {
+		metaMaskMode = cfgMaskMode
+	}
+
+	var drifts []string
+
+	// Compare configured shares against live Workspace Hub or recorded run/suspended metadata.
+	actualRecords := meta.Shares
+	if !isSuspended && meta.WorkspaceHub {
+		sockPath := filepath.Join(runDir, "ws.sock")
+		if _, stErr := os.Lstat(sockPath); stErr == nil {
+			if live, hErr := vcsfuse.ListHubShares(sockPath); hErr == nil {
+				actualRecords = shareRecordsFromHubStatus(live, metaMaskMode)
+			}
+		}
+	}
+	actualCanonical := canonicalSharesFromRecords(actualRecords, metaMaskMode, meta.ReadOnly)
+	var configuredCanonical []string
+	if len(configured.Shares) > 0 {
+		if validated, vErr := a.resolveRunShareTargets(runOpts{
+			ShareSpecs: configured.Shares,
+			MaskMode:   cfgMaskMode,
+			ReadOnly:   configured.ReadOnly,
+			DefaultVCS: cfgDefaultVCS,
+		}); vErr == nil {
+			configuredCanonical = canonicalSharesFromRecords(shareRecordsFromTargets(validated, cfgMaskMode), cfgMaskMode, configured.ReadOnly)
+		} else {
+			configuredCanonical = append([]string(nil), configured.Shares...)
+		}
+	}
+	slices.Sort(actualCanonical)
+	slices.Sort(configuredCanonical)
+	if !slices.Equal(actualCanonical, configuredCanonical) {
+		drifts = append(drifts, fmt.Sprintf("shares differ between service spec and sandbox %s (run 'agbox service restart %s' to reconcile)", sandbox, configured.Name))
+	}
+
+	// Compare VM-level settings for persistent sandboxes.
+	if configured.Persist {
+		var vmDiffs []string
+		if meta.MaskMode != "" && meta.MaskMode != cfgMaskMode {
+			vmDiffs = append(vmDiffs, "mask_mode")
+		}
+		cfgShareHub := cfgMaskMode != config.MaskOff && !configured.NoShareHub
+		if meta.MaskMode != "" && meta.WorkspaceHub != cfgShareHub {
+			vmDiffs = append(vmDiffs, "share_hub")
+		}
+		cfgRemote := configured.Remote || (!configured.NoRemote && a.Env.RemoteDefault)
+		if (meta.RemoteBridge || meta.NoRemote) && meta.RemoteBridge != cfgRemote {
+			vmDiffs = append(vmDiffs, "remote")
+		}
+		cfgProxy := configured.Proxy || (!configured.NoProxy && a.Env.ProxyDefault && !configured.NoNet && !hasNetNoneOrDenySpec(configured.NetSpecs))
+		if (meta.ProxyBridge || meta.NoProxy) && meta.ProxyBridge != cfgProxy {
+			vmDiffs = append(vmDiffs, "proxy")
+		} else if cfgProxy && meta.ProxyBridge {
+			if configured.ProxyPolicy != "" && filepath.Clean(configured.ProxyPolicy) != filepath.Clean(meta.ProxyPolicy) {
+				vmDiffs = append(vmDiffs, "proxy_policy")
+			}
+			cfgProxyOptIn := effectiveProxyOptIn(configured.NoNet, configured.NetSpecs, configured.ProxyOptIn)
+			if cfgProxyOptIn != meta.ProxyOptIn {
+				vmDiffs = append(vmDiffs, "proxy_opt_in")
+			}
+		}
+		if configured.Port > 0 && meta.Port > 0 && configured.Port != meta.Port {
+			vmDiffs = append(vmDiffs, "port")
+		}
+		if len(vmDiffs) > 0 {
+			drifts = append(drifts, fmt.Sprintf("VM settings (%s) differ from persistent sandbox %s (run 'agbox stop %s && agbox service restart %s' to apply)",
+				strings.Join(vmDiffs, ", "), sandbox, sandbox, configured.Name))
+		}
+	}
+
+	return drifts
 }
 
 func matchShareEntry(entry, target string) bool {
@@ -1094,66 +1220,9 @@ func (a *appRuntime) serviceSet(ctx context.Context, opts serviceOpts) error {
 		}
 	}
 
-	// Sync updated shares into persistent sandbox metadata when safe.
-	if spec.Persist && persistMeta != nil && sharesChanged {
-		sandbox := formatRunSandboxName(spec.Name, 0)
-		if !persistMeta.WorkspaceHub {
-			a.warnf("Persistent sandbox %q uses direct-mounted shares. Run 'agbox stop %s' and 'agbox service restart %s' to apply share changes.", sandbox, sandbox, spec.Name)
-		} else if dirID, dErr := runDirIDFromSandbox(sandbox); dErr == nil {
-			runDir := filepath.Join(a.Env.DataDir, "run", dirID)
-			metaLock, lErr := lockRunMeta(runDir)
-			if lErr != nil {
-				return fmt.Errorf("lock persistent run metadata for %q: %w", sandbox, lErr)
-			}
-			defer metaLock.unlock()
-
-			if validated, vErr := a.resolveRunShareTargets(runOpts{
-				ShareSpecs: spec.Shares,
-				MaskMode:   maskMode,
-				ReadOnly:   spec.ReadOnly,
-				DefaultVCS: defaultVCS,
-			}); vErr == nil {
-				records := make([]config.ShareRecord, 0, len(validated))
-				for idx, sh := range validated {
-					records = append(records, config.ShareRecord{
-						Index:      idx,
-						HostPath:   sh.HostPath,
-						GuestName:  sh.GuestName,
-						IsDir:      sh.IsDir,
-						Masked:     sh.IsDir && maskMode != config.MaskOff && sh.VCSPolicy == config.VCSMask,
-						AccessMode: shareAccessMode(sh.ReadOnly),
-						ReadOnly:   sh.ReadOnly,
-						VCSPolicy:  sh.VCSPolicy,
-					})
-				}
-				suspPath := filepath.Join(runDir, "suspended")
-				metaPath := filepath.Join(runDir, "run.meta")
-				if hasMarker(suspPath) {
-					if suspMeta, sErr := config.LoadRunMeta(suspPath); sErr == nil && suspMeta.Sandbox == sandbox {
-						suspMeta.Shares = records
-						if saveErr := config.SaveRunMeta(suspPath, suspMeta); saveErr != nil {
-							a.warnf("Could not update suspended run metadata %s: %v", suspPath, saveErr)
-						}
-					}
-				} else {
-					sockPath := filepath.Join(runDir, "ws.sock")
-					liveHub := false
-					if _, stErr := os.Lstat(sockPath); stErr == nil {
-						if _, hErr := vcsfuse.ListHubShares(sockPath); hErr == nil {
-							liveHub = true
-						}
-					}
-					if liveHub {
-						a.warnf("Persistent sandbox %q is currently running. Use 'agbox share' for live updates or restart the service.", sandbox)
-					} else if liveMeta, mErr := config.LoadRunMeta(metaPath); mErr == nil && liveMeta.Sandbox == sandbox {
-						liveMeta.Shares = records
-						if saveErr := config.SaveRunMeta(metaPath, liveMeta); saveErr != nil {
-							a.warnf("Could not update persistent run metadata %s: %v", metaPath, saveErr)
-						}
-					}
-				}
-			}
-		}
+	// Sync updated shares into running or suspended sandbox metadata and live Workspace Hub.
+	if sharesChanged {
+		a.syncServiceSharesToSandbox(ctx, spec, persistMeta, maskMode, defaultVCS)
 	}
 
 	if spec.Profile != "" {
@@ -1169,6 +1238,208 @@ func (a *appRuntime) serviceSet(ctx context.Context, opts serviceOpts) error {
 		return a.serviceControl(ctx, spec.Name, "restart")
 	}
 	return nil
+}
+
+func shareRecordsFromTargets(targets []pathsec.ShareTarget, maskMode config.MaskMode) []config.ShareRecord {
+	records := make([]config.ShareRecord, 0, len(targets))
+	for idx, sh := range targets {
+		records = append(records, config.ShareRecord{
+			Index:      idx,
+			HostPath:   sh.HostPath,
+			GuestName:  sh.GuestName,
+			IsDir:      sh.IsDir,
+			Masked:     sh.IsDir && maskMode != config.MaskOff && sh.VCSPolicy == config.VCSMask,
+			AccessMode: shareAccessMode(sh.ReadOnly),
+			ReadOnly:   sh.ReadOnly,
+			VCSPolicy:  sh.VCSPolicy,
+		})
+	}
+	return records
+}
+
+func shareRecordsFromHubStatus(live []vcsfuse.HubShareStatus, maskMode config.MaskMode) []config.ShareRecord {
+	records := make([]config.ShareRecord, 0, len(live))
+	for idx, sh := range live {
+		vcsPol := sh.VCSPolicy
+		if vcsPol == "" {
+			vcsPol = config.VCSMask
+		}
+		isDir := !sh.IsFile
+		records = append(records, config.ShareRecord{
+			Index:      idx,
+			HostPath:   sh.HostPath,
+			GuestName:  sh.GuestName,
+			IsDir:      isDir,
+			Masked:     isDir && maskMode != config.MaskOff && vcsPol == config.VCSMask,
+			AccessMode: shareAccessMode(sh.ReadOnly),
+			ReadOnly:   sh.ReadOnly,
+			VCSPolicy:  vcsPol,
+		})
+	}
+	return records
+}
+
+func applyLiveHubShareDiff(sockPath string, live []vcsfuse.HubShareStatus, desired []pathsec.ShareTarget) (changed bool, err error) {
+	wantByName := make(map[string]pathsec.ShareTarget, len(desired))
+	for _, sh := range desired {
+		wantByName[sh.GuestName] = sh
+	}
+	liveByName := make(map[string]vcsfuse.HubShareStatus, len(live))
+	for _, sh := range live {
+		liveByName[sh.GuestName] = sh
+	}
+
+	// 1. Remove shares that are no longer desired or changed host path.
+	removed := make(map[string]bool)
+	for _, sh := range live {
+		want, keep := wantByName[sh.GuestName]
+		if !keep || want.HostPath != sh.HostPath {
+			if rErr := vcsfuse.RemoveHubShare(sockPath, sh.GuestName, false); rErr != nil {
+				return changed, rErr
+			}
+			changed = true
+			removed[sh.GuestName] = true
+		}
+	}
+
+	// 2. Update access mode or VCS policy on surviving shares.
+	for _, sh := range live {
+		if removed[sh.GuestName] {
+			continue
+		}
+		want := wantByName[sh.GuestName]
+		curVCS := sh.VCSPolicy
+		if curVCS == "" {
+			curVCS = config.VCSMask
+		}
+		var roPtr *bool
+		if sh.ReadOnly != want.ReadOnly {
+			v := want.ReadOnly
+			roPtr = &v
+		}
+		var vcsPtr *config.VCSPolicy
+		if !sh.IsFile && curVCS != want.VCSPolicy {
+			v := want.VCSPolicy
+			vcsPtr = &v
+		}
+		if roPtr != nil || vcsPtr != nil {
+			if _, sErr := vcsfuse.SetHubShare(sockPath, sh.GuestName, roPtr, vcsPtr, false); sErr != nil {
+				return changed, sErr
+			}
+			changed = true
+		}
+	}
+
+	// 3. Add new shares (or re-add shares whose host path changed).
+	for _, want := range desired {
+		if _, exists := liveByName[want.GuestName]; !exists || removed[want.GuestName] {
+			if _, aErr := vcsfuse.AddHubShare(sockPath, vcsfuse.HubShareConfig{
+				GuestName: want.GuestName,
+				HostPath:  want.HostPath,
+				ReadOnly:  want.ReadOnly,
+				VCSPolicy: want.VCSPolicy,
+			}); aErr != nil {
+				return changed, aErr
+			}
+			changed = true
+		}
+	}
+	return changed, nil
+}
+
+func (a *appRuntime) syncServiceSharesToSandbox(ctx context.Context, spec service.Spec, persistMeta *config.RunMeta, maskMode config.MaskMode, defaultVCS config.VCSPolicy) {
+	sandbox := formatRunSandboxName(spec.Name, 0)
+	if spec.Persist && persistMeta != nil && !persistMeta.WorkspaceHub {
+		a.warnf("Persistent sandbox %q uses direct-mounted shares. Run 'agbox stop %s' and 'agbox service restart %s' to apply share changes.", sandbox, sandbox, spec.Name)
+		return
+	}
+	dirID, dErr := runDirIDFromSandbox(sandbox)
+	if dErr != nil {
+		return
+	}
+	runDir := filepath.Join(a.Env.DataDir, "run", dirID)
+	if _, stErr := os.Lstat(runDir); stErr != nil {
+		return
+	}
+	metaLock, lErr := lockRunMeta(runDir)
+	if lErr != nil {
+		a.warnf("Could not lock run metadata for %q: %v", sandbox, lErr)
+		return
+	}
+	defer metaLock.unlock()
+
+	validated, vErr := a.resolveRunShareTargets(runOpts{
+		ShareSpecs: spec.Shares,
+		MaskMode:   maskMode,
+		ReadOnly:   spec.ReadOnly,
+		DefaultVCS: defaultVCS,
+	})
+	if vErr != nil {
+		return
+	}
+	records := shareRecordsFromTargets(validated, maskMode)
+
+	suspPath := filepath.Join(runDir, "suspended")
+	metaPath := filepath.Join(runDir, "run.meta")
+	if hasMarker(suspPath) {
+		if suspMeta, sErr := config.LoadRunMeta(suspPath); sErr == nil && suspMeta.Sandbox == sandbox {
+			if !suspMeta.WorkspaceHub {
+				a.warnf("Persistent sandbox %q uses direct-mounted shares. Run 'agbox stop %s' and 'agbox service restart %s' to apply share changes.", sandbox, sandbox, spec.Name)
+				return
+			}
+			suspMeta.Shares = records
+			if saveErr := config.SaveRunMeta(suspPath, suspMeta); saveErr != nil {
+				a.warnf("Could not update suspended run metadata %s: %v", suspPath, saveErr)
+			}
+		}
+		return
+	}
+
+	sockPath := filepath.Join(runDir, "ws.sock")
+	if _, stErr := os.Lstat(sockPath); stErr == nil {
+		if live, hErr := vcsfuse.ListHubShares(sockPath); hErr == nil {
+			changed, diffErr := applyLiveHubShareDiff(sockPath, live, validated)
+			if diffErr != nil {
+				if curLive, lErr := vcsfuse.ListHubShares(sockPath); lErr == nil {
+					if liveMeta, mErr := config.LoadRunMeta(metaPath); mErr == nil && liveMeta.Sandbox == sandbox {
+						liveMeta.Shares = shareRecordsFromHubStatus(curLive, maskMode)
+						_ = config.SaveRunMeta(metaPath, liveMeta)
+					}
+				}
+				if changed && a.MSB != nil {
+					a.dropGuestVFSCaches(ctx, sandbox)
+				}
+				a.warnf("Could not apply live share update on %s (%v). Run 'agbox share' with --force or 'agbox service restart %s'.", sandbox, diffErr, spec.Name)
+				return
+			}
+			if liveMeta, mErr := config.LoadRunMeta(metaPath); mErr == nil && liveMeta.Sandbox == sandbox {
+				liveMeta.Shares = records
+				if saveErr := config.SaveRunMeta(metaPath, liveMeta); saveErr != nil {
+					a.warnf("Could not update live run metadata %s: %v", metaPath, saveErr)
+				}
+			}
+			if changed {
+				if a.MSB != nil {
+					a.dropGuestVFSCaches(ctx, sandbox)
+				}
+				a.logf("Applied live share changes to running sandbox %s.", sandbox)
+			}
+			return
+		}
+	}
+
+	if liveMeta, mErr := config.LoadRunMeta(metaPath); mErr == nil && liveMeta.Sandbox == sandbox {
+		if !liveMeta.WorkspaceHub {
+			if spec.Persist {
+				a.warnf("Persistent sandbox %q uses direct-mounted shares. Run 'agbox stop %s' and 'agbox service restart %s' to apply share changes.", sandbox, sandbox, spec.Name)
+			}
+			return
+		}
+		liveMeta.Shares = records
+		if saveErr := config.SaveRunMeta(metaPath, liveMeta); saveErr != nil {
+			a.warnf("Could not update persistent run metadata %s: %v", metaPath, saveErr)
+		}
+	}
 }
 
 // applyProfileDefaultsToRunOpts overlays saved profile settings onto unset runOpts fields.

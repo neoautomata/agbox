@@ -482,11 +482,11 @@ func completeShare(prev []string, cur string, p Providers) Result {
 		case "list", "ls":
 			return filterResult(basicFlags, cur, DirectiveNoFiles)
 		case "add":
-			return filterResult([]string{"--ro", "--rw", "--mask-vcs", "--vcs", "--vcs-hooks", "--as", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
+			return filterResult([]string{"--ro", "--rw", "--mask-vcs", "--vcs", "--vcs-hooks", "--as", "--transient", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
 		case "set":
-			return filterResult([]string{"--ro", "--rw", "--mask-vcs", "--vcs", "--vcs-hooks", "--force", "-f", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
+			return filterResult([]string{"--ro", "--rw", "--mask-vcs", "--vcs", "--vcs-hooks", "--force", "-f", "--transient", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
 		case "rm", "remove":
-			return filterResult([]string{"--force", "-f", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
+			return filterResult([]string{"--force", "-f", "--transient", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
 		default:
 			return Result{Directive: DirectiveNoFiles}
 		}

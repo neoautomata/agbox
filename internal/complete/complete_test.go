@@ -1135,7 +1135,7 @@ func TestCompleteModeCoverageAndSymmetricShareConflict(t *testing.T) {
 		{
 			name:      "share rm flags",
 			args:      []string{"share", "rm", "-"},
-			wantCands: []string{"--force", "-f", "--allow-root", "-h", "--help"},
+			wantCands: []string{"--force", "-f", "--transient", "--allow-root", "-h", "--help"},
 			wantDir:   DirectiveNoFiles,
 		},
 		{

@@ -212,17 +212,20 @@ func shareUsageText() string {
   agbox share [--allow-root] list <sandbox>
       List shared directories and files on a running or suspended sandbox.
 
-  agbox share [--allow-root] add [--ro|--rw] [--mask-vcs|--vcs|--vcs-hooks] [--as NAME] <sandbox> <path[:opts]>
+  agbox share [--allow-root] add [--ro|--rw] [--mask-vcs|--vcs|--vcs-hooks] [--as NAME] [--transient] <sandbox> <path[:opts]>
       Attach a host directory or file at /workspace/<name> on a running or suspended sandbox.
       Default: read-only with VCS masked (ro,mask) unless you pass --rw or :rw.
+      Automatically syncs matching service and profile specs unless you pass --transient.
 
-  agbox share [--allow-root] set [--ro|--rw] [--mask-vcs|--vcs|--vcs-hooks] [--force] <sandbox> <guest-name-or-path>
+  agbox share [--allow-root] set [--ro|--rw] [--mask-vcs|--vcs|--vcs-hooks] [--force] [--transient] <sandbox> <guest-name-or-path>
       Update read-only, read-write, or VCS policy on an existing share.
       A change from rw to ro fails on open writable handles unless you pass --force.
+      Automatically syncs matching service and profile specs unless you pass --transient.
 
-  agbox share [--allow-root] rm [--force] <sandbox> <guest-name-or-path>
+  agbox share [--allow-root] rm [--force] [--transient] <sandbox> <guest-name-or-path>
       Detach a share and revoke open file descriptors on the host immediately.
       Detaching fails on open writable handles unless you pass --force.
+      Automatically syncs matching service and profile specs unless you pass --transient.
 `
 }
 

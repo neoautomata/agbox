@@ -118,7 +118,8 @@ flowchart TD
   - Writable shares use `:rw,stat-virt=off` when the host UID and GID are `1000:1000` or the filesystem has no `user.*` xattr support.
   - Other writable shares use `:rw,stat-virt=relaxed,host-perms=mirror,uid=1000,gid=1000`.
 - `AGBOX_MASK_VCS=strict` is the default. It never falls back to a direct mount. `AGBOX_MASK_VCS=auto` falls back to a direct mount with a warning in three cases. The cases are an unsupported `DATA_DIR`, a missing hub starter, and a failed hub start. `--share-hub` never falls back. Explicit `:mask`, `:vcs`, or `:vcs-hooks` share modifiers upgrade `AGBOX_MASK_VCS=auto` to `strict`. `DATA_DIR` forbids control characters, whitespace, and backslashes when masking is on. It also forbids `:` and `,` when the remote bridge or proxy bridge is on.
-- `agbox share add` defaults to read-only with masked VCS. Only `--rw` or `:rw` makes a share writable. `--vcs` changes only the VCS policy.
+- `agbox share add` defaults to read-only with masked VCS. Only `--rw` or `:rw` makes a share writable. `--vcs` changes only the VCS policy. When a sandbox matches a service or uses `--profile`, `agbox share add|set|rm` syncs the updated share list to the service spec and profile unless you pass `--transient`.
+- `agbox service set` applies share edits live to a running Workspace Hub and reconciles Workspace Hub shares from the service spec on supervised `--persist` restart. `agbox service show` reports share and VM-level drift between the service spec and sandbox state.
 - Bind `$DATA_DIR/run/<id>/ws.sock` at mode `0600` in a `0700` directory. Check the peer UID with `SO_PEERCRED` on every connection.
 - `agbox share rm` and `agbox share set --ro` fail when open writable handles exist, unless you pass `--force`. Revoke open descriptors at once. Return `ESTALE` on detach, `EROFS` on a read-only downgrade, and a masked result on a VCS downgrade. Flush the guest VFS lookup caches.
 

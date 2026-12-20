@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1359,25 +1360,13 @@ func TestServiceRunPersistentRestartPreservesFlagsAndDynamicShares(t *testing.T)
 		t.Fatalf("expected suspended marker at %s after first stop", suspPath)
 	}
 
-	// Simulate dynamic share edit (`agbox share add` + `agbox share rm`) while suspended.
-	meta, err := config.LoadRunMeta(suspPath)
-	if err != nil {
-		t.Fatalf("LoadRunMeta(suspended): %v", err)
+	// Perform dynamic share edits (`agbox share add` + `agbox share rm`) while suspended.
+	// Auto-sync updates both suspended metadata and services/persvc.json.
+	if code := app.dispatch(context.Background(), []string{"share", "add", "--ro", "--as", "extra", "agbox-persvc", proj2}); code != 0 {
+		t.Fatalf("share add on suspended persvc failed (code=%d): %s", code, stderr.String())
 	}
-	meta.Shares = []config.ShareRecord{
-		{
-			Index:      1,
-			HostPath:   proj2,
-			GuestName:  "extra",
-			IsDir:      true,
-			Masked:     true,
-			AccessMode: "ro",
-			ReadOnly:   true,
-			VCSPolicy:  config.VCSMask,
-		},
-	}
-	if err := config.SaveRunMeta(suspPath, meta); err != nil {
-		t.Fatalf("SaveRunMeta(suspended): %v", err)
+	if code := app.dispatch(context.Background(), []string{"share", "rm", "agbox-persvc", "proj1"}); code != 0 {
+		t.Fatalf("share rm on suspended persvc failed (code=%d): %s", code, stderr.String())
 	}
 
 	// Second __service-run must resume cleanly without rejecting --no-net/--cpus/--memory/--share-hub or dynamic share edits.
@@ -2123,5 +2112,293 @@ func TestServiceSetAuditRegressions(t *testing.T) {
 		if rc := app.dispatch(ctx, cmd); rc == 0 || !strings.Contains(stderr.String(), "load profile \"brokenprof\"") {
 			t.Errorf("%v: expected fail-closed error on corrupt profile.json, rc=%d stderr=%q", cmd, rc, stderr.String())
 		}
+	}
+}
+
+func TestShareAutoSyncServiceAndProfileAndTransient(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	home := t.TempDir()
+	dataDir := filepath.Join(home, ".local", "share", "agbox")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dataDir, "config")
+	if err := config.SaveFile(cfgPath, config.State{Snapshot: "agbox:v1", Agent: "opencode"}); err != nil {
+		t.Fatal(err)
+	}
+
+	projA := filepath.Join(home, "proj-a")
+	projB := filepath.Join(home, "proj-b")
+	projC := filepath.Join(home, "proj-c")
+	for _, p := range []string{projA, projB, projC} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := persist.SaveProfileMeta(dataDir, persist.ProfileMeta{Name: "work", Size: "10G"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SaveSpec(dataDir, service.Spec{
+		Name:     "profsvc",
+		Mode:     config.RunModeCmd,
+		Cmd:      "sleep 60",
+		Profile:  "work",
+		MaskMode: config.MaskStrict,
+		Shares:   []string{projA + ":ro,mask,as=proj-a"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runDir := filepath.Join(dataDir, "run", "profsvc")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	suspPath := filepath.Join(runDir, "suspended")
+	if err := config.SaveRunMeta(suspPath, config.RunMeta{
+		Sandbox:      "agbox-profsvc",
+		Agent:        "opencode",
+		Mode:         config.RunModeCmd,
+		Cmd:          "sleep 60",
+		Profile:      "work",
+		MaskMode:     config.MaskStrict,
+		WorkspaceHub: true,
+		Shares: []config.ShareRecord{
+			{Index: 0, HostPath: projA, GuestName: "proj-a", IsDir: true, Masked: true, AccessMode: "ro", ReadOnly: true, VCSPolicy: config.VCSMask},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	app := &appRuntime{
+		Env: config.Env{
+			HomeReal:      home,
+			DataDir:       dataDir,
+			ConfigFile:    cfgPath,
+			MSBHome:       filepath.Join(home, ".microsandbox"),
+			MaskVCS:       config.MaskStrict,
+			CPUs:          "2",
+			Memory:        "2G",
+			RemoteDefault: true,
+		},
+		MSB: &serviceFakeRunner{
+			fn: func(_ context.Context, req msb.CommandRequest) (msb.CommandResult, error) {
+				if len(req.Args) > 0 && req.Args[0] == "ls" {
+					return msb.CommandResult{Stdout: "NAME\tSTATUS\nagbox-profsvc\tstopped\n"}, nil
+				}
+				return msb.CommandResult{}, nil
+			},
+		},
+		ServiceCtl: &fakeServiceCtl{},
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+		GetEUID:    func() int { return 1000 },
+		GetEGID:    func() int { return 1000 },
+		CheckKVM:   func() error { return nil },
+	}
+
+	// 1. Default share add auto-syncs to service spec and linked profile.
+	if rc := app.dispatch(ctx, []string{"share", "add", "--rw", "agbox-profsvc", projB}); rc != 0 {
+		t.Fatalf("share add failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	spec, err := service.LoadSpec(dataDir, "profsvc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.Shares) != 2 || !strings.Contains(strings.Join(spec.Shares, " "), projB+":rw,mask,as=proj-b") {
+		t.Fatalf("expected service spec synced with proj-b, got %v", spec.Shares)
+	}
+	pm, err := persist.LoadProfileMeta(dataDir, "work")
+	if err != nil || pm.Settings == nil || !slices.Equal(pm.Settings.Shares, spec.Shares) {
+		t.Fatalf("expected profile settings synced with service spec, got %+v err=%v", pm, err)
+	}
+
+	// 2. share set auto-syncs updated access mode to service spec and profile.
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"share", "set", "--ro", "agbox-profsvc", "proj-b"}); rc != 0 {
+		t.Fatalf("share set failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	spec, err = service.LoadSpec(dataDir, "profsvc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(spec.Shares, " "), projB+":ro,mask,as=proj-b") {
+		t.Fatalf("expected service spec updated to ro for proj-b, got %v", spec.Shares)
+	}
+
+	// 3. share add --transient does NOT modify service spec or profile, and service show reports drift.
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"share", "add", "--transient", "agbox-profsvc", projC}); rc != 0 {
+		t.Fatalf("share add --transient failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	spec, err = service.LoadSpec(dataDir, "profsvc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.Shares) != 2 || strings.Contains(strings.Join(spec.Shares, " "), projC) {
+		t.Fatalf("expected --transient share NOT to modify service spec, got %v", spec.Shares)
+	}
+	stdout.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "show", "profsvc"}); rc != 0 {
+		t.Fatalf("service show failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "drift:") || !strings.Contains(stdout.String(), "shares differ between service spec and sandbox agbox-profsvc") {
+		t.Fatalf("expected share drift in service show output:\n%s", stdout.String())
+	}
+
+	// 4. share rm removes transient share and clears drift.
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"share", "rm", "--transient", "agbox-profsvc", "proj-c"}); rc != 0 {
+		t.Fatalf("share rm --transient failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	stdout.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "show", "profsvc"}); rc != 0 {
+		t.Fatalf("service show failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "drift:") {
+		t.Fatalf("expected no drift after removing transient share:\n%s", stdout.String())
+	}
+}
+
+func TestServiceSetLiveHubSyncAndVMDriftDetection(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	home := t.TempDir()
+	dataDir := filepath.Join(home, ".local", "share", "agbox")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dataDir, "config")
+	if err := config.SaveFile(cfgPath, config.State{Snapshot: "agbox:v1", Agent: "opencode"}); err != nil {
+		t.Fatal(err)
+	}
+
+	projA := filepath.Join(home, "proj-a")
+	projB := filepath.Join(home, "proj-b")
+	for _, p := range []string{projA, projB} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := service.SaveSpec(dataDir, service.Spec{
+		Name:     "livesvc",
+		Mode:     config.RunModeCmd,
+		Cmd:      "sleep 60",
+		Persist:  true,
+		MaskMode: config.MaskStrict,
+		Remote:   true,
+		Shares:   []string{projA + ":ro,mask,as=proj-a"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runDir := filepath.Join(dataDir, "run", "livesvc")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	metaPath := filepath.Join(runDir, "run.meta")
+	if err := config.SaveRunMeta(metaPath, config.RunMeta{
+		Sandbox:      "agbox-livesvc",
+		Agent:        "opencode",
+		Mode:         config.RunModeCmd,
+		Cmd:          "sleep 60",
+		Persist:      true,
+		MaskMode:     config.MaskStrict,
+		WorkspaceHub: true,
+		RemoteBridge: true,
+		Shares: []config.ShareRecord{
+			{Index: 0, HostPath: projA, GuestName: "proj-a", IsDir: true, Masked: true, AccessMode: "ro", ReadOnly: true, VCSPolicy: config.VCSMask},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a mock ws.sock listener that responds to list/add/set/rm.
+	sockPath := filepath.Join(runDir, "ws.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	var mu sync.Mutex
+	var hubCmds []string
+	go func() {
+		for {
+			conn, cErr := ln.Accept()
+			if cErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				buf := make([]byte, 2048)
+				n, rErr := c.Read(buf)
+				if rErr != nil && n == 0 {
+					return
+				}
+				req := strings.TrimSpace(string(buf[:n]))
+				mu.Lock()
+				hubCmds = append(hubCmds, req)
+				mu.Unlock()
+				if strings.Contains(req, `"op":"list"`) {
+					_, _ = c.Write([]byte(`{"ok":true,"shares":[{"guest_name":"proj-a","host_path":"` + projA + `","read_only":true,"vcs_policy":"mask"}]}` + "\n"))
+					return
+				}
+				_, _ = c.Write([]byte(`{"ok":true,"share":{"guest_name":"proj-b"}}` + "\n"))
+			}(conn)
+		}
+	}()
+
+	var stdout, stderr bytes.Buffer
+	app := &appRuntime{
+		Env: config.Env{
+			HomeReal:      home,
+			DataDir:       dataDir,
+			ConfigFile:    cfgPath,
+			MSBHome:       filepath.Join(home, ".microsandbox"),
+			MaskVCS:       config.MaskStrict,
+			CPUs:          "2",
+			Memory:        "2G",
+			RemoteDefault: true,
+		},
+		ServiceCtl: &fakeServiceCtl{},
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+		GetEUID:    func() int { return 1000 },
+		GetEGID:    func() int { return 1000 },
+	}
+
+	// 1. service set --add-share applies live to ws.sock and updates run.meta.
+	if rc := app.dispatch(ctx, []string{"service", "set", "livesvc", "--add-share", projB + ":rw"}); rc != 0 {
+		t.Fatalf("service set --add-share failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	mu.Lock()
+	joinedCmds := strings.Join(hubCmds, "\n")
+	mu.Unlock()
+	if !strings.Contains(joinedCmds, `"op":"add"`) || !strings.Contains(joinedCmds, `"guest_name":"proj-b"`) {
+		t.Fatalf("expected live hub add command for proj-b, got:\n%s", joinedCmds)
+	}
+	liveMeta, err := config.LoadRunMeta(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(liveMeta.Shares) != 2 || liveMeta.Shares[1].GuestName != "proj-b" || liveMeta.Shares[1].ReadOnly {
+		t.Fatalf("expected run.meta updated with proj-b rw, got %+v", liveMeta.Shares)
+	}
+
+	// 2. service set --no-remote creates VM-level drift visible in service show.
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "set", "livesvc", "--no-remote"}); rc != 0 {
+		t.Fatalf("service set --no-remote failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	stdout.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "show", "livesvc"}); rc != 0 {
+		t.Fatalf("service show failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "drift:") || !strings.Contains(stdout.String(), "VM settings (remote) differ from persistent sandbox agbox-livesvc") {
+		t.Fatalf("expected VM drift for remote in service show:\n%s", stdout.String())
 	}
 }

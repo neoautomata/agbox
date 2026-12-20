@@ -1052,6 +1052,7 @@ type skillsOpts struct {
 	Action    string
 	Target    string
 	Force     bool
+	Transient bool
 	AllowRoot bool
 }
 
@@ -1220,6 +1221,7 @@ type profileOpts struct {
 	Name      string
 	Size      string
 	Force     bool
+	Transient bool
 	AllowRoot bool
 }
 
@@ -1316,6 +1318,7 @@ type shareOpts struct {
 	VCSPolicy config.VCSPolicy
 	HasVCS    bool
 	Force     bool
+	Transient bool
 	AllowRoot bool
 }
 
@@ -1375,6 +1378,8 @@ func parseShareArgs(args []string) (shareOpts, error) {
 			opts.HasVCS = true
 		case "--force", "-f":
 			opts.Force = true
+		case "--transient":
+			opts.Transient = true
 		default:
 			if strings.HasPrefix(a, "-") {
 				return shareOpts{}, fmt.Errorf("unknown share option: %s (run 'agbox share --help')", a)
@@ -1404,8 +1409,8 @@ func parseShareArgs(args []string) (shareOpts, error) {
 		if len(pos) != 2 {
 			return shareOpts{}, errors.New("usage: agbox share [--allow-root] list <sandbox>")
 		}
-		if opts.HasAccess || opts.HasVCS || opts.Alias != "" || opts.Force {
-			return shareOpts{}, errors.New("agbox share list does not accept --ro, --rw, --vcs, --as, or --force")
+		if opts.HasAccess || opts.HasVCS || opts.Alias != "" || opts.Force || opts.Transient {
+			return shareOpts{}, errors.New("agbox share list does not accept --ro, --rw, --vcs, --as, --force, or --transient")
 		}
 		sbx, err := validateTargetRunSandbox(pos[1], "inspect shares on")
 		if err != nil {

@@ -11,6 +11,8 @@ import (
 	"agbox/internal/config"
 	"agbox/internal/msb"
 	"agbox/internal/pathsec"
+	"agbox/internal/persist"
+	"agbox/internal/service"
 	"agbox/internal/vcsfuse"
 )
 
@@ -264,6 +266,9 @@ func (a *appRuntime) addSandboxShare(ctx context.Context, opts shareOpts, runnin
 	}
 	a.logf("Added share /workspace/%s (%s, vcs=%s) -> %s on %s.",
 		newTarget.GuestName, accessMode, newTarget.VCSPolicy, newTarget.HostPath, opts.Sandbox)
+	if !opts.Transient {
+		a.syncShareChangeToServiceAndProfile(runFilterDir, meta)
+	}
 	return nil
 }
 
@@ -354,6 +359,9 @@ func (a *appRuntime) setSandboxShare(ctx context.Context, opts shareOpts, runnin
 		a.dropGuestVFSCaches(ctx, opts.Sandbox)
 	}
 	a.logf("Updated share /workspace/%s (%s, vcs=%s) on %s.", rec.GuestName, accessMode, nextVCS, opts.Sandbox)
+	if !opts.Transient {
+		a.syncShareChangeToServiceAndProfile(runFilterDir, meta)
+	}
 	return nil
 }
 
@@ -383,7 +391,76 @@ func (a *appRuntime) removeSandboxShare(ctx context.Context, opts shareOpts, run
 		a.dropGuestVFSCaches(ctx, opts.Sandbox)
 	}
 	a.logf("Deleted share /workspace/%s (%s) from %s.", rec.GuestName, rec.HostPath, opts.Sandbox)
+	if !opts.Transient {
+		a.syncShareChangeToServiceAndProfile(runFilterDir, meta)
+	}
 	return nil
+}
+
+// syncShareChangeToServiceAndProfile persists live share edits to any matching
+// service spec and linked profile so restarts and recreations keep the change.
+func (a *appRuntime) syncShareChangeToServiceAndProfile(runFilterDir string, meta config.RunMeta) {
+	dirID := filepath.Base(runFilterDir)
+	syncedProfile := ""
+	if svcName, vErr := service.ValidateName(dirID); vErr == nil {
+		spec, err := service.LoadSpec(a.Env.DataDir, svcName)
+		if err == nil {
+			maskMode := meta.MaskMode
+			if maskMode == "" {
+				maskMode = spec.MaskMode
+			}
+			if maskMode == "" {
+				maskMode = config.MaskStrict
+			}
+			spec.Shares = canonicalSharesFromRecords(meta.Shares, maskMode, meta.ReadOnly)
+			if len(spec.Shares) > 0 && spec.NoShareHub && maskMode != config.MaskOff {
+				spec.NoShareHub = false
+			}
+			if sErr := service.SaveSpec(a.Env.DataDir, spec); sErr != nil {
+				a.warnf("Updated %s, but could not sync service %q: %v", meta.Sandbox, spec.Name, sErr)
+			} else if spec.Profile != "" {
+				pm, pErr := persist.LoadProfileMeta(a.Env.DataDir, spec.Profile)
+				if pErr == nil {
+					pm.Settings = profileSettingsFromSpec(spec)
+					if saveErr := persist.SaveProfileMeta(a.Env.DataDir, pm); saveErr != nil {
+						a.warnf("Synced service %q, but could not sync profile %q: %v", spec.Name, spec.Profile, saveErr)
+					} else {
+						syncedProfile = spec.Profile
+						a.logf("Synced shares to service %q and profile %q (pass --transient for session-only changes).", spec.Name, spec.Profile)
+					}
+				} else if !os.IsNotExist(pErr) {
+					a.warnf("Synced service %q, but could not load profile %q: %v", spec.Name, spec.Profile, pErr)
+				} else {
+					a.logf("Synced shares to service %q (pass --transient for session-only changes).", spec.Name)
+				}
+			} else {
+				a.logf("Synced shares to service %q (pass --transient for session-only changes).", spec.Name)
+			}
+		} else if !os.IsNotExist(err) {
+			a.warnf("Updated %s, but could not load service %q: %v", meta.Sandbox, dirID, err)
+		}
+	}
+
+	if meta.Profile != "" && meta.Profile != syncedProfile {
+		pm, pErr := persist.LoadProfileMeta(a.Env.DataDir, meta.Profile)
+		if pErr == nil {
+			maskMode := meta.MaskMode
+			if maskMode == "" {
+				maskMode = config.MaskStrict
+			}
+			if pm.Settings == nil {
+				pm.Settings = &persist.ProfileSettings{}
+			}
+			pm.Settings.Shares = canonicalSharesFromRecords(meta.Shares, maskMode, meta.ReadOnly)
+			if saveErr := persist.SaveProfileMeta(a.Env.DataDir, pm); saveErr != nil {
+				a.warnf("Updated %s, but could not sync profile %q: %v", meta.Sandbox, meta.Profile, saveErr)
+			} else {
+				a.logf("Synced shares to profile %q (pass --transient for session-only changes).", meta.Profile)
+			}
+		} else if !os.IsNotExist(pErr) {
+			a.warnf("Updated %s, but could not load profile %q: %v", meta.Sandbox, meta.Profile, pErr)
+		}
+	}
 }
 
 func findShareRecordIndex(shares []config.ShareRecord, query string) (int, error) {
