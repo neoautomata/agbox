@@ -139,7 +139,7 @@ The [User Guide](USER_GUIDE.md) covers live shares (`agbox share`), remote comma
 
 With `--serve`, `agbox` also adds `--net-rule allow:ingress@loopback:tcp:3000` and forwards a host port bound to `127.0.0.1`.
 
-By default, `agbox run` enables the host proxy bridge (`127.0.0.1:18080` in the guest). It fails closed by denying proxy requests unless policy allows or `agbox review` approves them. Pass `--no-proxy` or set `AGBOX_PROXY=0` to disable it. Pass `--net proxy` to enforce proxy-only egress. Pass `--proxy-opt-in` to export `AGBOX_PROXY_URL` and CA trust without global `HTTP_PROXY` variables.
+By default, `agbox run` enables the host proxy bridge (`127.0.0.1:18080` in the guest). It fails closed by denying proxy requests unless policy allows or `agbox review` approves them. When direct network access is active (such as `--net public`), `agbox` exports `AGBOX_PROXY_URL` and CA trust without setting global `HTTP_PROXY` variables. When the proxy is the sole network route (`--net proxy`, `--no-net --proxy`, or `--net none --proxy`), `agbox` also exports global `HTTP_PROXY` and `HTTPS_PROXY` variables unless you pass `--proxy-opt-in`. Pass `--no-proxy` or set `AGBOX_PROXY=0` to disable the proxy.
 
 > [!WARNING]
 > `--net all` permits all outbound traffic.

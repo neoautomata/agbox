@@ -437,7 +437,7 @@ func TestResumeFromRunPersistRejectsProxyConflicts(t *testing.T) {
 		{
 			name:      "disable-proxy-opt-in-on-opt-in-sandbox",
 			meta:      config.RunMeta{Sandbox: "agbox-dev", Agent: "opencode", Mode: config.RunModeCmd, Cmd: "true", ProxyBridge: true, ProxyOptIn: true},
-			opts:      runOpts{Name: "dev", Persist: true, Proxy: true, ProxyOptIn: false, Cmd: "true"},
+			opts:      runOpts{Name: "dev", Persist: true, Supervised: true, NetSpecs: []string{"proxy"}, Proxy: true, ProxyOptIn: false, Cmd: "true"},
 			wantError: "cannot change --proxy-opt-in",
 		},
 	}
@@ -612,5 +612,235 @@ func TestProxyPolicyDuplicateFlagsAndPortValidation(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Decision:") {
 		t.Fatalf("expected Decision output, got %q", out.String())
+	}
+}
+
+func TestEffectiveProxyOptIn(t *testing.T) {
+	cases := []struct {
+		name          string
+		noNet         bool
+		netSpecs      []string
+		explicitOptIn bool
+		wantOptIn     bool
+		wantNetLabel  string
+	}{
+		{
+			name:          "default-public-network",
+			noNet:         false,
+			netSpecs:      nil,
+			explicitOptIn: false,
+			wantOptIn:     true,
+			wantNetLabel:  "public + proxy",
+		},
+		{
+			name:          "explicit-net-public",
+			noNet:         false,
+			netSpecs:      []string{"public"},
+			explicitOptIn: false,
+			wantOptIn:     true,
+			wantNetLabel:  "public + proxy",
+		},
+		{
+			name:          "net-private",
+			noNet:         false,
+			netSpecs:      []string{"private"},
+			explicitOptIn: false,
+			wantOptIn:     true,
+			wantNetLabel:  "private + proxy",
+		},
+		{
+			name:          "net-host",
+			noNet:         false,
+			netSpecs:      []string{"host"},
+			explicitOptIn: false,
+			wantOptIn:     true,
+			wantNetLabel:  "host + proxy",
+		},
+		{
+			name:          "net-all",
+			noNet:         false,
+			netSpecs:      []string{"all"},
+			explicitOptIn: false,
+			wantOptIn:     true,
+			wantNetLabel:  "all + proxy",
+		},
+		{
+			name:          "custom-net-rule",
+			noNet:         false,
+			netSpecs:      []string{"allow@example.com:tcp:443"},
+			explicitOptIn: false,
+			wantOptIn:     true,
+			wantNetLabel:  "allow@example.com:tcp:443 + proxy",
+		},
+		{
+			name:          "net-proxy-exports-global-env",
+			noNet:         false,
+			netSpecs:      []string{"proxy"},
+			explicitOptIn: false,
+			wantOptIn:     false,
+			wantNetLabel:  "proxy-only",
+		},
+		{
+			name:          "net-proxy-with-explicit-opt-in",
+			noNet:         false,
+			netSpecs:      []string{"proxy"},
+			explicitOptIn: true,
+			wantOptIn:     true,
+			wantNetLabel:  "proxy-only",
+		},
+		{
+			name:          "no-net-with-proxy-exports-global-env",
+			noNet:         true,
+			netSpecs:      nil,
+			explicitOptIn: false,
+			wantOptIn:     false,
+			wantNetLabel:  "proxy-only",
+		},
+		{
+			name:          "no-net-with-explicit-opt-in",
+			noNet:         true,
+			netSpecs:      nil,
+			explicitOptIn: true,
+			wantOptIn:     true,
+			wantNetLabel:  "proxy-only",
+		},
+		{
+			name:          "net-none-with-proxy-exports-global-env",
+			noNet:         false,
+			netSpecs:      []string{"none"},
+			explicitOptIn: false,
+			wantOptIn:     false,
+			wantNetLabel:  "proxy-only",
+		},
+		{
+			name:          "net-deny-with-proxy-exports-global-env",
+			noNet:         false,
+			netSpecs:      []string{"deny"},
+			explicitOptIn: false,
+			wantOptIn:     false,
+			wantNetLabel:  "proxy-only",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := effectiveProxyOptIn(tc.noNet, tc.netSpecs, tc.explicitOptIn); got != tc.wantOptIn {
+				t.Fatalf("effectiveProxyOptIn(%v, %v, %v) = %v, want %v", tc.noNet, tc.netSpecs, tc.explicitOptIn, got, tc.wantOptIn)
+			}
+			if got := describeProxyNetMode(tc.noNet, tc.netSpecs); got != tc.wantNetLabel {
+				t.Fatalf("describeProxyNetMode(%v, %v) = %q, want %q", tc.noNet, tc.netSpecs, got, tc.wantNetLabel)
+			}
+		})
+	}
+}
+
+func TestRunProxyGuestEnvByNetworkMode(t *testing.T) {
+	cases := []struct {
+		name            string
+		args            []string
+		wantGlobalProxy bool
+	}{
+		{
+			name:            "default-public-uses-opt-in",
+			args:            []string{"--cmd", "true"},
+			wantGlobalProxy: false,
+		},
+		{
+			name:            "net-private-uses-opt-in",
+			args:            []string{"--net", "private", "--cmd", "true"},
+			wantGlobalProxy: false,
+		},
+		{
+			name:            "net-proxy-exports-global-proxy",
+			args:            []string{"--net", "proxy", "--cmd", "true"},
+			wantGlobalProxy: true,
+		},
+		{
+			name:            "net-proxy-with-opt-in-omits-global-proxy",
+			args:            []string{"--net", "proxy", "--proxy-opt-in", "--cmd", "true"},
+			wantGlobalProxy: false,
+		},
+		{
+			name:            "no-net-with-proxy-exports-global-proxy",
+			args:            []string{"--no-net", "--proxy", "--cmd", "true"},
+			wantGlobalProxy: true,
+		},
+		{
+			name:            "net-none-with-proxy-exports-global-proxy",
+			args:            []string{"--net", "none", "--proxy", "--cmd", "true"},
+			wantGlobalProxy: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			dataDir := filepath.Join(home, ".local", "share", "agbox")
+			if err := os.MkdirAll(dataDir, 0o700); err != nil {
+				t.Fatalf("mkdir dataDir: %v", err)
+			}
+			cfgFile := filepath.Join(dataDir, "config")
+			if err := config.SaveFile(cfgFile, config.State{Snapshot: "agbox:v1", Agent: "opencode"}); err != nil {
+				t.Fatalf("save base config: %v", err)
+			}
+			fakeMSB := &fakeMSBRunner{
+				snapshots: "agbox:v1",
+			}
+			var out, errBuf bytes.Buffer
+			app := &appRuntime{
+				Env: config.Env{
+					HomeReal:      home,
+					DataDir:       dataDir,
+					ConfigFile:    cfgFile,
+					MSBHome:       filepath.Join(home, ".microsandbox"),
+					MaskVCS:       config.MaskStrict,
+					CPUs:          "2",
+					Memory:        "2G",
+					RemoteDefault: false,
+					ProxyDefault:  true,
+				},
+				MSB:      fakeMSB,
+				MountCtl: mounttab.OSController{},
+				Stdout:   &out,
+				Stderr:   &errBuf,
+				Getenv:   func(string) string { return "" },
+				IsTTY:    func() bool { return false },
+				GetEUID:  func() int { return 1000 },
+				GetEGID:  func() int { return 1000 },
+				CheckKVM: func() error { return nil },
+				PID:      4242,
+				StartHub: func(string, string, string, []vcsfuse.HubShareConfig, bool) (int, error) {
+					return 9998, nil
+				},
+				StartProxyBridge: func(string, string, string, string, bool) (int, error) {
+					return 9999, nil
+				},
+			}
+			if err := app.run(context.Background(), tc.args); err != nil {
+				t.Fatalf("run(%v) failed: %v (stderr=%s)", tc.args, err, errBuf.String())
+			}
+			var proxyScript string
+			for _, call := range fakeMSB.calls {
+				for _, arg := range call.Args {
+					if strings.Contains(arg, "/etc/agbox-env.d/05-proxy.sh") {
+						proxyScript = arg
+						break
+					}
+				}
+				if proxyScript != "" {
+					break
+				}
+			}
+			if proxyScript == "" {
+				t.Fatalf("expected guest proxy setup script to run for %v", tc.args)
+			}
+			if !strings.Contains(proxyScript, "export AGBOX_PROXY_URL=http://127.0.0.1:18080") {
+				t.Fatalf("expected AGBOX_PROXY_URL in proxy setup script")
+			}
+			hasGlobal := strings.Contains(proxyScript, "export HTTP_PROXY=http://127.0.0.1:18080")
+			if hasGlobal != tc.wantGlobalProxy {
+				t.Fatalf("global HTTP_PROXY exported = %v, want %v for args %v", hasGlobal, tc.wantGlobalProxy, tc.args)
+			}
+		})
 	}
 }

@@ -759,9 +759,16 @@ func (a *appRuntime) resumeFromRunPersist(ctx context.Context, runSandbox, dirID
 		metaLock.unlock()
 		return fmt.Errorf("cannot change --proxy-policy when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
 	}
-	if (opts.ProxyOptIn && !meta.ProxyOptIn) || (opts.Proxy && !opts.ProxyOptIn && meta.ProxyOptIn) {
-		metaLock.unlock()
-		return fmt.Errorf("cannot change --proxy-opt-in when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
+	if meta.ProxyBridge {
+		if opts.Supervised {
+			if effectiveProxyOptIn(opts.NoNet, opts.NetSpecs, opts.ProxyOptIn) != meta.ProxyOptIn {
+				metaLock.unlock()
+				return fmt.Errorf("cannot change --proxy-opt-in when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
+			}
+		} else if opts.ProxyOptIn && !meta.ProxyOptIn {
+			metaLock.unlock()
+			return fmt.Errorf("cannot change --proxy-opt-in when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
+		}
 	}
 	if opts.Port != 0 && opts.Port != meta.Port {
 		metaLock.unlock()

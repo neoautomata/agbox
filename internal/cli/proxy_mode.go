@@ -577,6 +577,17 @@ func hasNetNoneOrDenySpec(specs []string) bool {
 	return false
 }
 
+func isProxyOnlyNetMode(noNet bool, netSpecs []string) bool {
+	return noNet || msb.HasNetProxySpec(netSpecs) || hasNetNoneOrDenySpec(netSpecs)
+}
+
+func effectiveProxyOptIn(noNet bool, netSpecs []string, explicitOptIn bool) bool {
+	if explicitOptIn {
+		return true
+	}
+	return !isProxyOnlyNetMode(noNet, netSpecs)
+}
+
 func (a *appRuntime) setupGuestProxy(ctx context.Context, sandbox string, optIn bool) error {
 	_, err := a.runGuestRootScript(ctx, sandbox, "setup guest proxy", "bash", msb.BuildGuestProxySetupScript(optIn))
 	return err
@@ -588,7 +599,7 @@ func (a *appRuntime) cleanupGuestProxy(ctx context.Context, sandbox string) erro
 }
 
 func describeProxyNetMode(noNet bool, netSpecs []string) string {
-	if noNet || msb.HasNetProxySpec(netSpecs) {
+	if isProxyOnlyNetMode(noNet, netSpecs) {
 		return "proxy-only"
 	}
 	if len(netSpecs) == 0 {

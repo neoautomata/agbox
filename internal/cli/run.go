@@ -509,13 +509,14 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 		}
 	}
 
+	proxyOptIn := effectiveProxyOptIn(opts.NoNet, opts.NetSpecs, opts.ProxyOptIn)
 	meta.WorkspaceHub = workspaceHub
 	meta.RemoteBridge = remoteBridge
 	meta.NoRemote = opts.NoRemote || !remoteBridge
 	meta.ProxyBridge = proxyBridge
 	meta.NoProxy = opts.NoProxy || !proxyBridge
 	meta.ProxyPolicy = proxyPolicyPath
-	meta.ProxyOptIn = opts.ProxyOptIn
+	meta.ProxyOptIn = proxyBridge && proxyOptIn
 	meta.Shares = shareRecords
 	if err := config.SaveRunMeta(metaPath, meta); err != nil {
 		return fmt.Errorf("write run metadata: %w", err)
@@ -571,7 +572,7 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 		}
 	}
 	if proxyBridge {
-		if err := a.setupGuestProxy(runCtx, runSandbox, opts.ProxyOptIn); err != nil {
+		if err := a.setupGuestProxy(runCtx, runSandbox, proxyOptIn); err != nil {
 			return err
 		}
 		a.logf("Proxy active (%s). Attach reviewer in another terminal: agbox review --sandbox %s",

@@ -77,7 +77,7 @@ Modes:
         --proxy              Require the in-VM HTTP/HTTPS proxy (127.0.0.1:18080, default: enabled, fails closed)
         --no-proxy           Disable the in-VM HTTP/HTTPS proxy
         --proxy-policy PATH  Use PATH as the host proxy policy or unified policy file
-        --proxy-opt-in       Export AGBOX_PROXY_URL and CA trust without setting global HTTP_PROXY/HTTPS_PROXY
+        --proxy-opt-in       Export AGBOX_PROXY_URL without global HTTP_PROXY (default with direct network)
         --allow-root         Allow agbox to run as the root user
         --share PATH[:OPTS]  Share a host path with modifiers (ro,rw,mask,vcs,vcs-hooks,as=NAME)
         --share-hub          Require the /workspace FUSE hub to add shares live (default: enabled when masking is active)
@@ -137,7 +137,7 @@ func runUsageText() string {
   --proxy              Require the in-VM HTTP/HTTPS proxy (127.0.0.1:18080, default: enabled, fails closed)
   --no-proxy           Disable the in-VM HTTP/HTTPS proxy
   --proxy-policy PATH  Use PATH as the host proxy policy or unified policy file
-  --proxy-opt-in       Export AGBOX_PROXY_URL and CA trust without setting global HTTP_PROXY/HTTPS_PROXY
+  --proxy-opt-in       Export AGBOX_PROXY_URL without global HTTP_PROXY (default with direct network)
   --allow-root         Allow agbox to run as the root user
   --share PATH[:OPTS]  Share a host path with modifiers (ro,rw,mask,vcs,vcs-hooks,as=NAME)
   --share-hub          Require the /workspace FUSE hub to add shares live (default: enabled when masking is active)

@@ -760,7 +760,7 @@ Every decision needs a letter plus Enter. Bare Enter, EOF, or timeout defaults t
 
 ### HTTP/HTTPS proxy and unified review
 
-By default, `agbox run` enables the in-VM HTTP/HTTPS proxy (`127.0.0.1:18080`, ephemeral per-sandbox ECDSA CA). It fails closed by denying requests unless policy allows or `agbox review` approves them. Pass `--no-proxy` or set `AGBOX_PROXY=0` to disable it. Pass `--net proxy` for proxy-only egress, or `--proxy-opt-in` to export `AGBOX_PROXY_URL` and CA trust without setting global `HTTP_PROXY` or `HTTPS_PROXY` variables.
+By default, `agbox run` enables the in-VM HTTP/HTTPS proxy (`127.0.0.1:18080`, ephemeral per-sandbox ECDSA CA). It fails closed by denying requests unless policy allows or `agbox review` approves them. When direct network access is active (such as default `--net public`), `agbox` defaults to opt-in mode and exports `AGBOX_PROXY_URL` and CA trust without global `HTTP_PROXY` or `HTTPS_PROXY` variables. When the proxy is the sole network route (`--net proxy`, `--no-net --proxy`, or `--net none --proxy`), `agbox` exports global `HTTP_PROXY` and `HTTPS_PROXY` variables unless you pass `--proxy-opt-in`. Pass `--no-proxy` or set `AGBOX_PROXY=0` to disable the proxy.
 
 ```bash
 # Start a proxy-only sandbox
@@ -896,7 +896,7 @@ Place all options before the agent name and the paths.
 | `--proxy`                   | Requires the in-VM HTTP/HTTPS proxy (enabled by default, fails closed).                         |
 | `--no-proxy`                | Disables the in-VM HTTP/HTTPS proxy.                                                            |
 | `--proxy-policy PATH`       | Uses `PATH` as the host proxy policy or unified policy file.                                    |
-| `--proxy-opt-in`            | Exports `AGBOX_PROXY_URL` and CA trust without setting global `HTTP_PROXY` or `HTTPS_PROXY`.    |
+| `--proxy-opt-in`            | Keeps proxy opt-in without global `HTTP_PROXY` or `HTTPS_PROXY` (default with direct network).  |
 | `--share PATH[:OPTS]`       | Shares a host path. Modifiers: `ro`, `rw`, `mask`, `vcs`, `vcs-hooks`, `as=NAME`.               |
 | `--share-hub`               | Requires the `/workspace` FUSE hub for live shares (enabled by default when masking is active). |
 | `--no-share-hub`            | Disables the empty `/workspace` FUSE hub when you pass no paths.                                |
