@@ -476,6 +476,30 @@ func (a *appRuntime) runGuestRootScript(ctx context.Context, sandbox, label, she
 	return res, nil
 }
 
+// runCoalescedGuestRootSetup runs all guest root setup scripts in one msb exec
+// invocation. Each script runs in a subshell under set -eu so early exit 0 in
+// one script does not skip later scripts while any failure stops immediately.
+func (a *appRuntime) runCoalescedGuestRootSetup(ctx context.Context, sandbox string, scripts []string) error {
+	if len(scripts) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString("set -eu\n")
+	for _, s := range scripts {
+		if strings.TrimSpace(s) == "" {
+			continue
+		}
+		b.WriteString("(\n")
+		b.WriteString(s)
+		if !strings.HasSuffix(s, "\n") {
+			b.WriteByte('\n')
+		}
+		b.WriteString(")\n")
+	}
+	_, err := a.runGuestRootScript(ctx, sandbox, "configure guest environment in "+sandbox, "bash", b.String())
+	return err
+}
+
 func stopSandboxArgs(sandbox string, withTimeout bool) []string {
 	if withTimeout {
 		return []string{"stop", "-t", "10", sandbox}

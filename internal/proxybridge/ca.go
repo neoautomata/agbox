@@ -36,8 +36,15 @@ type EphemeralCA struct {
 	mu         sync.Mutex
 	cache      map[string]*cachedLeaf
 	order      []string
+	inFlight   map[string]*leafMintCall
 	tokens     float64
 	lastRefill time.Time
+}
+
+type leafMintCall struct {
+	done chan struct{}
+	cert *tls.Certificate
+	err  error
 }
 
 type cachedLeaf struct {
@@ -88,6 +95,7 @@ func NewEphemeralCA() (*EphemeralCA, error) {
 		caPEM:      caPEM,
 		leafKey:    leafKey,
 		cache:      make(map[string]*cachedLeaf, leafCertCacheMax),
+		inFlight:   make(map[string]*leafMintCall),
 		tokens:     leafMintBurst,
 		lastRefill: now,
 	}, nil
@@ -100,6 +108,20 @@ func (c *EphemeralCA) CertPEM() []byte {
 	return out
 }
 
+func (c *EphemeralCA) touchLRULocked(host string) {
+	for i, h := range c.order {
+		if h == host {
+			if i == len(c.order)-1 {
+				return
+			}
+			copy(c.order[i:], c.order[i+1:])
+			c.order[len(c.order)-1] = host
+			return
+		}
+	}
+	c.order = append(c.order, host)
+}
+
 // LeafCertForHost returns a cached or freshly minted leaf certificate for canonicalHost.
 func (c *EphemeralCA) LeafCertForHost(canonicalHost string) (*tls.Certificate, error) {
 	if canonicalHost == "" {
@@ -109,9 +131,15 @@ func (c *EphemeralCA) LeafCertForHost(canonicalHost string) (*tls.Certificate, e
 
 	c.mu.Lock()
 	if entry, ok := c.cache[canonicalHost]; ok && now.Add(leafCertRenewWindow).Before(entry.notAfter) {
+		c.touchLRULocked(canonicalHost)
 		cert := entry.cert
 		c.mu.Unlock()
 		return cert, nil
+	}
+	if call, ok := c.inFlight[canonicalHost]; ok {
+		c.mu.Unlock()
+		<-call.done
+		return call.cert, call.err
 	}
 	// Token-bucket rate limit leaf minting to prevent CPU DoS.
 	elapsed := now.Sub(c.lastRefill).Seconds()
@@ -127,11 +155,38 @@ func (c *EphemeralCA) LeafCertForHost(canonicalHost string) (*tls.Certificate, e
 		return nil, errors.New("certificate minting rate limit exceeded")
 	}
 	c.tokens -= 1.0
+	call := &leafMintCall{done: make(chan struct{})}
+	c.inFlight[canonicalHost] = call
 	c.mu.Unlock()
 
+	tlsCert, notAfter, err := c.mintLeafCert(canonicalHost, now)
+
+	c.mu.Lock()
+	delete(c.inFlight, canonicalHost)
+	if err == nil {
+		if _, existed := c.cache[canonicalHost]; !existed {
+			if len(c.order) >= leafCertCacheMax {
+				evict := c.order[0]
+				c.order = c.order[1:]
+				delete(c.cache, evict)
+			}
+			c.order = append(c.order, canonicalHost)
+		} else {
+			c.touchLRULocked(canonicalHost)
+		}
+		c.cache[canonicalHost] = &cachedLeaf{cert: tlsCert, notAfter: notAfter}
+	}
+	call.cert = tlsCert
+	call.err = err
+	close(call.done)
+	c.mu.Unlock()
+	return tlsCert, err
+}
+
+func (c *EphemeralCA) mintLeafCert(canonicalHost string, now time.Time) (*tls.Certificate, time.Time, error) {
 	serial, err := randomSerial()
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	notAfter := now.Add(leafCertValidity)
 	tmpl := &x509.Certificate{
@@ -154,25 +209,13 @@ func (c *EphemeralCA) LeafCertForHost(canonicalHost string) (*tls.Certificate, e
 
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.caCert, &c.leafKey.PublicKey, c.caKey)
 	if err != nil {
-		return nil, fmt.Errorf("sign leaf certificate for %q: %w", canonicalHost, err)
+		return nil, time.Time{}, fmt.Errorf("sign leaf certificate for %q: %w", canonicalHost, err)
 	}
 	tlsCert := &tls.Certificate{
 		Certificate: [][]byte{der, c.caCert.Raw},
 		PrivateKey:  c.leafKey,
 	}
-
-	c.mu.Lock()
-	if _, existed := c.cache[canonicalHost]; !existed {
-		if len(c.order) >= leafCertCacheMax {
-			evict := c.order[0]
-			c.order = c.order[1:]
-			delete(c.cache, evict)
-		}
-		c.order = append(c.order, canonicalHost)
-	}
-	c.cache[canonicalHost] = &cachedLeaf{cert: tlsCert, notAfter: notAfter}
-	c.mu.Unlock()
-	return tlsCert, nil
+	return tlsCert, notAfter, nil
 }
 
 func randomSerial() (*big.Int, error) {

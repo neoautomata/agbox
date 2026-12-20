@@ -240,6 +240,11 @@ func TestRenderAndInstallTemplateUnit(t *testing.T) {
 		"TimeoutStartSec=120",
 		"TimeoutStopSec=30",
 		"WatchdogSec=90s",
+		"CPUWeight=200",
+		"IOWeight=200",
+		"IOSchedulingClass=best-effort",
+		"IOSchedulingPriority=0",
+		"LimitNOFILE=65536",
 		"WantedBy=default.target",
 	} {
 		if !strings.Contains(unit, want) {

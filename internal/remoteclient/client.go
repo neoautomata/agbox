@@ -9,6 +9,7 @@
 package remoteclient
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -468,7 +469,11 @@ func Run(ctx context.Context, args []string, ro RunOptions) int {
 		return remoteproto.DenyExitCode
 	}
 
-	isStream, err := waitUntilReady(ctx, doneDir, streamDir, slotID)
+	waitStreamDir := ""
+	if parsed.Stream {
+		waitStreamDir = streamDir
+	}
+	isStream, err := waitUntilReady(ctx, doneDir, waitStreamDir, slotID)
 	if err != nil {
 		// Ignore best-effort slot unlink error during wait cancellation or failure.
 		_ = os.Remove(reqPath)
@@ -519,16 +524,20 @@ func waitUntilReady(ctx context.Context, doneDir, streamDir, slotID string) (boo
 				return false, nil
 			}
 		}
-		if sEntries, sErr := os.ReadDir(streamDir); sErr == nil {
-			for _, e := range sEntries {
-				if e.Name() == streamOutName {
-					return true, nil
+		if streamDir != "" {
+			if sEntries, sErr := os.ReadDir(streamDir); sErr == nil {
+				for _, e := range sEntries {
+					if e.Name() == streamOutName {
+						return true, nil
+					}
 				}
 			}
 		}
 		elapsed := time.Since(start)
 		var sleep time.Duration
 		switch {
+		case elapsed < 100*time.Millisecond:
+			sleep = 5 * time.Millisecond
 		case elapsed < time.Second:
 			sleep = 20 * time.Millisecond
 		case elapsed < 10*time.Second:
@@ -600,8 +609,9 @@ func runStreamLoop(ctx context.Context, streamDir, slotID string, pumpStdin bool
 		_ = inFile.Close()
 	}
 
+	outReader := bufio.NewReaderSize(outFile, 64*1024)
 	for {
-		ft, payload, err := remotebridge.ReadStreamFrame(outFile)
+		ft, payload, err := remotebridge.ReadStreamFrame(outReader)
 		if err != nil {
 			if ctx.Err() != nil {
 				return cancelExitCode(ctx)

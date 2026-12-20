@@ -262,7 +262,7 @@ func (a *appRuntime) addSandboxShare(ctx context.Context, opts shareOpts, runnin
 		return fmt.Errorf("save share metadata: %w", err)
 	}
 	if running {
-		a.dropGuestVFSCaches(ctx, opts.Sandbox)
+		a.dropGuestVFSDentries(ctx, opts.Sandbox)
 	}
 	a.logf("Added share /workspace/%s (%s, vcs=%s) -> %s on %s.",
 		newTarget.GuestName, accessMode, newTarget.VCSPolicy, newTarget.HostPath, opts.Sandbox)
@@ -502,5 +502,11 @@ func findShareRecordIndex(shares []config.ShareRecord, query string) (int, error
 func (a *appRuntime) dropGuestVFSCaches(ctx context.Context, sandbox string) {
 	if _, err := a.runGuestRootScript(ctx, sandbox, "flush guest VFS caches in "+sandbox, "sh", "sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true"); err != nil {
 		a.warnf("Could not flush guest VFS caches in %s: %v", sandbox, err)
+	}
+}
+
+func (a *appRuntime) dropGuestVFSDentries(ctx context.Context, sandbox string) {
+	if _, err := a.runGuestRootScript(ctx, sandbox, "flush guest VFS dentries in "+sandbox, "sh", "sync; echo 2 > /proc/sys/vm/drop_caches 2>/dev/null || true"); err != nil {
+		a.warnf("Could not flush guest VFS dentries in %s: %v", sandbox, err)
 	}
 }

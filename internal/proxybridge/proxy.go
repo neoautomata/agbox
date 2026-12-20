@@ -74,12 +74,12 @@ func (b *Bridge) handleProxyConn(conn net.Conn) {
 
 func readBoundedHTTPRequest(br *bufio.Reader, maxHeaderBytes int) (*http.Request, error) {
 	// Peek/read header block up to maxHeaderBytes to prevent header memory exhaustion.
-	lr := &io.LimitedReader{R: br, N: int64(maxHeaderBytes) + 1}
 	hdrBuf := bytes.NewBuffer(nil)
 	for {
-		line, err := readLineFrom(lr)
+		rem := maxHeaderBytes + 1 - hdrBuf.Len()
+		line, err := readLineBounded(br, rem)
 		if err != nil {
-			if errors.Is(err, io.EOF) && hdrBuf.Len() == 0 {
+			if errors.Is(err, io.EOF) && hdrBuf.Len() == 0 && len(line) == 0 {
 				return nil, io.EOF
 			}
 			return nil, err
@@ -126,16 +126,17 @@ func (c *chunkedBodyReader) Read(p []byte) (int, error) {
 	if errors.Is(err, io.EOF) && !c.trailersDone {
 		c.trailersDone = true
 		// Drain optional chunk trailers up to the terminating empty line.
-		lr := &io.LimitedReader{R: c.br, N: int64(proxyMaxHeaderBytes) + 1}
+		rem := proxyMaxHeaderBytes + 1
 		for {
-			line, lErr := readLineFrom(lr)
+			line, lErr := readLineBounded(c.br, rem)
 			if lErr != nil {
 				return n, lErr
 			}
+			rem -= len(line)
 			if bytes.Equal(line, []byte("\r\n")) || bytes.Equal(line, []byte("\n")) {
 				break
 			}
-			if lr.N <= 0 {
+			if rem <= 0 {
 				return n, errors.New("chunked trailers exceed limit")
 			}
 		}
@@ -143,20 +144,26 @@ func (c *chunkedBodyReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func readLineFrom(r io.Reader) ([]byte, error) {
+func readLineBounded(br *bufio.Reader, limit int) ([]byte, error) {
+	if limit <= 0 {
+		return nil, errors.New("header line exceeds limit")
+	}
 	var out []byte
-	var one [1]byte
 	for {
-		n, err := r.Read(one[:])
-		if n > 0 {
-			out = append(out, one[0])
-			if one[0] == '\n' {
-				return out, nil
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(out)+len(frag) > limit {
+				return nil, errors.New("header line exceeds limit")
 			}
+			out = append(out, frag...)
 		}
-		if err != nil {
-			return out, err
+		if err == nil {
+			return out, nil
 		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return out, err
 	}
 }
 
@@ -640,22 +647,7 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 		}
 	}
 
-	dialAddr := net.JoinHostPort(dialIP.String(), strconv.Itoa(port))
-	transport := &http.Transport{
-		Proxy: nil,
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", dialAddr)
-		},
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			ServerName: canonHost,
-			RootCAs:    b.opts.UpstreamRootCAs,
-		},
-		DisableCompression:    true,
-		ForceAttemptHTTP2:     false,
-		ResponseHeaderTimeout: time.Duration(p.Limits.RequestTimeoutSec) * time.Second,
-	}
-	defer transport.CloseIdleConnections()
+	transport := b.getUpstreamTransport(canonHost, dialIP, port, time.Duration(p.Limits.RequestTimeoutSec)*time.Second)
 
 	client := &http.Client{
 		Transport: transport,

@@ -31,7 +31,11 @@ const (
 	// maxHubControlBytes caps JSON control payloads over ws.sock at 64 KiB.
 	maxHubControlBytes = 64 * 1024
 
-	hubEntryTimeout = 100 * time.Millisecond
+	hubEntryTimeout    = 100 * time.Millisecond
+	hubSubtreeTimeout  = time.Second
+	hubNegativeTimeout = time.Second
+	fuseMaxWrite       = 1 << 20
+	fuseMaxBackground  = 64
 )
 
 // HubShareConfig describes one directory or single-file share in WorkspaceHub.
@@ -95,32 +99,33 @@ type fileShareNode struct {
 	slot *shareSlot
 }
 
-func (n *fileShareNode) openFileOPath() (int, syscall.Errno) {
+func (n *fileShareNode) openFileOPath() (int, syscall.Stat_t, syscall.Errno) {
+	var zero syscall.Stat_t
 	if n.slot == nil || n.slot.root == nil {
-		return -1, syscall.EIO
+		return -1, zero, syscall.EIO
 	}
 	if n.slot.isRevoked() {
-		return -1, syscall.ESTALE
+		return -1, zero, syscall.ESTALE
 	}
 	fd, err := n.slot.root.openat2(n.slot.fileName, unix.O_PATH|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return -1, fs.ToErrno(err)
+		return -1, zero, fs.ToErrno(err)
 	}
 	var st syscall.Stat_t
 	if err := syscall.Fstat(fd, &st); err != nil {
 		closeFD(fd)
-		return -1, fs.ToErrno(err)
+		return -1, zero, fs.ToErrno(err)
 	}
 	if (st.Mode & syscall.S_IFMT) != syscall.S_IFREG {
 		closeFD(fd)
-		return -1, syscall.EPERM
+		return -1, zero, syscall.EPERM
 	}
-	return fd, 0
+	return fd, st, 0
 }
 
 func (n *fileShareNode) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 	_ = ctx
-	fd, errno := n.openFileOPath()
+	fd, _, errno := n.openFileOPath()
 	if errno != 0 {
 		return errno
 	}
@@ -139,15 +144,11 @@ func (n *fileShareNode) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.
 			return fga.Getattr(ctx, out)
 		}
 	}
-	fd, errno := n.openFileOPath()
+	fd, st, errno := n.openFileOPath()
 	if errno != 0 {
 		return errno
 	}
-	defer closeFD(fd)
-	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
-		return fs.ToErrno(err)
-	}
+	closeFD(fd)
 	out.FromStat(&st)
 	out.Mode = n.slot.maskMode(out.Mode, false)
 	n.slot.idMap.applyAttr(&out.Attr)
@@ -165,7 +166,7 @@ func (n *fileShareNode) Statx(ctx context.Context, f fs.FileHandle, flags uint32
 			return errno
 		}
 	}
-	fd, errno := n.openFileOPath()
+	fd, _, errno := n.openFileOPath()
 	if errno != 0 {
 		return errno
 	}
@@ -204,7 +205,7 @@ func (n *fileShareNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, 
 	if regErrno != 0 {
 		return nil, 0, regErrno
 	}
-	return sf, 0, 0
+	return sf, fuse.FOPEN_KEEP_CACHE, 0
 }
 
 func (n *fileShareNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
@@ -228,16 +229,12 @@ func (n *fileShareNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.S
 			return fsa.Setattr(ctx, in, out)
 		}
 	}
-	fd, errno := n.openFileOPath()
+	fd, preSt, errno := n.openFileOPath()
 	if errno != 0 {
 		return errno
 	}
 	defer closeFD(fd)
 
-	var preSt syscall.Stat_t
-	if err := syscall.Fstat(fd, &preSt); err != nil {
-		return fs.ToErrno(err)
-	}
 	if !n.slot.isReadOnly() && preSt.Nlink != 1 {
 		return syscall.EPERM
 	}
@@ -260,7 +257,7 @@ func (n *fileShareNode) Getxattr(ctx context.Context, attr string, dest []byte) 
 	if isProtectedXattr(attr) {
 		return 0, unix.ENODATA
 	}
-	fd, errno := n.openFileOPath()
+	fd, _, errno := n.openFileOPath()
 	if errno != 0 {
 		return 0, errno
 	}
@@ -274,7 +271,7 @@ func (n *fileShareNode) Getxattr(ctx context.Context, attr string, dest []byte) 
 
 func (n *fileShareNode) Listxattr(ctx context.Context, dest []byte) (uint32, syscall.Errno) {
 	_ = ctx
-	fd, errno := n.openFileOPath()
+	fd, _, errno := n.openFileOPath()
 	if errno != 0 {
 		return 0, errno
 	}
@@ -299,15 +296,11 @@ func (n *fileShareNode) Setxattr(ctx context.Context, attr string, data []byte, 
 	if isProtectedXattr(attr) {
 		return syscall.EPERM
 	}
-	fd, errno := n.openFileOPath()
+	fd, st, errno := n.openFileOPath()
 	if errno != 0 {
 		return errno
 	}
 	defer closeFD(fd)
-	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
-		return fs.ToErrno(err)
-	}
 	if st.Nlink != 1 {
 		return syscall.EPERM
 	}
@@ -331,15 +324,11 @@ func (n *fileShareNode) Removexattr(ctx context.Context, attr string) syscall.Er
 	if isProtectedXattr(attr) {
 		return syscall.EPERM
 	}
-	fd, errno := n.openFileOPath()
+	fd, st, errno := n.openFileOPath()
 	if errno != 0 {
 		return errno
 	}
 	defer closeFD(fd)
-	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
-		return fs.ToErrno(err)
-	}
 	if st.Nlink != 1 {
 		return syscall.EPERM
 	}
@@ -578,9 +567,7 @@ func (h *WorkspaceHub) attachSlotInode(ctx context.Context, slot *shareSlot, ops
 		Ino:  computeStableIno(slot.slotID, slot.root.dev, uint64(st.Dev), st.Ino),
 	}
 	ch := h.NewPersistentInode(ctx, ops, stable)
-	slot.inodeMu.Lock()
-	slot.inode = ch
-	slot.inodeMu.Unlock()
+	slot.inode.Store(ch)
 	h.AddChild(slot.guestName, ch, true)
 	return ch
 }
@@ -615,10 +602,7 @@ func (h *WorkspaceHub) OnAdd(ctx context.Context) {
 	h.mu.Lock()
 	h.mounted.Store(true)
 	for name, slot := range h.slots {
-		slot.inodeMu.RLock()
-		already := slot.inode != nil
-		slot.inodeMu.RUnlock()
-		if already {
+		if slot.inode.Load() != nil {
 			continue
 		}
 		var st syscall.Stat_t
@@ -817,9 +801,7 @@ func (h *WorkspaceHub) invalidateSlotKernelCache(slot *shareSlot) {
 		// Kernel entry invalidation is best-effort during policy updates.
 		_ = h.NotifyEntry(slot.guestName)
 	}
-	slot.inodeMu.RLock()
-	ch := slot.inode
-	slot.inodeMu.RUnlock()
+	ch := slot.inode.Load()
 	if ch == nil {
 		return
 	}
@@ -895,9 +877,7 @@ func (h *WorkspaceHub) removeShare(name string, force bool) error {
 		return openWritableHandlesError(name, openW)
 	}
 	delete(h.slots, name)
-	slot.inodeMu.RLock()
-	ch := slot.inode
-	slot.inodeMu.RUnlock()
+	ch := slot.inode.Load()
 	mounted := h.mounted.Load()
 	revocations := slot.detachAll(syscall.ESTALE)
 	slot.unlockRename()
@@ -979,14 +959,7 @@ func (h *WorkspaceHub) Lookup(ctx context.Context, name string, out *fuse.EntryO
 			return nil, syscall.EPERM
 		}
 	} else {
-		fd, err := slot.root.openat2(".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
-		if err != nil {
-			out.SetEntryTimeout(0)
-			return nil, fs.ToErrno(err)
-		}
-		err = statAtNoFollow(fd, "", &st, &btime)
-		closeFD(fd)
-		if err != nil {
+		if err := slot.root.statRoot(&st, &btime); err != nil {
 			out.SetEntryTimeout(0)
 			return nil, fs.ToErrno(err)
 		}
@@ -998,9 +971,7 @@ func (h *WorkspaceHub) Lookup(ctx context.Context, name string, out *fuse.EntryO
 	out.SetEntryTimeout(hubEntryTimeout)
 	out.SetAttrTimeout(hubEntryTimeout)
 
-	slot.inodeMu.RLock()
-	ch := slot.inode
-	slot.inodeMu.RUnlock()
+	ch := slot.inode.Load()
 	if ch != nil {
 		h.mu.RLock()
 		cur, stillOK := h.slots[name]
@@ -1021,9 +992,7 @@ func (h *WorkspaceHub) Lookup(ctx context.Context, name string, out *fuse.EntryO
 		out.SetAttrTimeout(0)
 		return nil, syscall.ENOENT
 	}
-	slot.inodeMu.RLock()
-	ch = slot.inode
-	slot.inodeMu.RUnlock()
+	ch = slot.inode.Load()
 	if ch != nil {
 		return ch, 0
 	}
@@ -1058,11 +1027,9 @@ func (h *WorkspaceHub) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno
 			mode = uint32(syscall.S_IFREG)
 		}
 		var ino uint64
-		slot.inodeMu.RLock()
-		if slot.inode != nil {
-			ino = slot.inode.StableAttr().Ino
+		if ch := slot.inode.Load(); ch != nil {
+			ino = ch.StableAttr().Ino
 		}
-		slot.inodeMu.RUnlock()
 		if ino == 0 {
 			rootDev := uint64(0)
 			if slot.root != nil {
@@ -1163,15 +1130,19 @@ func mountWorkspaceHubWithOptions(mntDir, sockPath string, initial []HubShareCon
 		}
 	}
 
-	ttl := hubEntryTimeout
+	subtreeTTL := hubSubtreeTimeout
+	negTTL := hubNegativeTimeout
 	fuseOpts := &fs.Options{
-		AttrTimeout:  &ttl,
-		EntryTimeout: &ttl,
+		AttrTimeout:     &subtreeTTL,
+		EntryTimeout:    &subtreeTTL,
+		NegativeTimeout: &negTTL,
 		MountOptions: fuse.MountOptions{
-			FsName:      "agbox-workspace-hub",
-			Name:        "agboxhub",
-			Options:     []string{"nosuid", "nodev"},
-			DirectMount: hub.euid == 0,
+			FsName:        "agbox-workspace-hub",
+			Name:          "agboxhub",
+			Options:       []string{"nosuid", "nodev"},
+			DirectMount:   hub.euid == 0,
+			MaxWrite:      fuseMaxWrite,
+			MaxBackground: fuseMaxBackground,
 		},
 	}
 

@@ -23,11 +23,14 @@ const (
 	// MuxStreamWindowBytes is the per-stream credit-based flow-control window.
 	MuxStreamWindowBytes = 256 * 1024
 
+	// muxWindowBatchBytes batches WINDOW credit frames to avoid sending a frame per small Read.
+	muxWindowBatchBytes = MuxStreamWindowBytes / 4
+
 	// MuxGlobalMemoryCap bounds total buffered bytes across all proxy streams in one sandbox.
 	MuxGlobalMemoryCap = 32 * 1024 * 1024
 
 	// MuxKeepaliveInterval emits a 9-byte keepalive frame on idle mux/rx reads so virtiofs never hangs.
-	MuxKeepaliveInterval = 250 * time.Millisecond
+	MuxKeepaliveInterval = time.Second
 )
 
 // Binary mux frame types.
@@ -175,10 +178,12 @@ func (s *MuxSession) FeedTx(data []byte) error {
 		return net.ErrClosed
 	}
 	s.txParseBuf = append(s.txParseBuf, data...)
-	for !s.closed && len(s.txParseBuf) >= MuxHeaderBytes {
-		streamID := binary.BigEndian.Uint32(s.txParseBuf[0:4])
-		frameType := s.txParseBuf[4]
-		payloadLen := binary.BigEndian.Uint32(s.txParseBuf[5:9])
+	off := 0
+	for !s.closed && len(s.txParseBuf)-off >= MuxHeaderBytes {
+		hdr := s.txParseBuf[off : off+MuxHeaderBytes]
+		streamID := binary.BigEndian.Uint32(hdr[0:4])
+		frameType := hdr[4]
+		payloadLen := binary.BigEndian.Uint32(hdr[5:9])
 		if payloadLen > MuxMaxFramePayload {
 			s.txParseBuf = nil
 			s.mu.Unlock()
@@ -186,17 +191,15 @@ func (s *MuxSession) FeedTx(data []byte) error {
 			return fmt.Errorf("mux frame payload %d exceeds limit %d", payloadLen, MuxMaxFramePayload)
 		}
 		total := MuxHeaderBytes + int(payloadLen)
-		if len(s.txParseBuf) < total {
+		if len(s.txParseBuf)-off < total {
 			break
 		}
 		var payload []byte
 		if payloadLen > 0 {
 			payload = make([]byte, payloadLen)
-			copy(payload, s.txParseBuf[MuxHeaderBytes:total])
+			copy(payload, s.txParseBuf[off+MuxHeaderBytes:off+total])
 		}
-		// Compact parser buffer.
-		rem := copy(s.txParseBuf, s.txParseBuf[total:])
-		s.txParseBuf = s.txParseBuf[:rem]
+		off += total
 
 		if err := s.dispatchFrameLocked(streamID, frameType, payload); err != nil {
 			s.txParseBuf = nil
@@ -208,6 +211,14 @@ func (s *MuxSession) FeedTx(data []byte) error {
 			s.txParseBuf = nil
 			s.mu.Unlock()
 			return net.ErrClosed
+		}
+	}
+	if off > 0 {
+		if off == len(s.txParseBuf) {
+			s.txParseBuf = s.txParseBuf[:0]
+		} else {
+			rem := copy(s.txParseBuf, s.txParseBuf[off:])
+			s.txParseBuf = s.txParseBuf[:rem]
 		}
 	}
 	s.mu.Unlock()
@@ -312,8 +323,9 @@ func (s *MuxSession) enqueueFrameLocked(streamID uint32, frameType uint8, payloa
 	return nil
 }
 
-// ReadRx fills dst with queued outbound frames. If no data arrives within waitDur,
-// it emits a 9-byte KEEPALIVE frame so blocking FUSE reads never hang unmount.
+// ReadRx fills dst with queued outbound frames. If waitDur > 0 and no data arrives
+// within waitDur, it emits a 9-byte KEEPALIVE frame so blocking FUSE reads never hang unmount.
+// If waitDur < 0, it blocks until data arrives or the session closes without emitting keepalives.
 // It returns (0, io.EOF) only when the session is closed.
 func (s *MuxSession) ReadRx(dst []byte, waitDur time.Duration) (int, error) {
 	if len(dst) == 0 {
@@ -322,7 +334,11 @@ func (s *MuxSession) ReadRx(dst []byte, waitDur time.Duration) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if len(s.rxQueue) == 0 && !s.closed && waitDur > 0 {
+	if waitDur < 0 {
+		for len(s.rxQueue) == 0 && !s.closed {
+			s.rxCond.Wait()
+		}
+	} else if len(s.rxQueue) == 0 && !s.closed && waitDur > 0 {
 		timer := time.AfterFunc(waitDur, func() {
 			s.mu.Lock()
 			s.rxCond.Broadcast()
@@ -356,7 +372,11 @@ func (s *MuxSession) ReadRx(dst []byte, waitDur time.Duration) (int, error) {
 			s.rxQueue[0] = head[n:]
 			break
 		}
+		s.rxQueue[0] = nil
 		s.rxQueue = s.rxQueue[1:]
+	}
+	if len(s.rxQueue) == 0 {
+		s.rxQueue = s.rxQueue[:0]
 	}
 	return written, nil
 }
@@ -376,6 +396,8 @@ type MuxStream struct {
 	readCond   *sync.Cond
 	writeCond  *sync.Cond
 	readBuf    []byte
+	readOff    int
+	pendingWin uint32
 	peerEOF    bool
 	localClose bool
 	reset      bool
@@ -404,12 +426,17 @@ func (st *MuxStream) pushReadData(data []byte) error {
 	if st.localClose || st.reset {
 		return net.ErrClosed
 	}
-	if len(st.readBuf)+len(data) > MuxStreamWindowBytes*2 {
+	unread := len(st.readBuf) - st.readOff
+	if unread+len(data) > MuxStreamWindowBytes*2 {
 		return errors.New("stream receive window overflow")
 	}
 	if st.sess.globalBytes.Add(int64(len(data))) > MuxGlobalMemoryCap {
 		st.sess.globalBytes.Add(-int64(len(data)))
 		return errors.New("proxy global memory ceiling exceeded")
+	}
+	if st.readOff > 0 && unread == 0 {
+		st.readBuf = st.readBuf[:0]
+		st.readOff = 0
 	}
 	st.readBuf = append(st.readBuf, data...)
 	st.readCond.Signal()
@@ -437,10 +464,11 @@ func (st *MuxStream) closeLocalNoRelease(isReset bool) bool {
 	if isReset {
 		st.reset = true
 	}
-	if len(st.readBuf) > 0 {
-		st.sess.globalBytes.Add(-int64(len(st.readBuf)))
-		st.readBuf = nil
+	if unread := len(st.readBuf) - st.readOff; unread > 0 {
+		st.sess.globalBytes.Add(-int64(unread))
 	}
+	st.readBuf = nil
+	st.readOff = 0
 	st.readCond.Broadcast()
 	st.writeCond.Broadcast()
 	st.mu.Unlock()
@@ -456,7 +484,7 @@ func (st *MuxStream) closeLocal(isReset bool) {
 // Read implements net.Conn.Read.
 func (st *MuxStream) Read(p []byte) (int, error) {
 	st.mu.Lock()
-	for len(st.readBuf) == 0 && !st.peerEOF && !st.localClose && !st.reset {
+	for len(st.readBuf)-st.readOff == 0 && !st.peerEOF && !st.localClose && !st.reset {
 		if !st.readDL.IsZero() {
 			rem := time.Until(st.readDL)
 			if rem <= 0 {
@@ -474,7 +502,7 @@ func (st *MuxStream) Read(p []byte) (int, error) {
 			st.readCond.Wait()
 		}
 	}
-	if len(st.readBuf) == 0 {
+	if len(st.readBuf)-st.readOff == 0 {
 		reset := st.reset
 		st.mu.Unlock()
 		if reset {
@@ -482,16 +510,31 @@ func (st *MuxStream) Read(p []byte) (int, error) {
 		}
 		return 0, io.EOF
 	}
-	n := copy(p, st.readBuf)
-	rem := copy(st.readBuf, st.readBuf[n:])
-	st.readBuf = st.readBuf[:rem]
+	n := copy(p, st.readBuf[st.readOff:])
+	st.readOff += n
+	if st.readOff == len(st.readBuf) {
+		st.readBuf = st.readBuf[:0]
+		st.readOff = 0
+	} else if st.readOff >= cap(st.readBuf)/2 {
+		rem := copy(st.readBuf, st.readBuf[st.readOff:])
+		st.readBuf = st.readBuf[:rem]
+		st.readOff = 0
+	}
 	st.sess.globalBytes.Add(-int64(n))
+	st.pendingWin += uint32(n)
+	var winCredit uint32
+	if st.pendingWin >= muxWindowBatchBytes && !st.peerEOF {
+		winCredit = st.pendingWin
+		st.pendingWin = 0
+	}
 	st.mu.Unlock()
 
-	var win [4]byte
-	binary.BigEndian.PutUint32(win[:], uint32(n))
-	// Ignore window update error when the session is already closed.
-	_ = st.sess.enqueueFrame(st.id, MuxFrameWindow, win[:])
+	if winCredit > 0 {
+		var win [4]byte
+		binary.BigEndian.PutUint32(win[:], winCredit)
+		// Ignore window update error when the session is already closed.
+		_ = st.sess.enqueueFrame(st.id, MuxFrameWindow, win[:])
+	}
 	return n, nil
 }
 

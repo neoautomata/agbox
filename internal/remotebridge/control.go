@@ -496,6 +496,7 @@ func StartSubprocess(exePath, mntDir, sockPath, pidFile string, dieWithParent bo
 	}
 
 	deadline := time.Now().Add(daemonStartTimeout)
+	pollInterval := 5 * time.Millisecond
 	for time.Now().Before(deadline) {
 		select {
 		case res := <-exitCh:
@@ -516,7 +517,10 @@ func StartSubprocess(exePath, mntDir, sockPath, pidFile string, dieWithParent bo
 				return pid, nil
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(pollInterval)
+		if pollInterval < 25*time.Millisecond {
+			pollInterval = min(pollInterval*2, 25*time.Millisecond)
+		}
 	}
 
 	cleanupFailedStart(false)

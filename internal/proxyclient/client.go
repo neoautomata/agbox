@@ -78,11 +78,11 @@ func Run(listenAddr, bridgeDir string) error {
 
 	errCh := make(chan error, 3)
 
-	// Pump outbound mux frames to FUSE mux/tx.
+	// Pump outbound mux frames to FUSE mux/tx without idle keepalives.
 	go func() {
 		buf := make([]byte, 64*1024)
 		for {
-			n, rErr := sess.ReadRx(buf, proxybridge.MuxKeepaliveInterval)
+			n, rErr := sess.ReadRx(buf, -1)
 			if n > 0 {
 				if _, wErr := txFile.Write(buf[:n]); wErr != nil {
 					errCh <- fmt.Errorf("write mux/tx: %w", wErr)
@@ -174,15 +174,17 @@ func forwardTCPToMuxWithDeadline(conn net.Conn, sess *proxybridge.MuxSession, te
 	s2cDone := make(chan struct{})
 	go func() {
 		defer close(c2sDone)
+		buf := make([]byte, 64*1024)
 		// Ignore copy error because peer shutdown or reset ends the stream.
-		_, _ = io.Copy(st, conn)
+		_, _ = io.CopyBuffer(st, conn, buf)
 		// Ignore CloseWrite error because the mux stream may already be closed.
 		_ = st.CloseWrite()
 	}()
 	go func() {
 		defer close(s2cDone)
+		buf := make([]byte, 64*1024)
 		// Ignore copy error because peer shutdown or reset ends the stream.
-		_, _ = io.Copy(conn, st)
+		_, _ = io.CopyBuffer(conn, st, buf)
 		if tc, ok := conn.(*net.TCPConn); ok {
 			// Ignore CloseWrite error because the TCP peer may already be closed.
 			_ = tc.CloseWrite()

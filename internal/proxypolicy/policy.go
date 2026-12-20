@@ -1285,12 +1285,19 @@ type Reloader struct {
 	euid    int
 	sleepFn func(time.Duration)
 
-	policy   *Policy
-	hash     [32]byte
-	hasHash  bool
-	denyAll  bool
-	lastErr  error
-	warnings []string
+	policy    *Policy
+	hash      [32]byte
+	hasHash   bool
+	hasStat   bool
+	lastDev   uint64
+	lastIno   uint64
+	lastSize  int64
+	lastMtime time.Time
+	lastCtime time.Time
+	lastMode  os.FileMode
+	denyAll   bool
+	lastErr   error
+	warnings  []string
 }
 
 // NewReloader loads path (when non-empty) or uses DefaultPolicy when path is empty.
@@ -1320,7 +1327,59 @@ func newReloaderWith(path string, euid int, sleepFn func(time.Duration)) (*Reloa
 	r.hash = hash
 	r.hasHash = true
 	r.warnings = warnings
+	r.recordStatLocked()
 	return r, warnings, nil
+}
+
+func (r *Reloader) recordStatLocked() {
+	info, err := os.Lstat(r.path)
+	if err != nil {
+		r.hasStat = false
+		return
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		r.hasStat = false
+		return
+	}
+	r.lastDev = uint64(st.Dev)
+	r.lastIno = st.Ino
+	r.lastSize = info.Size()
+	r.lastMtime = info.ModTime()
+	r.lastCtime = time.Unix(st.Ctim.Sec, st.Ctim.Nsec)
+	r.lastMode = info.Mode()
+	r.hasStat = true
+}
+
+func (r *Reloader) statUnchangedLocked() (bool, error) {
+	info, err := os.Lstat(r.path)
+	if err != nil {
+		return false, err
+	}
+	if !r.hasStat || r.denyAll || !r.hasHash {
+		return false, nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false, nil
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != r.euid || info.Mode().Perm()&0o077 != 0 {
+		return false, nil
+	}
+	ctime := time.Unix(st.Ctim.Sec, st.Ctim.Nsec)
+	if uint64(st.Dev) != r.lastDev ||
+		st.Ino != r.lastIno ||
+		info.Size() != r.lastSize ||
+		!info.ModTime().Equal(r.lastMtime) ||
+		!ctime.Equal(r.lastCtime) ||
+		info.Mode() != r.lastMode {
+		return false, nil
+	}
+	// Avoid coarse-clock mtime aliasing if the file changed within the last 50ms.
+	if time.Since(ctime) < 50*time.Millisecond {
+		return false, nil
+	}
+	return true, nil
 }
 
 // ReloadResult describes the outcome of checking the policy file for updates.
@@ -1341,12 +1400,21 @@ func (r *Reloader) CheckReload() ReloadResult {
 	if r.path == "" {
 		return ReloadResult{RuleCount: len(r.policy.Rules)}
 	}
+	if unchanged, statErr := r.statUnchangedLocked(); statErr != nil {
+		return r.enterDenyAllLocked(statErr)
+	} else if unchanged {
+		return ReloadResult{
+			RuleCount: len(r.policy.Rules),
+			HashHex:   fmt.Sprintf("%x", r.hash[:6]),
+		}
+	}
 	raw, err := readCheckedPolicyFile(r.path, r.euid)
 	if err != nil {
 		return r.enterDenyAllLocked(err)
 	}
 	h := sha256.Sum256(raw)
 	if r.hasHash && !r.denyAll && bytes.Equal(h[:], r.hash[:]) {
+		r.recordStatLocked()
 		return ReloadResult{
 			RuleCount: len(r.policy.Rules),
 			HashHex:   fmt.Sprintf("%x", h[:6]),
@@ -1373,6 +1441,7 @@ func (r *Reloader) CheckReload() ReloadResult {
 	r.denyAll = false
 	r.lastErr = nil
 	r.warnings = warnings
+	r.recordStatLocked()
 	return ReloadResult{
 		Changed:   changed,
 		DenyAll:   false,

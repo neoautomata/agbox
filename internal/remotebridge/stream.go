@@ -200,7 +200,11 @@ func (ss *slotStream) readOut(dest []byte) (int, error) {
 			ss.outQueue[0] = head[n:]
 			break
 		}
+		ss.outQueue[0] = nil
 		ss.outQueue = ss.outQueue[1:]
+	}
+	if len(ss.outQueue) == 0 {
+		ss.outQueue = ss.outQueue[:0]
 	}
 	if written > 0 {
 		ss.cond.Broadcast()

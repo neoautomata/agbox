@@ -116,9 +116,22 @@ func buildHiddenSet(entries []string) map[string]struct{} {
 	return set
 }
 
+func hasUpperASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
 func isHiddenEntry(name string, hidden map[string]struct{}) bool {
 	if name == "" {
 		return false
+	}
+	if !hasUpperASCII(name) {
+		_, blocked := hidden[name]
+		return blocked
 	}
 	_, blocked := hidden[strings.ToLower(name)]
 	return blocked
@@ -132,6 +145,17 @@ func isInvalidComponent(name string) bool {
 // isTopLevelVCSAdminDir reports whether name is a VCS metadata directory or
 // pointer file name protected against creation, deletion, or rename under VCSAllow.
 func isTopLevelVCSAdminDir(name string) bool {
+	if name == "" || (name[0] != '.' && name[0] != '_') {
+		return false
+	}
+	if !hasUpperASCII(name) {
+		switch name {
+		case ".git", ".jj", ".hg", ".svn", "_darcs", ".pijul", ".fossil-settings", "_fossil_", ".bzr", ".sl":
+			return true
+		default:
+			return false
+		}
+	}
 	switch strings.ToLower(name) {
 	case ".git", ".jj", ".hg", ".svn", "_darcs", ".pijul", ".fossil-settings", "_fossil_", ".bzr", ".sl":
 		return true
@@ -164,10 +188,39 @@ func isProtectedVCSFileRel(relPath string) bool {
 	return isProtectedVCSHookRelPath(relPath) || isTopLevelVCSAdminFileRel(relPath)
 }
 
+// hasVCSDirSegment reports whether relPath contains a VCS metadata directory
+// segment without allocating.
+func hasVCSDirSegment(relPath string) bool {
+	for s := relPath; len(s) > 0; {
+		var seg string
+		if idx := strings.IndexByte(s, '/'); idx >= 0 {
+			seg = s[:idx]
+			s = s[idx+1:]
+		} else {
+			seg = s
+			s = ""
+		}
+		if len(seg) < 3 || (seg[0] != '.' && seg[0] != '_') {
+			continue
+		}
+		if strings.EqualFold(seg, ".git") ||
+			strings.EqualFold(seg, ".jj") ||
+			strings.EqualFold(seg, ".svn") ||
+			strings.EqualFold(seg, ".pijul") ||
+			strings.EqualFold(seg, "_darcs") ||
+			strings.EqualFold(seg, ".hg") ||
+			strings.EqualFold(seg, ".sl") ||
+			strings.EqualFold(seg, ".bzr") {
+			return true
+		}
+	}
+	return false
+}
+
 // isProtectedVCSHookRelPath reports whether relPath targets a VCS hook or
 // executable VCS config file protected under VCSAllow.
 func isProtectedVCSHookRelPath(relPath string) bool {
-	if relPath == "" || relPath == "." {
+	if relPath == "" || relPath == "." || !hasVCSDirSegment(relPath) {
 		return false
 	}
 	var segs []string
@@ -270,7 +323,15 @@ func isVCSAdminPath(relPath string, hidden map[string]struct{}) bool {
 	if len(hidden) == 0 {
 		hidden = buildHiddenSet(nil)
 	}
-	for _, part := range strings.Split(relPath, "/") {
+	for s := relPath; len(s) > 0; {
+		var part string
+		if idx := strings.IndexByte(s, '/'); idx >= 0 {
+			part = s[:idx]
+			s = s[idx+1:]
+		} else {
+			part = s
+			s = ""
+		}
 		if part == "" || part == "." {
 			continue
 		}
@@ -552,8 +613,7 @@ type shareSlot struct {
 	files   map[*safeFile]struct{}
 	dirs    map[*filteredDir]struct{}
 
-	inodeMu sync.RWMutex
-	inode   *fs.Inode
+	inode atomic.Pointer[fs.Inode]
 }
 
 func newShareSlotWithIDMap(slotID uint64, guestName, hostPath string, isFile bool, fileName string, pr *pinnedRoot, hidden map[string]struct{}, readOnly bool, policy config.VCSPolicy, idMap guestIDMap) *shareSlot {
@@ -1233,9 +1293,7 @@ func (n *filteredNode) checkWritableChild(name string, disallowTopVCSAdmin bool)
 func (n *filteredNode) relPath() string {
 	var rootInode *fs.Inode
 	if n.slot != nil {
-		n.slot.inodeMu.RLock()
-		rootInode = n.slot.inode
-		n.slot.inodeMu.RUnlock()
+		rootInode = n.slot.inode.Load()
 	}
 	if rootInode == nil || rootInode.Root() != n.Root() {
 		if n.rootNode != nil {
@@ -1265,7 +1323,15 @@ func (n *filteredNode) validatedRelPath() (string, syscall.Errno) {
 		return "", syscall.ENOENT
 	}
 	hideVCS := n.vcsPolicy() == config.VCSMask
-	for _, part := range strings.Split(rel, "/") {
+	for s := rel; len(s) > 0; {
+		var part string
+		if idx := strings.IndexByte(s, '/'); idx >= 0 {
+			part = s[:idx]
+			s = s[idx+1:]
+		} else {
+			part = s
+			s = ""
+		}
 		if part == "" {
 			continue
 		}
@@ -1891,7 +1957,7 @@ func (n *filteredNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, u
 	if regErrno != 0 {
 		return nil, 0, regErrno
 	}
-	return sf, 0, 0
+	return sf, fuse.FOPEN_KEEP_CACHE, 0
 }
 
 func (n *filteredNode) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
@@ -1990,7 +2056,7 @@ func (n *filteredNode) Create(ctx context.Context, name string, flags uint32, mo
 	out.FromStat(&st)
 	n.applyAttrMask(&out.Attr, childRel)
 	ch := n.newChildInode(ctx, &st, &btime)
-	return ch, sf, 0, 0
+	return ch, sf, fuse.FOPEN_KEEP_CACHE, 0
 }
 
 func (n *filteredNode) Tmpfile(ctx context.Context, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
@@ -2497,14 +2563,7 @@ func (n *filteredNode) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.A
 func (n *filteredNode) Statx(ctx context.Context, f fs.FileHandle, flags uint32, mask uint32, out *fuse.StatxOut) syscall.Errno {
 	if f != nil {
 		if fga, ok := f.(fs.FileStatxer); ok {
-			errno := fga.Statx(ctx, flags, mask, out)
-			if errno == 0 {
-				if n.slot != nil {
-					out.Mode = uint16(n.slot.maskMode(uint32(out.Mode), n.isHookProtectedForMode(n.relPath(), uint32(out.Mode))))
-				}
-				n.activeIDMap().applyStatx(out)
-			}
-			return errno
+			return fga.Statx(ctx, flags, mask, out)
 		}
 	}
 	fd, rel, errno := n.openNodeOPath()
@@ -2545,9 +2604,9 @@ func (n *filteredNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.Se
 		return errno
 	}
 
-	fd, _, errno := n.openNodeOPath()
-	if errno != 0 {
-		return errno
+	fd, err := n.root.openat2(rel, unix.O_PATH|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return fs.ToErrno(err)
 	}
 	defer closeFD(fd)
 
@@ -2649,15 +2708,16 @@ func (n *filteredNode) Setxattr(ctx context.Context, attr string, data []byte, f
 	n.slot.rlockRename()
 	defer n.slot.runlockRename()
 
-	if _, mutErr := n.checkMutationOnSelf(); mutErr != 0 {
+	rel, mutErr := n.checkMutationOnSelf()
+	if mutErr != 0 {
 		return mutErr
 	}
 	if isProtectedXattr(attr) {
 		return syscall.EPERM
 	}
-	fd, rel, errno := n.openNodeOPath()
-	if errno != 0 {
-		return errno
+	fd, err := n.root.openat2(rel, unix.O_PATH|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return fs.ToErrno(err)
 	}
 	defer closeFD(fd)
 
@@ -2672,7 +2732,7 @@ func (n *filteredNode) Setxattr(ctx context.Context, attr string, data []byte, f
 	if n.isHookProtectedForMode(rel, st.Mode) {
 		return syscall.EPERM
 	}
-	err := unix.Setxattr(fmt.Sprintf("/proc/self/fd/%d", fd), attr, data, int(flags))
+	err = unix.Setxattr(fmt.Sprintf("/proc/self/fd/%d", fd), attr, data, int(flags))
 	return fs.ToErrno(err)
 }
 
@@ -2681,15 +2741,16 @@ func (n *filteredNode) Removexattr(ctx context.Context, attr string) syscall.Err
 	n.slot.rlockRename()
 	defer n.slot.runlockRename()
 
-	if _, mutErr := n.checkMutationOnSelf(); mutErr != 0 {
+	rel, mutErr := n.checkMutationOnSelf()
+	if mutErr != 0 {
 		return mutErr
 	}
 	if isProtectedXattr(attr) {
 		return syscall.EPERM
 	}
-	fd, rel, errno := n.openNodeOPath()
-	if errno != 0 {
-		return errno
+	fd, err := n.root.openat2(rel, unix.O_PATH|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return fs.ToErrno(err)
 	}
 	defer closeFD(fd)
 
@@ -2704,7 +2765,7 @@ func (n *filteredNode) Removexattr(ctx context.Context, attr string) syscall.Err
 	if n.isHookProtectedForMode(rel, st.Mode) {
 		return syscall.EPERM
 	}
-	err := unix.Removexattr(fmt.Sprintf("/proc/self/fd/%d", fd), attr)
+	err = unix.Removexattr(fmt.Sprintf("/proc/self/fd/%d", fd), attr)
 	return fs.ToErrno(err)
 }
 
@@ -2841,17 +2902,23 @@ func (n *filteredNode) OpendirHandle(ctx context.Context, _ uint32) (fs.FileHand
 	if errno != 0 {
 		return nil, 0, errno
 	}
-	dirFD, errno := n.openDirFD()
-	if errno != 0 {
-		return nil, 0, errno
+	dirFD, err := n.root.openat2(rel, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, 0, fs.ToErrno(err)
 	}
 	var dirSt syscall.Stat_t
 	if err := syscall.Fstat(dirFD, &dirSt); err != nil {
 		closeFD(dirFD)
 		return nil, 0, fs.ToErrno(err)
 	}
+	lookupFD, dupErr := unix.FcntlInt(uintptr(dirFD), unix.F_DUPFD_CLOEXEC, 0)
+	if dupErr != nil {
+		closeFD(dirFD)
+		return nil, 0, fs.ToErrno(dupErr)
+	}
 	ds, errno := fs.NewLoopbackDirStreamFd(dirFD)
 	if errno != 0 {
+		closeFD(lookupFD)
 		closeFD(dirFD)
 		return nil, 0, errno
 	}
@@ -2863,8 +2930,9 @@ func (n *filteredNode) OpendirHandle(ctx context.Context, _ uint32) (fs.FileHand
 		hidden = n.hidden
 	}
 	isVCS := isVCSAdminPath(rel, hidden)
-	fd, regErrno := newRegisteredFilteredDir(ds, rd, n.slot, uint64(dirSt.Dev), dirSt.Ino, isVCS, n.activeHiddenMap())
+	fd, regErrno := newRegisteredFilteredDir(n, lookupFD, ds, rd, n.slot, uint64(dirSt.Dev), dirSt.Ino, isVCS, n.activeHiddenMap())
 	if regErrno != 0 {
+		closeFD(lookupFD)
 		if r, ok := ds.(fs.FileReleasedirer); ok {
 			r.Releasedir(ctx, 0)
 		}
@@ -2873,8 +2941,12 @@ func (n *filteredNode) OpendirHandle(ctx context.Context, _ uint32) (fs.FileHand
 	return fd, 0, 0
 }
 
+var _ fs.FileLookuper = (*filteredDir)(nil)
+
 type filteredDir struct {
 	mu         sync.Mutex
+	node       *filteredNode
+	lookupFD   int
 	slot       *shareSlot
 	dev        uint64
 	ino        uint64
@@ -2885,14 +2957,16 @@ type filteredDir struct {
 	revokedErr syscall.Errno
 }
 
-func newRegisteredFilteredDir(raw fs.FileHandle, inner fs.FileReaddirenter, slot *shareSlot, dev, ino uint64, isVCS bool, hidden map[string]struct{}) (*filteredDir, syscall.Errno) {
+func newRegisteredFilteredDir(node *filteredNode, lookupFD int, raw fs.FileHandle, inner fs.FileReaddirenter, slot *shareSlot, dev, ino uint64, isVCS bool, hidden map[string]struct{}) (*filteredDir, syscall.Errno) {
 	fd := &filteredDir{
-		slot:   slot,
-		dev:    dev,
-		ino:    ino,
-		inner:  inner,
-		raw:    raw,
-		hidden: hidden,
+		node:     node,
+		lookupFD: lookupFD,
+		slot:     slot,
+		dev:      dev,
+		ino:      ino,
+		inner:    inner,
+		raw:      raw,
+		hidden:   hidden,
 	}
 	fd.isVCS.Store(isVCS)
 	if slot != nil {
@@ -2913,12 +2987,58 @@ func (d *filteredDir) revoke(errno syscall.Errno) {
 	if d.revokedErr == 0 {
 		d.revokedErr = errno
 	}
+	if d.lookupFD >= 0 {
+		closeFD(d.lookupFD)
+		d.lookupFD = -1
+	}
 	raw := d.raw
 	d.raw = nil
 	d.inner = nil
 	if r, ok := raw.(fs.FileReleasedirer); ok {
 		r.Releasedir(context.Background(), 0)
 	}
+}
+
+// Lookup serves READDIRPLUS lookups from the already-pinned directory FD.
+func (d *filteredDir) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	if isInvalidComponent(name) {
+		return nil, syscall.EINVAL
+	}
+	if d.isEntryHidden(name) {
+		return nil, syscall.ENOENT
+	}
+	d.mu.Lock()
+	if d.revokedErr != 0 {
+		errno := d.revokedErr
+		d.mu.Unlock()
+		return nil, errno
+	}
+	if d.slot != nil && (d.slot.isRevoked() || (d.isVCS.Load() && d.slot.getVCSPolicy() == config.VCSMask)) {
+		d.mu.Unlock()
+		return nil, syscall.ESTALE
+	}
+	if d.lookupFD < 0 || d.node == nil {
+		d.mu.Unlock()
+		return nil, syscall.EBADF
+	}
+	var st syscall.Stat_t
+	var btime syscall.Timespec
+	err := statAtNoFollow(d.lookupFD, name, &st, &btime)
+	d.mu.Unlock()
+	if err != nil {
+		return nil, fs.ToErrno(err)
+	}
+	out.FromStat(&st)
+	var childRel string
+	if d.node.vcsPolicy() == config.VCSAllow {
+		childRel = joinRelPath(d.node.relPath(), name)
+	}
+	d.node.applyAttrMask(&out.Attr, childRel)
+	stable := d.node.stableAttr(&st, &btime)
+	if ch := d.node.GetChild(name); ch != nil && ch.StableAttr() == stable {
+		return ch, 0
+	}
+	return d.node.newChildInode(ctx, &st, &btime), 0
 }
 
 func (d *filteredDir) isEntryHidden(name string) bool {
@@ -2985,6 +3105,10 @@ func (d *filteredDir) Releasedir(ctx context.Context, releaseFlags uint32) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.lookupFD >= 0 {
+		closeFD(d.lookupFD)
+		d.lookupFD = -1
+	}
 	raw := d.raw
 	d.raw = nil
 	d.inner = nil
@@ -3117,13 +3241,16 @@ func mountWithIDMap(srcDir, mntDir string, hiddenEntries []string, mapGuestIDs b
 
 	sec := time.Second
 	opts := &fs.Options{
-		AttrTimeout:  &sec,
-		EntryTimeout: &sec,
+		AttrTimeout:     &sec,
+		EntryTimeout:    &sec,
+		NegativeTimeout: &sec,
 		MountOptions: fuse.MountOptions{
-			FsName:      resolvedSrc,
-			Name:        "agboxfilter",
-			Options:     []string{"nosuid", "nodev"},
-			DirectMount: pr.euid == 0,
+			FsName:        resolvedSrc,
+			Name:          "agboxfilter",
+			Options:       []string{"nosuid", "nodev"},
+			DirectMount:   pr.euid == 0,
+			MaxWrite:      fuseMaxWrite,
+			MaxBackground: fuseMaxBackground,
 		},
 	}
 
@@ -3242,9 +3369,22 @@ func runDaemonWithIDMap(srcDir, mntDir string, hiddenEntries []string, mapGuestI
 	return nil
 }
 
+// setBestEffortIOPriority raises this FUSE daemon to best-effort I/O priority 0
+// so heavy guest CPU workloads do not starve host filesystem I/O.
+func setBestEffortIOPriority() {
+	const (
+		ioprioWhoProcess = 1
+		ioprioClassBE    = 2
+		ioprioClassShift = 13
+	)
+	// Ignore error because restricted kernels or containers may block ioprio_set.
+	_, _, _ = unix.Syscall(unix.SYS_IOPRIO_SET, ioprioWhoProcess, 0, ioprioClassBE<<ioprioClassShift)
+}
+
 // RunMain parses CLI arguments for the internal `__filter` subcommand and runs
 // either the single-share FUSE daemon or the Workspace Hub daemon.
 func RunMain(args []string) int {
+	setBestEffortIOPriority()
 	fsFlags := flag.NewFlagSet(SubcommandName, flag.ContinueOnError)
 	fsFlags.SetOutput(io.Discard)
 	hubMode := fsFlags.Bool("hub", false, "Run the Workspace Hub daemon")
@@ -3445,6 +3585,7 @@ func launchFilterDaemon(cfg daemonLaunchConfig) (int, error) {
 	}
 
 	deadline := time.Now().Add(timeout)
+	pollInterval := 5 * time.Millisecond
 	for time.Now().Before(deadline) {
 		if cfg.readyCheck() {
 			return pid, nil
@@ -3462,7 +3603,10 @@ func launchFilterDaemon(cfg daemonLaunchConfig) (int, error) {
 				return 0, appendDaemonStderr(fmt.Errorf("%s exited before mounting %q: exit status 0", cfg.label, cfg.mntDir), errPath)
 			}
 			return 0, appendDaemonStderr(fmt.Errorf("%s exited before mounting %q: %w", cfg.label, cfg.mntDir, waitErr), errPath)
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(pollInterval):
+			if pollInterval < 25*time.Millisecond {
+				pollInterval = min(pollInterval*2, 25*time.Millisecond)
+			}
 		}
 	}
 

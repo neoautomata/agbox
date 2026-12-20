@@ -103,9 +103,6 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 		return err
 	}
 
-	a.reapOrphanRuns(ctx)
-	a.reapStaleFilterDirs(ctx)
-
 	runSandbox := formatRunSandboxName(opts.Name, a.PID)
 	dirID, err := runDirIDFromSandbox(runSandbox)
 	if err != nil {
@@ -117,6 +114,8 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 		return formatMSBError("list sandboxes", lsRes, err)
 	}
 	sandboxes := msb.ParseSandboxList(lsRes.Stdout)
+	sandboxes = a.reapOrphanRunsWithList(ctx, sandboxes)
+	a.reapStaleFilterDirsWithList(sandboxes)
 	useMask := opts.MaskMode != config.MaskOff
 
 	if sb, exists := msb.FindSandbox(sandboxes, runSandbox); exists {
@@ -560,39 +559,33 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 	if err := a.ensureGuestUser(runCtx, runSandbox); err != nil {
 		return err
 	}
+	var rootScripts []string
 	if mountAgents {
-		if err := a.setupGuestAgents(runCtx, runSandbox); err != nil {
-			return err
-		}
+		rootScripts = append(rootScripts, persist.BuildGuestAgentsMountScript())
 	}
 	if mountSkills {
-		if err := a.setupGuestSkills(runCtx, runSandbox); err != nil {
-			return err
-		}
+		rootScripts = append(rootScripts, persist.BuildGuestSkillsMountScript())
 	}
 	if remoteBridge {
-		if err := a.setupGuestRemote(runCtx, runSandbox); err != nil {
-			return err
-		}
+		rootScripts = append(rootScripts, remotebridge.BuildGuestSetupScript())
 	}
 	if proxyBridge {
-		if err := a.setupGuestProxy(runCtx, runSandbox, proxyOptIn); err != nil {
-			return err
-		}
-		a.logf("Proxy active (%s). Attach reviewer in another terminal: agbox review --sandbox %s",
-			describeProxyNetMode(opts.NoNet, opts.NetSpecs), runSandbox)
+		rootScripts = append(rootScripts, msb.BuildGuestProxySetupScript(proxyOptIn))
 	}
 	includeRemoteInstr := remoteBridge && !opts.NoRules
 	includeProxyInstr := proxyBridge && !opts.NoRules
 	if mountRules || includeRemoteInstr || includeProxyInstr {
-		if err := a.setupGuestRulesWithOptions(runCtx, runSandbox, mountRules, includeRemoteInstr, includeProxyInstr); err != nil {
-			return err
-		}
+		rootScripts = append(rootScripts, persist.BuildGuestRulesMountScriptWithOptions(mountRules, includeRemoteInstr, includeProxyInstr))
 	}
 	if opts.Profile != "" {
-		if err := a.setupGuestProfile(runCtx, runSandbox); err != nil {
-			return err
-		}
+		rootScripts = append(rootScripts, persist.BuildGuestProfileMountScript())
+	}
+	if err := a.runCoalescedGuestRootSetup(runCtx, runSandbox, rootScripts); err != nil {
+		return err
+	}
+	if proxyBridge {
+		a.logf("Proxy active (%s). Attach reviewer in another terminal: agbox review --sandbox %s",
+			describeProxyNetMode(opts.NoNet, opts.NetSpecs), runSandbox)
 	}
 	if !opts.NoAuth {
 		if err := a.pushAuth(runCtx, runSandbox, effectiveAgent); err != nil {

@@ -14,6 +14,7 @@
 - Stop and tell the user if `/workspace` returns `EROFS` (read-only share), `EPERM` (protected VCS path), or `ESTALE` (detached share).
 - Ask the user to grant access from the host with `agbox share add` or `agbox share set --rw`.
 - Never mount overlays or bind-mounts over `/workspace`. Never write project deliverables to `/tmp` or `/home/agent`.
+- Put build caches and temporary build outputs (for example, `GOCACHE`, `GOMODCACHE`, `CARGO_TARGET_DIR`, `npm_config_cache`, `PIP_CACHE_DIR`) under `/home/agent` or `/tmp` instead of `/workspace`. Local `ext4` storage avoids FUSE overhead.
 - Keep symlinks relative and inside the same share. Host confinement rejects symlinks that escape a share root.
 
 ## Host Mounts, Hardware, and Network Boundaries

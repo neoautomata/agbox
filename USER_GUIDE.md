@@ -956,6 +956,27 @@ The values `1`, `true`, and `yes` mean `strict` for `AGBOX_MASK_VCS`. The values
 > - Under `--no-mask` or `AGBOX_MASK_VCS=auto`, `agbox` warns and disables the remote FUSE bridge on FUSE failure unless you pass `--remote`.
 > - `AGBOX_ALLOW_OUTSIDE_HOME=1` lets you share paths outside `$HOME`. Check each path before you share it.
 
+### Host scheduling and I/O priority
+
+The `agbox@.service` unit sets `CPUWeight=200`, `IOWeight=200`, `IOSchedulingClass=best-effort`, `IOSchedulingPriority=0`, and `LimitNOFILE=65536`. The host `vcsfuse` daemon also requests best-effort I/O priority `0` so heavy guest CPU work does not starve `/workspace` I/O.
+
+To raise priority further for systemd services, create a user drop-in with `systemctl --user edit agbox@.service`:
+
+```ini
+[Service]
+CPUWeight=500
+IOWeight=500
+# Optional (requires RLIMIT_NICE or appropriate host limits):
+# Nice=-5
+# OOMScoreAdjust=-200
+```
+
+For interactive `agbox run` sessions on cgroup v2 hosts, wrap the command in a higher-weight user scope:
+
+```bash
+systemd-run --user --scope -p CPUWeight=500 -p IOWeight=500 -- agbox run /path/to/repo
+```
+
 ### Delete all state (`agbox remove`)
 
 > [!CAUTION]

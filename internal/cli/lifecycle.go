@@ -23,6 +23,7 @@ import (
 	"agbox/internal/msb"
 	"agbox/internal/pathsec"
 	"agbox/internal/persist"
+	"agbox/internal/remotebridge"
 	"agbox/internal/vcsfuse"
 )
 
@@ -34,12 +35,22 @@ func (a *appRuntime) reapOrphanRuns(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	for _, sb := range msb.ParseSandboxList(lsRes.Stdout) {
+	a.reapOrphanRunsWithList(ctx, msb.ParseSandboxList(lsRes.Stdout))
+}
+
+func (a *appRuntime) reapOrphanRunsWithList(ctx context.Context, sandboxes []msb.SandboxInfo) []msb.SandboxInfo {
+	if a.MSB == nil {
+		return sandboxes
+	}
+	remaining := make([]msb.SandboxInfo, 0, len(sandboxes))
+	for _, sb := range sandboxes {
 		if !isRunSandboxName(sb.Name) {
+			remaining = append(remaining, sb)
 			continue
 		}
 		dirID, dErr := runDirIDFromSandbox(sb.Name)
 		if dErr != nil {
+			remaining = append(remaining, sb)
 			continue
 		}
 		runDir := filepath.Join(a.Env.DataDir, "run", dirID)
@@ -47,6 +58,7 @@ func (a *appRuntime) reapOrphanRuns(ctx context.Context) {
 			hasMarker(filepath.Join(runDir, "suspending")) ||
 			hasMarker(filepath.Join(runDir, "suspended")) ||
 			hasMarker(filepath.Join(runDir, "deleting")) {
+			remaining = append(remaining, sb)
 			continue
 		}
 		meta, mErr := config.LoadRunMeta(filepath.Join(runDir, "run.meta"))
@@ -56,11 +68,13 @@ func (a *appRuntime) reapOrphanRuns(ctx context.Context) {
 			ownerPID, _ = strconv.Atoi(dirID)
 		}
 		if ownerPID <= 0 || ownerPID == a.PID || isPIDAlive(ownerPID) {
+			remaining = append(remaining, sb)
 			continue
 		}
 		flushProfile := mErr == nil && meta.Profile != "" && sb.Running
 		if rmRes, rmErr := a.destroySandbox(ctx, sb.Name, flushProfile, true); rmErr != nil {
 			a.warnf("Could not reap orphan sandbox %s: %v", sb.Name, formatMSBError("msb rm", rmRes, rmErr))
+			remaining = append(remaining, sb)
 			continue
 		}
 		if _, sErr := os.Lstat(runDir); sErr == nil {
@@ -69,14 +83,10 @@ func (a *appRuntime) reapOrphanRuns(ctx context.Context) {
 			}
 		}
 	}
+	return remaining
 }
 
 func (a *appRuntime) reapStaleFilterDirs(ctx context.Context) {
-	runRoot := filepath.Join(a.Env.DataDir, "run")
-	entries, err := os.ReadDir(runRoot)
-	if err != nil {
-		return
-	}
 	if a.MSB == nil {
 		return
 	}
@@ -84,8 +94,17 @@ func (a *appRuntime) reapStaleFilterDirs(ctx context.Context) {
 	if lErr != nil {
 		return
 	}
-	activeSandboxes := make(map[string]bool)
-	for _, sb := range msb.ParseSandboxList(lsRes.Stdout) {
+	a.reapStaleFilterDirsWithList(msb.ParseSandboxList(lsRes.Stdout))
+}
+
+func (a *appRuntime) reapStaleFilterDirsWithList(sandboxes []msb.SandboxInfo) {
+	runRoot := filepath.Join(a.Env.DataDir, "run")
+	entries, err := os.ReadDir(runRoot)
+	if err != nil {
+		return
+	}
+	activeSandboxes := make(map[string]bool, len(sandboxes))
+	for _, sb := range sandboxes {
 		activeSandboxes[sb.Name] = true
 	}
 
@@ -632,42 +651,36 @@ func (a *appRuntime) resumeSandboxTracked(ctx context.Context, opts resumeOpts) 
 	if err := a.ensureGuestUser(runCtx, opts.Sandbox); err != nil {
 		return true, err
 	}
+	var rootScripts []string
 	if meta.AgentsMounted && !effNoAgentCache && hasAgents {
-		if err := a.setupGuestAgents(runCtx, opts.Sandbox); err != nil {
-			return true, err
-		}
+		rootScripts = append(rootScripts, persist.BuildGuestAgentsMountScript())
 	}
 	if meta.SkillsMounted && !effNoSkills && hasSkills {
-		if err := a.setupGuestSkills(runCtx, opts.Sandbox); err != nil {
-			return true, err
-		}
+		rootScripts = append(rootScripts, persist.BuildGuestSkillsMountScript())
 	}
 	if meta.RemoteBridge {
-		if err := a.setupGuestRemote(runCtx, opts.Sandbox); err != nil {
-			return true, err
-		}
+		rootScripts = append(rootScripts, remotebridge.BuildGuestSetupScript())
 	}
 	if meta.ProxyBridge {
-		if err := a.setupGuestProxy(runCtx, opts.Sandbox, meta.ProxyOptIn); err != nil {
-			return true, err
-		}
-		a.logf("Proxy active. Attach reviewer in another terminal: agbox review --sandbox %s", opts.Sandbox)
-	} else {
-		if cErr := a.cleanupGuestProxy(runCtx, opts.Sandbox); cErr != nil {
-			a.warnf("Could not remove stale guest proxy settings in %s: %v", opts.Sandbox, cErr)
-		}
+		rootScripts = append(rootScripts, msb.BuildGuestProxySetupScript(meta.ProxyOptIn))
 	}
 	hasRulesMount := meta.RulesMounted && !effNoRules && hasRules
 	includeRemoteInstr := meta.RemoteBridge && !effNoRules
 	includeProxyInstr := meta.ProxyBridge && !effNoRules
 	if hasRulesMount || includeRemoteInstr || includeProxyInstr {
-		if err := a.setupGuestRulesWithOptions(runCtx, opts.Sandbox, hasRulesMount, includeRemoteInstr, includeProxyInstr); err != nil {
-			return true, err
-		}
+		rootScripts = append(rootScripts, persist.BuildGuestRulesMountScriptWithOptions(hasRulesMount, includeRemoteInstr, includeProxyInstr))
 	}
 	if meta.Profile != "" {
-		if err := a.setupGuestProfile(runCtx, opts.Sandbox); err != nil {
-			return true, err
+		rootScripts = append(rootScripts, persist.BuildGuestProfileMountScript())
+	}
+	if err := a.runCoalescedGuestRootSetup(runCtx, opts.Sandbox, rootScripts); err != nil {
+		return true, err
+	}
+	if meta.ProxyBridge {
+		a.logf("Proxy active. Attach reviewer in another terminal: agbox review --sandbox %s", opts.Sandbox)
+	} else {
+		if cErr := a.cleanupGuestProxy(runCtx, opts.Sandbox); cErr != nil {
+			a.warnf("Could not remove stale guest proxy settings in %s: %v", opts.Sandbox, cErr)
 		}
 	}
 	if !meta.NoAuth && !opts.NoAuth {

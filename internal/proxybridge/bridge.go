@@ -3,6 +3,7 @@ package proxybridge
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
@@ -187,7 +188,32 @@ type Bridge struct {
 	txOpen     bool
 	rxOpen     bool
 	muxAcceptW sync.WaitGroup
+
+	dnsMu    sync.Mutex
+	dnsCache map[string]dnsCacheEntry
+
+	upMu         sync.Mutex
+	upTransports map[upstreamTransportKey]*http.Transport
+	upOrder      []upstreamTransportKey
 }
+
+type dnsCacheEntry struct {
+	addrs     []netip.Addr
+	expiresAt time.Time
+}
+
+type upstreamTransportKey struct {
+	canonHost         string
+	dialIP            string
+	port              int
+	respHeaderTimeout time.Duration
+}
+
+const (
+	dnsCacheTTL         = 15 * time.Second
+	dnsCacheMaxEntries  = 256
+	upstreamPoolMaxKeys = 64
+)
 
 // NewBridge constructs a proxy bridge daemon without mounting FUSE yet.
 func NewBridge(opts Options) (*Bridge, error) {
@@ -230,6 +256,8 @@ func NewBridge(opts Options) (*Bridge, error) {
 		pendingAsks:  make(map[string]*pendingAsk),
 		pendingPrivs: make(map[string]*pendingPrivateIP),
 		pendingRevs:  make(map[string]*pendingRespReview),
+		dnsCache:     make(map[string]dnsCacheEntry),
+		upTransports: make(map[upstreamTransportKey]*http.Transport),
 	}
 	b.resetMuxLocked(nil)
 	return b, nil
@@ -277,6 +305,16 @@ func (b *Bridge) lookupIP(ctx context.Context, host string) ([]netip.Addr, error
 	if b.opts.LookupIP != nil {
 		return b.opts.LookupIP(ctx, host)
 	}
+	now := time.Now()
+	b.dnsMu.Lock()
+	if entry, ok := b.dnsCache[host]; ok && now.Before(entry.expiresAt) {
+		out := make([]netip.Addr, len(entry.addrs))
+		copy(out, entry.addrs)
+		b.dnsMu.Unlock()
+		return out, nil
+	}
+	b.dnsMu.Unlock()
+
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
@@ -287,7 +325,84 @@ func (b *Bridge) lookupIP(ctx context.Context, host string) ([]netip.Addr, error
 			out = append(out, addr.Unmap())
 		}
 	}
+	if len(out) > 0 {
+		cached := make([]netip.Addr, len(out))
+		copy(cached, out)
+		b.dnsMu.Lock()
+		if len(b.dnsCache) >= dnsCacheMaxEntries {
+			for k, v := range b.dnsCache {
+				if now.After(v.expiresAt) {
+					delete(b.dnsCache, k)
+				}
+			}
+			if len(b.dnsCache) >= dnsCacheMaxEntries {
+				b.dnsCache = make(map[string]dnsCacheEntry)
+			}
+		}
+		b.dnsCache[host] = dnsCacheEntry{
+			addrs:     cached,
+			expiresAt: now.Add(dnsCacheTTL),
+		}
+		b.dnsMu.Unlock()
+	}
 	return out, nil
+}
+
+func (b *Bridge) getUpstreamTransport(canonHost string, dialIP netip.Addr, port int, respHeaderTimeout time.Duration) *http.Transport {
+	key := upstreamTransportKey{
+		canonHost:         canonHost,
+		dialIP:            dialIP.String(),
+		port:              port,
+		respHeaderTimeout: respHeaderTimeout,
+	}
+	b.upMu.Lock()
+	defer b.upMu.Unlock()
+	if tr, ok := b.upTransports[key]; ok {
+		return tr
+	}
+	if len(b.upOrder) >= upstreamPoolMaxKeys {
+		evictKey := b.upOrder[0]
+		b.upOrder = b.upOrder[1:]
+		if old, ok := b.upTransports[evictKey]; ok {
+			delete(b.upTransports, evictKey)
+			old.CloseIdleConnections()
+		}
+	}
+	dialAddr := net.JoinHostPort(key.dialIP, strconv.Itoa(port))
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp", dialAddr)
+		},
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ServerName: canonHost,
+			RootCAs:    b.opts.UpstreamRootCAs,
+		},
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: respHeaderTimeout,
+	}
+	b.upTransports[key] = tr
+	b.upOrder = append(b.upOrder, key)
+	return tr
+}
+
+func (b *Bridge) closeUpstreamTransports() {
+	b.upMu.Lock()
+	transports := make([]*http.Transport, 0, len(b.upTransports))
+	for _, tr := range b.upTransports {
+		transports = append(transports, tr)
+	}
+	b.upTransports = make(map[upstreamTransportKey]*http.Transport)
+	b.upOrder = nil
+	b.upMu.Unlock()
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
+	}
 }
 
 func (b *Bridge) snapshotPolicyAndSession() (*proxypolicy.Policy, bool, []proxypolicy.SessionRule) {
@@ -930,6 +1045,7 @@ func (b *Bridge) Close() {
 			// Ignore close error on pinned executable teardown.
 			_ = b.exeFile.Close()
 		}
+		b.closeUpstreamTransports()
 		b.wg.Wait()
 		b.muxAcceptW.Wait()
 	})
@@ -1446,6 +1562,7 @@ func StartDaemon(exePath, mountDir, sockPath, policyPath, netMode string, dieWit
 	var lastMountErr error
 	lastMounted := false
 	deadline := time.Now().Add(proxyDaemonStartTimeout)
+	pollInterval := 5 * time.Millisecond
 	for time.Now().Before(deadline) {
 		select {
 		case exitErr := <-exitCh:
@@ -1475,7 +1592,10 @@ func StartDaemon(exePath, mountDir, sockPath, policyPath, netMode string, dieWit
 				}, nil
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(pollInterval)
+		if pollInterval < 25*time.Millisecond {
+			pollInterval = min(pollInterval*2, 25*time.Millisecond)
+		}
 	}
 	cleanupFailedStart(false)
 	tail := readLogTail(errFile)

@@ -1122,6 +1122,7 @@ const defaultEnvRuleMarkdown = "" +
 	"- Stop and tell the user if `/workspace` returns `EROFS` (read-only share), `EPERM` (protected VCS path), or `ESTALE` (detached share).\n" +
 	"- Ask the user to grant access from the host with `agbox share add` or `agbox share set --rw`.\n" +
 	"- Never mount overlays or bind-mounts over `/workspace`. Never write project deliverables to `/tmp` or `/home/agent`.\n" +
+	"- Put build caches and temporary build outputs (for example, `GOCACHE`, `GOMODCACHE`, `CARGO_TARGET_DIR`, `npm_config_cache`, `PIP_CACHE_DIR`) under `/home/agent` or `/tmp` instead of `/workspace`. Local `ext4` storage avoids FUSE overhead.\n" +
 	"- Keep symlinks relative and inside the same share. Host confinement rejects symlinks that escape a share root.\n\n" +
 	"## Host Mounts, Hardware, and Network Boundaries\n\n" +
 	"- Treat `/home/agent/.agbox-*` mounts, global skills, and global `AGENTS.md` files as host-managed mounts. Never unmount or shadow them.\n" +
