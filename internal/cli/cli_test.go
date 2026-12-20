@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -4120,20 +4121,22 @@ func TestVersionCommandAndFlag(t *testing.T) {
 	app, _, stdout, stderr := newTestApp(t)
 	ctx := context.Background()
 
+	wantVer := fmt.Sprintf("agbox %s\n", currentVersion())
+
 	stdout.Reset()
 	if rc := app.dispatch(ctx, []string{"--version"}); rc != 0 {
 		t.Fatalf("expected --version rc=0, got %d", rc)
 	}
-	if stdout.String() != fmt.Sprintf("agbox %s\n", version) {
-		t.Errorf("expected %q, got %q", fmt.Sprintf("agbox %s\n", version), stdout.String())
+	if stdout.String() != wantVer {
+		t.Errorf("expected %q, got %q", wantVer, stdout.String())
 	}
 
 	stdout.Reset()
 	if rc := app.dispatch(ctx, []string{"version"}); rc != 0 {
 		t.Fatalf("expected version rc=0, got %d", rc)
 	}
-	if stdout.String() != fmt.Sprintf("agbox %s\n", version) {
-		t.Errorf("expected %q, got %q", fmt.Sprintf("agbox %s\n", version), stdout.String())
+	if stdout.String() != wantVer {
+		t.Errorf("expected %q, got %q", wantVer, stdout.String())
 	}
 
 	// Enforce root guard on version / --version unless --allow-root is passed.
@@ -4151,8 +4154,8 @@ func TestVersionCommandAndFlag(t *testing.T) {
 	if rc := app.dispatch(ctx, []string{"version", "--allow-root"}); rc != 0 {
 		t.Fatalf("expected version --allow-root as root to succeed, rc=%d stderr=%q", rc, stderr.String())
 	}
-	if stdout.String() != fmt.Sprintf("agbox %s\n", version) {
-		t.Errorf("expected %q, got %q", fmt.Sprintf("agbox %s\n", version), stdout.String())
+	if stdout.String() != wantVer {
+		t.Errorf("expected %q, got %q", wantVer, stdout.String())
 	}
 	app.GetEUID = func() int { return 1000 }
 
@@ -4176,6 +4179,77 @@ func TestVersionCommandAndFlag(t *testing.T) {
 	}
 	if rc := Main(verCmdArgs); rc != 0 {
 		t.Errorf("Main(%v) = %d, want 0", verCmdArgs, rc)
+	}
+}
+
+func TestResolveVersion(t *testing.T) {
+	cases := []struct {
+		name      string
+		ldVersion string
+		bi        *debug.BuildInfo
+		want      string
+	}{
+		{
+			name:      "ldflags-with-commit",
+			ldVersion: "2026.12.20_1325-abc1234",
+			want:      "2026.12.20_1325-abc1234",
+		},
+		{
+			name:      "ldflags-without-commit",
+			ldVersion: "2026.12.20_1325",
+			want:      "2026.12.20_1325",
+		},
+		{
+			name: "vcs-build-info-full-hash",
+			bi: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2026-12-20T13:25:42Z"},
+					{Key: "vcs.revision", Value: "abcdef0123456789abcdef0123456789abcdef01"},
+				},
+			},
+			want: "2026.12.20_1325-abcdef0",
+		},
+		{
+			name: "vcs-build-info-offset-timezone",
+			bi: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2026-12-20T08:25:00-05:00"},
+					{Key: "vcs.revision", Value: "1234567890"},
+				},
+			},
+			want: "2026.12.20_1325-1234567",
+		},
+		{
+			name: "vcs-build-info-time-only",
+			bi: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2026-12-20T13:25:00Z"},
+				},
+			},
+			want: "2026.12.20_1325",
+		},
+		{
+			name: "vcs-build-info-invalid-hash-ignored",
+			bi: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2026-12-20T13:25:00Z"},
+					{Key: "vcs.revision", Value: "not-hex!"},
+				},
+			},
+			want: "2026.12.20_1325",
+		},
+		{
+			name: "fallback-dev",
+			want: "dev",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveVersion(tc.ldVersion, tc.bi); got != tc.want {
+				t.Fatalf("resolveVersion(%q, %+v) = %q, want %q", tc.ldVersion, tc.bi, got, tc.want)
+			}
+		})
 	}
 }
 

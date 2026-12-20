@@ -262,6 +262,20 @@ main() {
   # 4. Build and install the agbox binary.
   BUILD_TMP_DIR="$(mktemp -d)"
   log "Building agbox from ${SCRIPT_DIR}..."
+  local build_time=""
+  local commit_hash=""
+  local build_version=""
+  build_time="$(date -u '+%Y.%m.%d_%H%M')"
+  if command -v git >/dev/null 2>&1; then
+    # Ignore git errors when building outside a git checkout or with restricted ownership.
+    commit_hash="$(git -C "${SCRIPT_DIR}" rev-parse --short=7 HEAD 2>/dev/null || true)"
+  fi
+  if [[ -n "${commit_hash}" ]]; then
+    build_version="${build_time}-${commit_hash}"
+  else
+    build_version="${build_time}"
+  fi
+
   (
     CDPATH="" cd -- "${SCRIPT_DIR}"
     if [[ "${euid}" -eq 0 && -z "${GOCACHE:-}" ]]; then
@@ -278,7 +292,7 @@ main() {
         fi
       fi
     fi
-    CGO_ENABLED=0 go build -o "${BUILD_TMP_DIR}/agbox" -buildvcs=false -trimpath ./cmd/agbox
+    CGO_ENABLED=0 go build -o "${BUILD_TMP_DIR}/agbox" -buildvcs=false -trimpath -ldflags "-X agbox/internal/cli.version=${build_version}" ./cmd/agbox
   )
   check_safe_dir_ancestors "${install_dir}"
   mkdir -p -- "${install_dir}"

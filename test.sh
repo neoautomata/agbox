@@ -1144,9 +1144,22 @@ build_test_binaries() {
   mkdir -p "${TEST_ROOT}/bin" || return 1
   chmod 0700 "${TEST_ROOT}/bin" || return 1
 
+  local build_time=""
+  local commit_hash=""
+  local build_version=""
+  build_time="$(date -u '+%Y.%m.%d_%H%M')"
+  if command -v git >/dev/null 2>&1; then
+    commit_hash="$(git -C "${REPO_DIR}" rev-parse --short=7 HEAD 2>/dev/null || true)"
+  fi
+  if [[ -n "${commit_hash}" ]]; then
+    build_version="${build_time}-${commit_hash}"
+  else
+    build_version="${build_time}"
+  fi
+
   (
     CDPATH="" cd -- "${REPO_DIR}" || exit 1
-    CGO_ENABLED=0 go_exec build -o "${TEST_BIN}" ./cmd/agbox
+    CGO_ENABLED=0 go_exec build -o "${TEST_BIN}" -ldflags "-X agbox/internal/cli.version=${build_version}" ./cmd/agbox
   ) || return 1
   chmod 0755 "${TEST_BIN}" || return 1
 

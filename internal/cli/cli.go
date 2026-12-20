@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -38,7 +39,60 @@ import (
 	"agbox/internal/vcsfuse"
 )
 
-const version = "0.1.0"
+// version is stamped at build time via -ldflags "-X agbox/internal/cli.version=...".
+// When empty, currentVersion derives YYYY.MM.DD_HHMM[-<short_hash>] from Go VCS build info.
+var version = ""
+
+func currentVersion() string {
+	bi, _ := debug.ReadBuildInfo()
+	return resolveVersion(version, bi)
+}
+
+func resolveVersion(ldVersion string, bi *debug.BuildInfo) string {
+	if v := strings.TrimSpace(ldVersion); v != "" {
+		return v
+	}
+	var vcsTime, vcsRev string
+	if bi != nil {
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.time":
+				vcsTime = strings.TrimSpace(s.Value)
+			case "vcs.revision":
+				vcsRev = strings.TrimSpace(s.Value)
+			}
+		}
+	}
+	if vcsTime != "" {
+		if t, err := time.Parse(time.RFC3339, vcsTime); err == nil {
+			stamp := t.UTC().Format("2006.01.02_1504")
+			if short := shortCommitHash(vcsRev); short != "" {
+				return stamp + "-" + short
+			}
+			return stamp
+		}
+	}
+	if short := shortCommitHash(vcsRev); short != "" {
+		return short
+	}
+	return "dev"
+}
+
+func shortCommitHash(rev string) string {
+	rev = strings.TrimSpace(rev)
+	if rev == "" {
+		return ""
+	}
+	for _, r := range rev {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return ""
+		}
+	}
+	if len(rev) > 7 {
+		return rev[:7]
+	}
+	return rev
+}
 
 var errHelp = errors.New("help requested")
 
@@ -627,7 +681,7 @@ func (a *appRuntime) dispatchParsed(ctx context.Context, globalOpts globalOpts) 
 		} else if uErr := a.verifyUser(allowRoot); uErr != nil {
 			err = uErr
 		} else {
-			a.outf("agbox %s\n", version)
+			a.outf("agbox %s\n", currentVersion())
 			return 0
 		}
 	case "completion":
