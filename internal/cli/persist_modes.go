@@ -600,11 +600,11 @@ func (a *appRuntime) setupGuestSkills(ctx context.Context, sandbox string) error
 }
 
 func (a *appRuntime) setupGuestRules(ctx context.Context, sandbox string) error {
-	return a.setupGuestRulesWithOptions(ctx, sandbox, true, false)
+	return a.setupGuestRulesWithOptions(ctx, sandbox, true, false, false)
 }
 
-func (a *appRuntime) setupGuestRulesWithOptions(ctx context.Context, sandbox string, hasRulesMount, includeRemote bool) error {
-	_, err := a.runGuestRootScript(ctx, sandbox, "bind-mount global rules in "+sandbox, "sh", persist.BuildGuestRulesMountScriptWithOptions(hasRulesMount, includeRemote))
+func (a *appRuntime) setupGuestRulesWithOptions(ctx context.Context, sandbox string, hasRulesMount, includeRemote, includeProxy bool) error {
+	_, err := a.runGuestRootScript(ctx, sandbox, "bind-mount global rules in "+sandbox, "sh", persist.BuildGuestRulesMountScriptWithOptions(hasRulesMount, includeRemote, includeProxy))
 	return err
 }
 

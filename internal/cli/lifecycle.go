@@ -659,8 +659,9 @@ func (a *appRuntime) resumeSandboxTracked(ctx context.Context, opts resumeOpts) 
 	}
 	hasRulesMount := meta.RulesMounted && !effNoRules && hasRules
 	includeRemoteInstr := meta.RemoteBridge && !effNoRules
-	if hasRulesMount || includeRemoteInstr {
-		if err := a.setupGuestRulesWithOptions(runCtx, opts.Sandbox, hasRulesMount, includeRemoteInstr); err != nil {
+	includeProxyInstr := meta.ProxyBridge && !effNoRules
+	if hasRulesMount || includeRemoteInstr || includeProxyInstr {
+		if err := a.setupGuestRulesWithOptions(runCtx, opts.Sandbox, hasRulesMount, includeRemoteInstr, includeProxyInstr); err != nil {
 			return true, err
 		}
 	}

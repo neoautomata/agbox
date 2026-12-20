@@ -25,5 +25,5 @@
 - The default firewall blocks host, private LAN, link-local, multicast, and cloud metadata addresses. Stop and tell the user if a task needs `--net` changes.
 - Run `agbox-remote` to request an approved command on a pre-connected remote machine. Read `/home/agent/.agbox-remote/INSTRUCTIONS.md` for rules.
 - Pass `--stream` to `agbox-remote` to stream stdin, stdout, and stderr over pipes without a PTY.
-- When the host enables the proxy, `AGBOX_PROXY_URL` (`http://127.0.0.1:18080`) routes HTTP and HTTPS requests through host policy and review.
+- When the host enables the proxy, `AGBOX_PROXY_URL` (`http://127.0.0.1:18080`) routes HTTP and HTTPS requests through host policy and review. Read `/home/agent/.agbox-proxy/INSTRUCTIONS.md` for rules.
 - Never print, log, or copy credentials from `/home/agent/.agbox-keys.sh` or environment variables into `/workspace`.

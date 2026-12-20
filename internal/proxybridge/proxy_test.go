@@ -1464,6 +1464,24 @@ func TestProxyFUSELookupAndExeNode(t *testing.T) {
 	if errno != 0 || caIno == nil || entry.Mode != fuse.S_IFREG|0o444 || entry.Size == 0 {
 		t.Fatalf("root.Lookup(ca.crt) = (%v, %v, mode=%#o, size=%d)", caIno, errno, entry.Mode, entry.Size)
 	}
+	instrIno, errno := root.Lookup(ctx, "INSTRUCTIONS.md", &entry)
+	if errno != 0 || instrIno == nil || entry.Mode != fuse.S_IFREG|0o444 || entry.Size != uint64(len(InstructionsMarkdown)) {
+		t.Fatalf("root.Lookup(INSTRUCTIONS.md) = (%v, %v, mode=%#o, size=%d)", instrIno, errno, entry.Mode, entry.Size)
+	}
+	instrNode := instrIno.Operations().(*proxyStaticFileNode)
+	instrFH, _, errno := instrNode.Open(ctx, syscall.O_RDONLY)
+	if errno != 0 {
+		t.Fatalf("INSTRUCTIONS.md Open failed: errno=%v", errno)
+	}
+	instrBuf := make([]byte, len(InstructionsMarkdown))
+	rr, errno := instrFH.(*readerAtHandle).Read(ctx, instrBuf, 0)
+	if errno != 0 {
+		t.Fatalf("INSTRUCTIONS.md Read failed: errno=%v", errno)
+	}
+	gotInstr, status := rr.Bytes(nil)
+	if status != 0 || string(gotInstr) != InstructionsMarkdown {
+		t.Fatalf("INSTRUCTIONS.md content mismatch: status=%v len=%d want=%d", status, len(gotInstr), len(InstructionsMarkdown))
+	}
 	muxIno, errno := root.Lookup(ctx, "mux", &entry)
 	if errno != 0 || muxIno == nil || entry.Mode != fuse.S_IFDIR|0o700 {
 		t.Fatalf("root.Lookup(mux) = (%v, %v, mode=%#o), want dir 0700", muxIno, errno, entry.Mode)

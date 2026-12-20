@@ -37,6 +37,9 @@ const (
 	// GuestMountPath is the guest path where the proxy FUSE bridge mounts.
 	GuestMountPath = "/home/agent/.agbox-proxy"
 
+	// GuestInstructionsPath is the read-only guest instructions path inside the proxy bridge mount.
+	GuestInstructionsPath = "/home/agent/.agbox-proxy/INSTRUCTIONS.md"
+
 	// GuestClientName is the argv[0] basename routed to proxyclient.RunMain.
 	GuestClientName = "agbox-proxy"
 
@@ -56,6 +59,24 @@ const (
 	proxyErrLogTailMax      = 4 * 1024
 	muxVirtualSize          = 1 << 30
 )
+
+// InstructionsMarkdown defines the read-only guest INSTRUCTIONS.md content.
+// The host merges this text into AGENTS.md for sandboxes with the proxy enabled.
+const InstructionsMarkdown = `# Host HTTP/HTTPS Proxy (agbox-proxy)
+
+Use ` + "`AGBOX_PROXY_URL`" + ` (` + "`http://127.0.0.1:18080`" + `) to route HTTP and HTTPS requests through host policy and review.
+
+## Rules
+
+- In proxy-only sandboxes, ` + "`agbox`" + ` sets ` + "`HTTP_PROXY`" + ` and ` + "`HTTPS_PROXY`" + ` to ` + "`http://127.0.0.1:18080`" + `.
+- When direct network access is active, ` + "`agbox`" + ` leaves ` + "`HTTP_PROXY`" + ` and ` + "`HTTPS_PROXY`" + ` unset by default.
+- To route a command through the proxy, pass ` + "`--proxy \"$AGBOX_PROXY_URL\"`" + ` to ` + "`curl`" + ` or set ` + "`HTTPS_PROXY=\"$AGBOX_PROXY_URL\"`" + ` and ` + "`HTTP_PROXY=\"$AGBOX_PROXY_URL\"`" + `.
+- The system trust store and CA variables (` + "`SSL_CERT_FILE`" + `, ` + "`REQUESTS_CA_BUNDLE`" + `, ` + "`CURL_CA_BUNDLE`" + `, ` + "`GIT_SSL_CAINFO`" + `, ` + "`NODE_EXTRA_CA_CERTS`" + `) already trust the proxy CA.
+- Proxy requests can wait for human review on the host. Set client and command timeouts to at least 120 seconds.
+- HTTP 403 (` + "`agbox-proxy: request denied`" + ` or ` + "`agbox-proxy: response denied`" + `) means host policy or the operator denied the traffic, or no reviewer attached.
+- Do not retry a denied proxy request automatically. Ask the user instead.
+- The proxy rejects protocol upgrades (such as WebSockets) and does not follow redirects automatically.
+`
 
 // Options configures one proxy bridge daemon instance.
 type Options struct {
@@ -990,6 +1011,7 @@ func (n *proxyRootNode) Readdir(_ context.Context) (fs.DirStream, syscall.Errno)
 	return fs.NewListDirStream([]fuse.DirEntry{
 		{Name: "bin", Mode: fuse.S_IFDIR},
 		{Name: "ca.crt", Mode: fuse.S_IFREG},
+		{Name: "INSTRUCTIONS.md", Mode: fuse.S_IFREG},
 		{Name: "mux", Mode: fuse.S_IFDIR},
 	}), 0
 }
@@ -1016,6 +1038,14 @@ func (n *proxyRootNode) Lookup(ctx context.Context, name string, out *fuse.Entry
 		out.Uid = n.b.opts.GuestUID
 		out.Gid = n.b.opts.GuestGID
 		return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFDIR, Ino: 4}), 0
+	case "INSTRUCTIONS.md":
+		data := []byte(InstructionsMarkdown)
+		child := &proxyStaticFileNode{b: n.b, data: data, mode: 0o444}
+		out.Mode = fuse.S_IFREG | 0o444
+		out.Size = uint64(len(data))
+		out.Uid = n.b.opts.GuestUID
+		out.Gid = n.b.opts.GuestGID
+		return n.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFREG, Ino: 5}), 0
 	default:
 		return nil, syscall.ENOENT
 	}

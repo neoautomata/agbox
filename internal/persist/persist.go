@@ -1131,7 +1131,7 @@ const defaultEnvRuleMarkdown = "" +
 	"- The default firewall blocks host, private LAN, link-local, multicast, and cloud metadata addresses. Stop and tell the user if a task needs `--net` changes.\n" +
 	"- Run `agbox-remote` to request an approved command on a pre-connected remote machine. Read `/home/agent/.agbox-remote/INSTRUCTIONS.md` for rules.\n" +
 	"- Pass `--stream` to `agbox-remote` to stream stdin, stdout, and stderr over pipes without a PTY.\n" +
-	"- When the host enables the proxy, `AGBOX_PROXY_URL` (`http://127.0.0.1:18080`) routes HTTP and HTTPS requests through host policy and review.\n" +
+	"- When the host enables the proxy, `AGBOX_PROXY_URL` (`http://127.0.0.1:18080`) routes HTTP and HTTPS requests through host policy and review. Read `/home/agent/.agbox-proxy/INSTRUCTIONS.md` for rules.\n" +
 	"- Never print, log, or copy credentials from `/home/agent/.agbox-keys.sh` or environment variables into `/workspace`.\n"
 
 // EnsureDefaultEnvRule writes the default environment rule to rulesDir when missing.
@@ -1221,16 +1221,16 @@ done
 // BuildGuestRulesMountScript returns a root sh script that stages /home/agent/.agbox-rules
 // and bind-mounts read-only global rules for agy and opencode.
 func BuildGuestRulesMountScript() string {
-	return BuildGuestRulesMountScriptWithOptions(true, false)
+	return BuildGuestRulesMountScriptWithOptions(true, false, false)
 }
 
-// BuildGuestRulesMountScriptWithOptions stages global rules and optional remote instructions
-// into /etc/agbox-global-rules and bind-mounts them read-only for agy and opencode.
-func BuildGuestRulesMountScriptWithOptions(hasRulesMount, includeRemote bool) string {
-	return buildGuestRulesMountScriptForHome(config.GuestHome, msb.GuestRulesMount, "/etc/agbox-global-rules", hasRulesMount, includeRemote)
+// BuildGuestRulesMountScriptWithOptions stages global rules and optional remote or proxy
+// instructions into /etc/agbox-global-rules and bind-mounts them read-only for agy and opencode.
+func BuildGuestRulesMountScriptWithOptions(hasRulesMount, includeRemote, includeProxy bool) string {
+	return buildGuestRulesMountScriptForHome(config.GuestHome, msb.GuestRulesMount, "/etc/agbox-global-rules", hasRulesMount, includeRemote, includeProxy)
 }
 
-func buildGuestRulesMountScriptForHome(guestHome, rulesMount, stageRoot string, hasRulesMount, includeRemote bool) string {
+func buildGuestRulesMountScriptForHome(guestHome, rulesMount, stageRoot string, hasRulesMount, includeRemote, includeProxy bool) string {
 	home := filepath.Clean(guestHome)
 	geminiDir := filepath.Join(home, ".gemini")
 	geminiCfg := filepath.Join(geminiDir, "config")
@@ -1241,6 +1241,8 @@ func buildGuestRulesMountScriptForHome(guestHome, rulesMount, stageRoot string, 
 	ocAgents := filepath.Join(ocCfg, "AGENTS.md")
 	remoteDir := filepath.Join(home, ".agbox-remote")
 	remoteInst := filepath.Join(remoteDir, "INSTRUCTIONS.md")
+	proxyDir := filepath.Join(home, ".agbox-proxy")
+	proxyInst := filepath.Join(proxyDir, "INSTRUCTIONS.md")
 
 	guardPaths := []string{
 		home,
@@ -1256,6 +1258,9 @@ func buildGuestRulesMountScriptForHome(guestHome, rulesMount, stageRoot string, 
 	if includeRemote {
 		guardPaths = append(guardPaths, remoteDir)
 	}
+	if includeProxy {
+		guardPaths = append(guardPaths, proxyDir)
+	}
 	guard := guestSymlinkGuardLoop(guardPaths)
 
 	qStage := msb.ShellQuote(stageRoot)
@@ -1268,11 +1273,11 @@ mkdir -p %s
 chmod 0755 %s %s
 `, qStage, msb.ShellQuote(filepath.Join(stageRoot, "rules")), qStage, msb.ShellQuote(filepath.Join(stageRoot, "rules")))
 	}
-	var remotePart string
+	qStageAgents := msb.ShellQuote(filepath.Join(stageRoot, "AGENTS.md"))
+	var extraPart strings.Builder
 	if includeRemote {
-		qStageAgents := msb.ShellQuote(filepath.Join(stageRoot, "AGENTS.md"))
 		qRemoteInst := msb.ShellQuote(remoteInst)
-		remotePart = fmt.Sprintf(`if [ -f %s ] && [ ! -L %s ]; then
+		fmt.Fprintf(&extraPart, `if [ -f %s ] && [ ! -L %s ]; then
   if [ -s %s ]; then
     printf '\n\n' >> %s
   fi
@@ -1280,7 +1285,16 @@ chmod 0755 %s %s
 fi
 `, qRemoteInst, qRemoteInst, qStageAgents, qStageAgents, qRemoteInst, qStageAgents)
 	}
-	qStageAgents := msb.ShellQuote(filepath.Join(stageRoot, "AGENTS.md"))
+	if includeProxy {
+		qProxyInst := msb.ShellQuote(proxyInst)
+		fmt.Fprintf(&extraPart, `if [ -f %s ] && [ ! -L %s ]; then
+  if [ -s %s ]; then
+    printf '\n\n' >> %s
+  fi
+  cat %s >> %s
+fi
+`, qProxyInst, qProxyInst, qStageAgents, qStageAgents, qProxyInst, qStageAgents)
+	}
 	qStageRules := msb.ShellQuote(filepath.Join(stageRoot, "rules"))
 	return fmt.Sprintf(`set -eu
 %smkdir -p %s %s
@@ -1299,7 +1313,7 @@ done
 		msb.ShellQuote(geminiDir), msb.ShellQuote(geminiCfg), msb.ShellQuote(cfgDir), msb.ShellQuote(ocCfg),
 		msb.ShellQuote(geminiDir), msb.ShellQuote(geminiCfg), msb.ShellQuote(cfgDir), msb.ShellQuote(ocCfg),
 		msb.ShellQuote(geminiAgents), msb.ShellQuote(ocAgents), msb.ShellQuote(geminiRules),
-	) + stagePart + remotePart + fmt.Sprintf(`if [ -f %s ]; then
+	) + stagePart + extraPart.String() + fmt.Sprintf(`if [ -f %s ]; then
   chmod 0444 %s
 fi
 if [ -s %s ]; then

@@ -1706,10 +1706,11 @@ func TestGuestMountScriptsSyntaxAndSymlinkGuards(t *testing.T) {
 	}{
 		{"skills", BuildGuestSkillsMountScript()},
 		{"rules_default", BuildGuestRulesMountScript()},
-		{"rules_false_false", BuildGuestRulesMountScriptWithOptions(false, false)},
-		{"rules_false_true", BuildGuestRulesMountScriptWithOptions(false, true)},
-		{"rules_true_false", BuildGuestRulesMountScriptWithOptions(true, false)},
-		{"rules_true_true", BuildGuestRulesMountScriptWithOptions(true, true)},
+		{"rules_false_false_false", BuildGuestRulesMountScriptWithOptions(false, false, false)},
+		{"rules_false_true_false", BuildGuestRulesMountScriptWithOptions(false, true, false)},
+		{"rules_false_false_true", BuildGuestRulesMountScriptWithOptions(false, false, true)},
+		{"rules_true_false_false", BuildGuestRulesMountScriptWithOptions(true, false, false)},
+		{"rules_true_true_true", BuildGuestRulesMountScriptWithOptions(true, true, true)},
 		{"agents", BuildGuestAgentsMountScript()},
 		{"profile", BuildGuestProfileMountScript()},
 	}
@@ -1741,37 +1742,43 @@ func TestGuestMountScriptsSyntaxAndSymlinkGuards(t *testing.T) {
 		{
 			name: "rules/home", linkPath: nil,
 			buildFunc: func(h string) string {
-				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true)
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true, true)
 			},
 		},
 		{
 			name: "rules/.gemini", linkPath: []string{".gemini"},
 			buildFunc: func(h string) string {
-				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true)
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true, true)
 			},
 		},
 		{
 			name: "rules/.gemini/config", mkDirs: []string{".gemini"}, linkPath: []string{".gemini", "config"},
 			buildFunc: func(h string) string {
-				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true)
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true, true)
 			},
 		},
 		{
 			name: "rules/.config", linkPath: []string{".config"},
 			buildFunc: func(h string) string {
-				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true)
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true, true)
 			},
 		},
 		{
 			name: "rules/.config/opencode", mkDirs: []string{".config"}, linkPath: []string{".config", "opencode"},
 			buildFunc: func(h string) string {
-				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true)
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), true, true, true)
 			},
 		},
 		{
 			name: "rules/.agbox-remote", linkPath: []string{".agbox-remote"},
 			buildFunc: func(h string) string {
-				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), false, true)
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), false, true, false)
+			},
+		},
+		{
+			name: "rules/.agbox-proxy", linkPath: []string{".agbox-proxy"},
+			buildFunc: func(h string) string {
+				return buildGuestRulesMountScriptForHome(h, filepath.Join(h, ".agbox-rules"), filepath.Join(h, "stage"), false, false, true)
 			},
 		},
 		// Profile script intermediate directories.
@@ -1846,7 +1853,7 @@ func TestGuestMountScriptsSyntaxAndSymlinkGuards(t *testing.T) {
 	}
 	pathEnv := "PATH=" + fakeBin + ":" + os.Getenv("PATH")
 
-	t.Run("rules_options/false_true", func(t *testing.T) {
+	t.Run("rules_options/false_true_false", func(t *testing.T) {
 		home := t.TempDir()
 		remoteDir := filepath.Join(home, ".agbox-remote")
 		if err := os.MkdirAll(remoteDir, 0o700); err != nil {
@@ -1856,11 +1863,11 @@ func TestGuestMountScriptsSyntaxAndSymlinkGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 		stageDir := filepath.Join(t.TempDir(), "stage")
-		script := buildGuestRulesMountScriptForHome(home, filepath.Join(home, ".agbox-rules"), stageDir, false, true)
+		script := buildGuestRulesMountScriptForHome(home, filepath.Join(home, ".agbox-rules"), stageDir, false, true, false)
 		cmd := exec.Command("/bin/sh", "-c", script)
 		cmd.Env = append(os.Environ(), pathEnv)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("rules(false, true) failed: %v (%s)", err, string(out))
+			t.Fatalf("rules(false, true, false) failed: %v (%s)", err, string(out))
 		}
 		staged, err := os.ReadFile(filepath.Join(stageDir, "AGENTS.md"))
 		if err != nil {
@@ -1871,14 +1878,43 @@ func TestGuestMountScriptsSyntaxAndSymlinkGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("rules_options/true_true", func(t *testing.T) {
+	t.Run("rules_options/false_false_true", func(t *testing.T) {
+		home := t.TempDir()
+		proxyDir := filepath.Join(home, ".agbox-proxy")
+		if err := os.MkdirAll(proxyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proxyDir, "INSTRUCTIONS.md"), []byte("# Proxy Instructions\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stageDir := filepath.Join(t.TempDir(), "stage")
+		script := buildGuestRulesMountScriptForHome(home, filepath.Join(home, ".agbox-rules"), stageDir, false, false, true)
+		cmd := exec.Command("/bin/sh", "-c", script)
+		cmd.Env = append(os.Environ(), pathEnv)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("rules(false, false, true) failed: %v (%s)", err, string(out))
+		}
+		staged, err := os.ReadFile(filepath.Join(stageDir, "AGENTS.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(string(staged)) != "# Proxy Instructions" {
+			t.Errorf("staged AGENTS.md = %q, want proxy instructions", string(staged))
+		}
+	})
+
+	t.Run("rules_options/true_true_true", func(t *testing.T) {
 		home := t.TempDir()
 		rulesSrc := filepath.Join(home, ".agbox-rules")
 		remoteDir := filepath.Join(home, ".agbox-remote")
+		proxyDir := filepath.Join(home, ".agbox-proxy")
 		if err := os.MkdirAll(rulesSrc, 0o700); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.MkdirAll(remoteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(proxyDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(rulesSrc, "AGENTS.md"), []byte("# Base Rule\n"), 0o644); err != nil {
@@ -1887,23 +1923,27 @@ func TestGuestMountScriptsSyntaxAndSymlinkGuards(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(remoteDir, "INSTRUCTIONS.md"), []byte("# Remote Instructions\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(filepath.Join(proxyDir, "INSTRUCTIONS.md"), []byte("# Proxy Instructions\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		stageDir := filepath.Join(t.TempDir(), "stage")
-		script := buildGuestRulesMountScriptForHome(home, rulesSrc, stageDir, true, true)
+		script := buildGuestRulesMountScriptForHome(home, rulesSrc, stageDir, true, true, true)
 		cmd := exec.Command("/bin/sh", "-c", script)
 		cmd.Env = append(os.Environ(), pathEnv)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("rules(true, true) failed: %v (%s)", err, string(out))
+			t.Fatalf("rules(true, true, true) failed: %v (%s)", err, string(out))
 		}
 		staged, err := os.ReadFile(filepath.Join(stageDir, "AGENTS.md"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		got := string(staged)
-		if !strings.Contains(got, "# Base Rule") || !strings.Contains(got, "# Remote Instructions") {
+		if !strings.Contains(got, "# Base Rule") || !strings.Contains(got, "# Remote Instructions") || !strings.Contains(got, "# Proxy Instructions") {
 			t.Errorf("staged AGENTS.md missing combined content: %q", got)
 		}
-		if strings.Index(got, "# Base Rule") > strings.Index(got, "# Remote Instructions") {
-			t.Errorf("expected base rule before remote instructions: %q", got)
+		if strings.Index(got, "# Base Rule") > strings.Index(got, "# Remote Instructions") ||
+			strings.Index(got, "# Remote Instructions") > strings.Index(got, "# Proxy Instructions") {
+			t.Errorf("expected base rule, then remote instructions, then proxy instructions: %q", got)
 		}
 	})
 }

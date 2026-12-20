@@ -841,6 +841,16 @@ func TestRunProxyGuestEnvByNetworkMode(t *testing.T) {
 			if hasGlobal != tc.wantGlobalProxy {
 				t.Fatalf("global HTTP_PROXY exported = %v, want %v for args %v", hasGlobal, tc.wantGlobalProxy, tc.args)
 			}
+			var sawProxyInstrMerge bool
+			for _, call := range fakeMSB.calls {
+				if strings.Contains(strings.Join(call.Args, " "), "/home/agent/.agbox-proxy/INSTRUCTIONS.md") {
+					sawProxyInstrMerge = true
+					break
+				}
+			}
+			if !sawProxyInstrMerge {
+				t.Fatalf("expected /home/agent/.agbox-proxy/INSTRUCTIONS.md merge into AGENTS.md for args %v", tc.args)
+			}
 		})
 	}
 }

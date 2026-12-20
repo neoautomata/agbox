@@ -579,8 +579,9 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 			describeProxyNetMode(opts.NoNet, opts.NetSpecs), runSandbox)
 	}
 	includeRemoteInstr := remoteBridge && !opts.NoRules
-	if mountRules || includeRemoteInstr {
-		if err := a.setupGuestRulesWithOptions(runCtx, runSandbox, mountRules, includeRemoteInstr); err != nil {
+	includeProxyInstr := proxyBridge && !opts.NoRules
+	if mountRules || includeRemoteInstr || includeProxyInstr {
+		if err := a.setupGuestRulesWithOptions(runCtx, runSandbox, mountRules, includeRemoteInstr, includeProxyInstr); err != nil {
 			return err
 		}
 	}
