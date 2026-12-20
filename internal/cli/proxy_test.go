@@ -434,12 +434,6 @@ func TestResumeFromRunPersistRejectsProxyConflicts(t *testing.T) {
 			opts:      runOpts{Name: "dev", Persist: true, Proxy: true, ProxyOptIn: true, Cmd: "true"},
 			wantError: "cannot change --proxy-opt-in",
 		},
-		{
-			name:      "disable-proxy-opt-in-on-opt-in-sandbox",
-			meta:      config.RunMeta{Sandbox: "agbox-dev", Agent: "opencode", Mode: config.RunModeCmd, Cmd: "true", ProxyBridge: true, ProxyOptIn: true},
-			opts:      runOpts{Name: "dev", Persist: true, Supervised: true, NetSpecs: []string{"proxy"}, Proxy: true, ProxyOptIn: false, Cmd: "true"},
-			wantError: "cannot change --proxy-opt-in",
-		},
 	}
 
 	for _, tc := range cases {

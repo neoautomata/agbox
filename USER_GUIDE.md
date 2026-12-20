@@ -552,7 +552,7 @@ Rules for `agbox service`:
 - `agbox service enable` activates `systemd-logind` user linger (`loginctl enable-linger <user>`) unless you pass `--no-linger`. If polkit blocks unprivileged linger, run `sudo loginctl enable-linger <user>` once. Services then start at boot without login and survive logout.
 - Saved `agbox auth` credentials stream automatically at boot. Every `--env-file` must be a regular file with mode `0600` or stricter and zero symlinks. `agbox` never writes secrets into `agbox@.service`.
 - After an unclean host reboot, the supervisor recovers stopped `--persist` sandboxes and deletes stale ephemeral sandboxes before startup.
-- `agbox service set` applies share edits live to a running Workspace Hub and updates `run.meta`. On supervised `--persist` restarts, `agbox` reconciles Workspace Hub shares from the service spec. `agbox service show` reports any remaining share or VM-level drift.
+- `agbox service set` applies share edits live to a running Workspace Hub and updates `run.meta`. On supervised `--persist` restarts, `agbox` reconciles Workspace Hub shares, `--proxy-policy`, `--proxy-opt-in`, and `--auth`/`--skills`/`--rules`/`--agent-cache` toggles from the service spec. Pass `--recreate` to `agbox service set` to stop, delete the `--persist` sandbox, and restart for VM-level changes (`--cpus`, `--memory`, `--net`, `--proxy`, `--remote`, `--port`). `agbox service show` reports share, restartable, and VM-level drift.
 
 ## 8. Run approved commands on a remote machine
 

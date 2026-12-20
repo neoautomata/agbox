@@ -556,6 +556,10 @@ type RunMeta struct {
 	ProxyBridge     bool          `json:"proxy_bridge,omitempty"`
 	ProxyPolicy     string        `json:"proxy_policy,omitempty"`
 	ProxyOptIn      bool          `json:"proxy_opt_in,omitempty"`
+	CPUs            string        `json:"cpus,omitempty"`
+	Memory          string        `json:"memory,omitempty"`
+	NoNet           bool          `json:"no_net,omitempty"`
+	NetSpecs        []string      `json:"net_specs,omitempty"`
 	Shares          []ShareRecord `json:"shares,omitempty"`
 }
 

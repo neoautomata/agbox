@@ -52,6 +52,7 @@ func (a *appRuntime) update(ctx context.Context, args []string) error {
 			return err
 		}
 		a.logf("Deleted cached %s agent update(s) from %s.", opts.Target, agentsDir)
+		a.notifyServicesOfGlobalChange("agents")
 		return nil
 	}
 
@@ -164,6 +165,7 @@ func (a *appRuntime) update(ctx context.Context, args []string) error {
 		a.logf("Cached %s (%s, sha256:%s) in %s.", ag, info.Version, shortSHA256(info.SHA256), agentsDir)
 	}
 
+	a.notifyServicesOfGlobalChange("agents")
 	return nil
 }
 

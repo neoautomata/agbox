@@ -22,6 +22,7 @@ type serviceSetOpts struct {
 	AllowRoot       bool
 	Name            string
 	Restart         bool
+	Recreate        bool
 	HasAnyChange    bool
 	SetCPUs         bool
 	CPUs            string
@@ -274,6 +275,8 @@ func parseServiceSetArgs(opts serviceOpts, args []string) (serviceOpts, error) {
 			set.AllowRoot = true
 		case "--restart":
 			set.Restart = true
+		case "--recreate":
+			set.Recreate = true
 		case "--clear-shares":
 			set.ClearShares = true
 			set.HasAnyChange = true
@@ -524,7 +527,7 @@ func parseServiceSetArgs(opts serviceOpts, args []string) (serviceOpts, error) {
 	if set.SetMaskMode && set.MaskMode == config.MaskOff && set.SetShareHub && set.ShareHub {
 		return serviceOpts{}, errors.New("conflicting options: cannot combine --no-mask and --share-hub")
 	}
-	if !set.HasAnyChange {
+	if !set.HasAnyChange && !set.Recreate {
 		return serviceOpts{}, errors.New("specify at least one setting to change (run 'agbox service --help')")
 	}
 	set.Name = validName
@@ -861,9 +864,50 @@ func (a *appRuntime) detectServiceDrift(rawSpec service.Spec) []string {
 		drifts = append(drifts, fmt.Sprintf("shares differ between service spec and sandbox %s (run 'agbox service restart %s' to reconcile)", sandbox, configured.Name))
 	}
 
-	// Compare VM-level settings for persistent sandboxes.
+	// Compare restart-reconcilable settings and VM-level settings.
+	var restartDiffs []string
+	var vmDiffs []string
+
+	cfgProxy := configured.Proxy || (!configured.NoProxy && a.Env.ProxyDefault && !configured.NoNet && !hasNetNoneOrDenySpec(configured.NetSpecs))
+	if cfgProxy && meta.ProxyBridge {
+		if configured.ProxyPolicy != "" && filepath.Clean(configured.ProxyPolicy) != filepath.Clean(meta.ProxyPolicy) {
+			restartDiffs = append(restartDiffs, "proxy_policy")
+		}
+		cfgProxyOptIn := effectiveProxyOptIn(configured.NoNet, configured.NetSpecs, configured.ProxyOptIn)
+		if cfgProxyOptIn != meta.ProxyOptIn {
+			restartDiffs = append(restartDiffs, "proxy_opt_in")
+		}
+	}
+	if configured.NoAuth != meta.NoAuth {
+		restartDiffs = append(restartDiffs, "auth")
+	}
+	if configured.NoSkills != meta.NoSkills && meta.SkillsMounted {
+		restartDiffs = append(restartDiffs, "skills")
+	}
+	if configured.NoRules != meta.NoRules && meta.RulesMounted {
+		restartDiffs = append(restartDiffs, "rules")
+	}
+	if configured.NoAgentCache != meta.NoAgentCache && meta.AgentsMounted {
+		restartDiffs = append(restartDiffs, "agent_cache")
+	}
+	if len(restartDiffs) > 0 {
+		drifts = append(drifts, fmt.Sprintf("settings (%s) differ from sandbox %s (run 'agbox service restart %s' to apply)",
+			strings.Join(restartDiffs, ", "), sandbox, configured.Name))
+	}
+
 	if configured.Persist {
-		var vmDiffs []string
+		cfgCPUs := defaultStr(configured.CPUs, a.Env.CPUs)
+		if meta.CPUs != "" && cfgCPUs != meta.CPUs {
+			vmDiffs = append(vmDiffs, "cpus")
+		}
+		cfgMemory := defaultStr(configured.Memory, a.Env.Memory)
+		if meta.Memory != "" && cfgMemory != meta.Memory {
+			vmDiffs = append(vmDiffs, "memory")
+		}
+		if (meta.CPUs != "" || meta.NoNet || len(meta.NetSpecs) > 0 || configured.NoNet || len(configured.NetSpecs) > 0) &&
+			(configured.NoNet != meta.NoNet || !slices.Equal(configured.NetSpecs, meta.NetSpecs)) {
+			vmDiffs = append(vmDiffs, "network")
+		}
 		if meta.MaskMode != "" && meta.MaskMode != cfgMaskMode {
 			vmDiffs = append(vmDiffs, "mask_mode")
 		}
@@ -875,24 +919,30 @@ func (a *appRuntime) detectServiceDrift(rawSpec service.Spec) []string {
 		if (meta.RemoteBridge || meta.NoRemote) && meta.RemoteBridge != cfgRemote {
 			vmDiffs = append(vmDiffs, "remote")
 		}
-		cfgProxy := configured.Proxy || (!configured.NoProxy && a.Env.ProxyDefault && !configured.NoNet && !hasNetNoneOrDenySpec(configured.NetSpecs))
 		if (meta.ProxyBridge || meta.NoProxy) && meta.ProxyBridge != cfgProxy {
 			vmDiffs = append(vmDiffs, "proxy")
-		} else if cfgProxy && meta.ProxyBridge {
-			if configured.ProxyPolicy != "" && filepath.Clean(configured.ProxyPolicy) != filepath.Clean(meta.ProxyPolicy) {
-				vmDiffs = append(vmDiffs, "proxy_policy")
-			}
-			cfgProxyOptIn := effectiveProxyOptIn(configured.NoNet, configured.NetSpecs, configured.ProxyOptIn)
-			if cfgProxyOptIn != meta.ProxyOptIn {
-				vmDiffs = append(vmDiffs, "proxy_opt_in")
-			}
 		}
 		if configured.Port > 0 && meta.Port > 0 && configured.Port != meta.Port {
 			vmDiffs = append(vmDiffs, "port")
 		}
+		if !configured.NoSkills && !meta.SkillsMounted {
+			if names, sErr := persist.InspectSkillsDir(filepath.Join(a.Env.DataDir, "skills")); sErr == nil && len(names) > 0 {
+				vmDiffs = append(vmDiffs, "skills (mount missing)")
+			}
+		}
+		if !configured.NoRules && !meta.RulesMounted {
+			if names, rErr := persist.InspectRulesDir(filepath.Join(a.Env.DataDir, "rules")); rErr == nil && len(names) > 0 {
+				vmDiffs = append(vmDiffs, "rules (mount missing)")
+			}
+		}
+		if !configured.NoAgentCache && !meta.AgentsMounted {
+			if cached, aErr := persist.InspectAgentsDir(filepath.Join(a.Env.DataDir, "agents")); aErr == nil && len(cached) > 0 {
+				vmDiffs = append(vmDiffs, "agent_cache (mount missing)")
+			}
+		}
 		if len(vmDiffs) > 0 {
-			drifts = append(drifts, fmt.Sprintf("VM settings (%s) differ from persistent sandbox %s (run 'agbox stop %s && agbox service restart %s' to apply)",
-				strings.Join(vmDiffs, ", "), sandbox, sandbox, configured.Name))
+			drifts = append(drifts, fmt.Sprintf("VM settings (%s) differ from persistent sandbox %s (run 'agbox service set %s --recreate' or 'agbox stop %s && agbox service restart %s' to apply)",
+				strings.Join(vmDiffs, ", "), sandbox, configured.Name, sandbox, configured.Name))
 		}
 	}
 
@@ -1030,16 +1080,20 @@ func (a *appRuntime) serviceSet(ctx context.Context, opts serviceOpts) error {
 		if spec.ProxyPolicy != "" {
 			spec.Proxy = true
 			spec.NoProxy = false
+			if persistMeta != nil && !persistMeta.ProxyBridge {
+				vmSettingChanged = true
+			}
 		}
-		vmSettingChanged = true
 	}
 	if set.SetProxyOptIn {
 		spec.ProxyOptIn = set.ProxyOptIn
 		if spec.ProxyOptIn {
 			spec.Proxy = true
 			spec.NoProxy = false
+			if persistMeta != nil && !persistMeta.ProxyBridge {
+				vmSettingChanged = true
+			}
 		}
-		vmSettingChanged = true
 	}
 	if set.SetNet {
 		spec.NoNet = set.NoNet
@@ -1230,14 +1284,110 @@ func (a *appRuntime) serviceSet(ctx context.Context, opts serviceOpts) error {
 	} else {
 		a.logf("Updated service %q.", spec.Name)
 	}
+	if set.Recreate {
+		return a.recreateServiceSandbox(ctx, spec, set.AllowRoot)
+	}
 	if spec.Persist && persistMeta != nil && vmSettingChanged {
 		sandbox := formatRunSandboxName(spec.Name, 0)
-		a.logf("Persistent sandbox %q already exists. Run 'agbox stop %s' and 'agbox service restart %s' to apply VM-level changes.", sandbox, sandbox, spec.Name)
+		if set.Restart {
+			a.warnf("Persistent sandbox %q will not apply VM-level changes on --restart alone. Run 'agbox service set %s --recreate' or 'agbox stop %s && agbox service restart %s'.",
+				sandbox, spec.Name, sandbox, spec.Name)
+		} else {
+			a.logf("Persistent sandbox %q already exists. Run 'agbox service set %s --recreate' or 'agbox stop %s && agbox service restart %s' to apply VM-level changes.",
+				sandbox, spec.Name, sandbox, spec.Name)
+		}
 	}
 	if set.Restart {
 		return a.serviceControl(ctx, spec.Name, "restart")
 	}
 	return nil
+}
+
+func (a *appRuntime) recreateServiceSandbox(ctx context.Context, spec service.Spec, allowRoot bool) error {
+	ctl := a.serviceController()
+	unit := service.UnitName(spec.Name)
+	if err := ctl.Stop(ctx, unit); err != nil && !isSystemdUnitNotFound(err) {
+		return fmt.Errorf("stop %s: %w", unit, err)
+	}
+	if spec.Persist {
+		sandbox := formatRunSandboxName(spec.Name, 0)
+		stopArgs := []string{}
+		if allowRoot {
+			stopArgs = append(stopArgs, "--allow-root")
+		}
+		stopArgs = append(stopArgs, sandbox)
+		if err := a.stop(ctx, stopArgs); err != nil && !strings.Contains(err.Error(), "does not exist") {
+			return fmt.Errorf("delete persistent sandbox %s: %w", sandbox, err)
+		}
+	}
+	return a.serviceControl(ctx, spec.Name, "restart")
+}
+
+func (a *appRuntime) notifyServicesOfGlobalChange(kind string) {
+	specs, err := service.ListSpecs(a.Env.DataDir)
+	if err != nil || len(specs) == 0 {
+		return
+	}
+	var needRestart []string
+	var needRecreate []string
+	for _, spec := range specs {
+		switch kind {
+		case "skills":
+			if spec.NoSkills {
+				continue
+			}
+		case "rules":
+			if spec.NoRules {
+				continue
+			}
+		case "agents":
+			if spec.NoAgentCache {
+				continue
+			}
+		}
+		sandbox := formatRunSandboxName(spec.Name, 0)
+		dirID, dErr := runDirIDFromSandbox(sandbox)
+		if dErr != nil {
+			continue
+		}
+		runDir := filepath.Join(a.Env.DataDir, "run", dirID)
+		var meta config.RunMeta
+		var hasMeta bool
+		if hasMarker(filepath.Join(runDir, "suspended")) {
+			if m, mErr := config.LoadRunMeta(filepath.Join(runDir, "suspended")); mErr == nil && m.Sandbox == sandbox {
+				meta = m
+				hasMeta = true
+			}
+		} else if m, mErr := config.LoadRunMeta(filepath.Join(runDir, "run.meta")); mErr == nil && m.Sandbox == sandbox {
+			meta = m
+			hasMeta = true
+		}
+		if !hasMeta {
+			continue
+		}
+		if spec.Persist {
+			mounted := false
+			switch kind {
+			case "skills":
+				mounted = meta.SkillsMounted
+			case "rules":
+				mounted = meta.RulesMounted
+			case "agents":
+				mounted = meta.AgentsMounted
+			}
+			if !mounted {
+				needRecreate = append(needRecreate, spec.Name)
+				continue
+			}
+		}
+		needRestart = append(needRestart, spec.Name)
+	}
+	if len(needRestart) > 0 {
+		a.logf("Active service(s) (%s) will pick up updated %s after 'agbox service restart <name>'.", strings.Join(needRestart, ", "), kind)
+	}
+	if len(needRecreate) > 0 {
+		a.logf("Persistent service(s) (%s) were created without a %s mount. Run 'agbox service set <name> --recreate' to attach it.", strings.Join(needRecreate, ", "), kind)
+	}
 }
 
 func shareRecordsFromTargets(targets []pathsec.ShareTarget, maskMode config.MaskMode) []config.ShareRecord {

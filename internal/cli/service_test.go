@@ -2402,3 +2402,146 @@ func TestServiceSetLiveHubSyncAndVMDriftDetection(t *testing.T) {
 		t.Fatalf("expected VM drift for remote in service show:\n%s", stdout.String())
 	}
 }
+
+func TestServiceDriftCPUMemNetSkillsAndRecreate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	home := t.TempDir()
+	dataDir := filepath.Join(home, ".local", "share", "agbox")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dataDir, "config")
+	if err := config.SaveFile(cfgPath, config.State{Snapshot: "agbox:v1", Agent: "opencode"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := service.SaveSpec(dataDir, service.Spec{
+		Name:     "driftsvc",
+		Mode:     config.RunModeCmd,
+		Cmd:      "sleep 60",
+		Persist:  true,
+		CPUs:     "4",
+		Memory:   "8G",
+		NetSpecs: []string{"private"},
+		MaskMode: config.MaskStrict,
+		NoAuth:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runDir := filepath.Join(dataDir, "run", "driftsvc")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	suspPath := filepath.Join(runDir, "suspended")
+	if err := config.SaveRunMeta(suspPath, config.RunMeta{
+		Sandbox:       "agbox-driftsvc",
+		Agent:         "opencode",
+		Mode:          config.RunModeCmd,
+		Cmd:           "sleep 60",
+		Persist:       true,
+		CPUs:          "2",
+		Memory:        "2G",
+		MaskMode:      config.MaskStrict,
+		WorkspaceHub:  true,
+		NoAuth:        false,
+		SkillsMounted: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a global skill so SkillsMounted=false is detected as missing mount drift.
+	skillSrc := filepath.Join(home, "my-skill")
+	if err := os.MkdirAll(skillSrc, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillSrc, "SKILL.md"), []byte("# Skill\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	var msbDeletes []string
+	ctl := &fakeServiceCtl{}
+	app := &appRuntime{
+		Env: config.Env{
+			HomeReal:      home,
+			DataDir:       dataDir,
+			ConfigFile:    cfgPath,
+			MSBHome:       filepath.Join(home, ".microsandbox"),
+			MaskVCS:       config.MaskStrict,
+			CPUs:          "2",
+			Memory:        "2G",
+			RemoteDefault: false,
+		},
+		MSB: &serviceFakeRunner{
+			fn: func(_ context.Context, req msb.CommandRequest) (msb.CommandResult, error) {
+				if len(req.Args) > 0 && req.Args[0] == "ls" {
+					return msb.CommandResult{Stdout: "NAME\tSTATUS\nagbox-driftsvc\tstopped\n"}, nil
+				}
+				if len(req.Args) > 1 && req.Args[0] == "rm" {
+					msbDeletes = append(msbDeletes, req.Args[len(req.Args)-1])
+				}
+				return msb.CommandResult{}, nil
+			},
+		},
+		ServiceCtl: ctl,
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+		GetEUID:    func() int { return 1000 },
+		GetEGID:    func() int { return 1000 },
+		CheckKVM:   func() error { return nil },
+	}
+
+	// 1. agbox skills add notifies about persistent service missing a skills mount.
+	if rc := app.dispatch(ctx, []string{"skills", "add", skillSrc}); rc != 0 {
+		t.Fatalf("skills add failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "driftsvc") || !strings.Contains(stdout.String(), "--recreate") {
+		t.Fatalf("expected skills add to notify about driftsvc needing --recreate, got:\n%s", stdout.String())
+	}
+
+	// 2. service show reports both restart-reconcilable (auth) and VM-level (cpus, memory, network, skills) drift.
+	stdout.Reset()
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "show", "driftsvc"}); rc != 0 {
+		t.Fatalf("service show failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"settings (auth) differ from sandbox agbox-driftsvc",
+		"cpus",
+		"memory",
+		"network",
+		"skills (mount missing)",
+		"--recreate",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("service show missing %q:\n%s", want, out)
+		}
+	}
+
+	// 3. service set --cpus 6 --restart warns that --restart alone will not apply VM-level changes.
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "set", "driftsvc", "--cpus", "6", "--restart"}); rc != 0 {
+		t.Fatalf("service set --restart failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "will not apply VM-level changes on --restart alone") {
+		t.Fatalf("expected warning on --restart with VM-level changes, got:\n%s", stderr.String())
+	}
+
+	// 4. service set --recreate stops unit, deletes persistent sandbox, and restarts unit.
+	stderr.Reset()
+	if rc := app.dispatch(ctx, []string{"service", "set", "driftsvc", "--recreate"}); rc != 0 {
+		t.Fatalf("service set --recreate failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !slices.Contains(msbDeletes, "agbox-driftsvc") {
+		t.Fatalf("expected --recreate to delete agbox-driftsvc, got deletes=%v", msbDeletes)
+	}
+	ctl.mu.Lock()
+	calls := strings.Join(ctl.calls, ",")
+	ctl.mu.Unlock()
+	if !strings.Contains(calls, "stop agbox@driftsvc.service") || !strings.Contains(calls, "restart agbox@driftsvc.service") {
+		t.Fatalf("expected stop and restart calls on --recreate, got %s", calls)
+	}
+}

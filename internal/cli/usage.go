@@ -288,6 +288,7 @@ func serviceUsageText() string {
         --agent-cache / --no-agent-cache
                                  Enable or disable cached agent binaries
         --restart                Restart agbox@<name>.service after saving
+        --recreate               Stop, delete any --persist sandbox, and restart agbox@<name>.service
 
   agbox service [--allow-root] add [service-opts] <name> [run-opts] [agent] [path[:opts]...]
       Save a headless service spec in $DATA_DIR/services/<name>.json. Install agbox@.service.

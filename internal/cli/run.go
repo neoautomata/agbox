@@ -509,6 +509,8 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 		}
 	}
 
+	cpus := defaultStr(opts.CPUs, a.Env.CPUs)
+	memory := defaultStr(opts.Memory, a.Env.Memory)
 	proxyOptIn := effectiveProxyOptIn(opts.NoNet, opts.NetSpecs, opts.ProxyOptIn)
 	meta.WorkspaceHub = workspaceHub
 	meta.RemoteBridge = remoteBridge
@@ -517,13 +519,15 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 	meta.NoProxy = opts.NoProxy || !proxyBridge
 	meta.ProxyPolicy = proxyPolicyPath
 	meta.ProxyOptIn = proxyBridge && proxyOptIn
+	meta.CPUs = cpus
+	meta.Memory = memory
+	meta.NoNet = opts.NoNet
+	meta.NetSpecs = append([]string(nil), opts.NetSpecs...)
 	meta.Shares = shareRecords
 	if err := config.SaveRunMeta(metaPath, meta); err != nil {
 		return fmt.Errorf("write run metadata: %w", err)
 	}
 
-	cpus := defaultStr(opts.CPUs, a.Env.CPUs)
-	memory := defaultStr(opts.Memory, a.Env.Memory)
 	var ports []string
 	if runMode == config.RunModeServe {
 		ports = []string{fmt.Sprintf("127.0.0.1:%d:%d", port, config.GuestPort)}

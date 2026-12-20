@@ -629,7 +629,7 @@ func completeServiceSet(tail []string, cur string, p Providers) Result {
 		"--port", "--cmd", "--agent",
 		"--env-file", "--clear-env-file",
 		"--auth", "--no-auth", "--skills", "--no-skills", "--rules", "--no-rules", "--agent-cache", "--no-agent-cache",
-		"--restart", "--allow-root", "-h", "--help",
+		"--restart", "--recreate", "--allow-root", "-h", "--help",
 	}
 	valFlags := map[string]bool{
 		"--cpus":         true,

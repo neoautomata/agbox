@@ -193,6 +193,7 @@ func (a *appRuntime) skills(ctx context.Context, args []string) error {
 			return err
 		}
 		a.logf("Installed global skill %q in %s.", name, filepath.Join(skillsDir, name))
+		a.notifyServicesOfGlobalChange("skills")
 		return nil
 
 	case "rm":
@@ -200,6 +201,7 @@ func (a *appRuntime) skills(ctx context.Context, args []string) error {
 			return err
 		}
 		a.logf("Deleted global skill %q.", opts.Target)
+		a.notifyServicesOfGlobalChange("skills")
 		return nil
 	}
 	return nil
@@ -243,6 +245,7 @@ func (a *appRuntime) rules(ctx context.Context, args []string) error {
 			a.warnf("Rule %q is %d bytes. Antigravity truncates single rule files above %d bytes.", name, size, persist.AgyRuleWarnBytes)
 		}
 		a.logf("Installed global rule %q in %s.", name, filepath.Join(rulesDir, name+".md"))
+		a.notifyServicesOfGlobalChange("rules")
 		return nil
 
 	case "show":
@@ -299,12 +302,14 @@ func (a *appRuntime) rules(ctx context.Context, args []string) error {
 				return err
 			}
 			a.logf("Deleted all global rules from %s.", rulesDir)
+			a.notifyServicesOfGlobalChange("rules")
 			return nil
 		}
 		if err := persist.RemoveRule(rulesDir, opts.Target); err != nil {
 			return err
 		}
 		a.logf("Deleted global rule %q.", opts.Target)
+		a.notifyServicesOfGlobalChange("rules")
 		return nil
 	}
 	return nil
@@ -755,17 +760,12 @@ func (a *appRuntime) resumeFromRunPersist(ctx context.Context, runSandbox, dirID
 		metaLock.unlock()
 		return fmt.Errorf("cannot change --proxy or --no-proxy when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
 	}
-	if opts.ProxyPolicy != "" && (meta.ProxyPolicy == "" || filepath.Clean(opts.ProxyPolicy) != filepath.Clean(meta.ProxyPolicy)) {
-		metaLock.unlock()
-		return fmt.Errorf("cannot change --proxy-policy when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
-	}
-	if meta.ProxyBridge {
-		if opts.Supervised {
-			if effectiveProxyOptIn(opts.NoNet, opts.NetSpecs, opts.ProxyOptIn) != meta.ProxyOptIn {
-				metaLock.unlock()
-				return fmt.Errorf("cannot change --proxy-opt-in when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
-			}
-		} else if opts.ProxyOptIn && !meta.ProxyOptIn {
+	if !opts.Supervised {
+		if opts.ProxyPolicy != "" && (meta.ProxyPolicy == "" || filepath.Clean(opts.ProxyPolicy) != filepath.Clean(meta.ProxyPolicy)) {
+			metaLock.unlock()
+			return fmt.Errorf("cannot change --proxy-policy when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
+		}
+		if meta.ProxyBridge && opts.ProxyOptIn && !meta.ProxyOptIn {
 			metaLock.unlock()
 			return fmt.Errorf("cannot change --proxy-opt-in when resuming persistent sandbox %q. Run 'agbox stop %s' to recreate it", runSandbox, runSandbox)
 		}
@@ -825,25 +825,41 @@ func (a *appRuntime) resumeFromRunPersist(ctx context.Context, runSandbox, dirID
 	origRC := meta.RemoteControl
 	origAgent := meta.Agent
 
-	if opts.Supervised && meta.WorkspaceHub {
-		// Reconcile Workspace Hub shares from the service spec on supervised restart
-		// so deferred service edits apply and --transient shares are cleared.
-		if len(opts.Paths) == 0 && len(opts.ShareSpecs) == 0 {
-			meta.Shares = nil
-		} else {
-			validated, vErr := a.resolveRunShareTargets(opts)
-			if vErr != nil {
+	if opts.Supervised {
+		// Reconcile settings that take effect on restart without recreating the VM.
+		meta.NoAuth = opts.NoAuth
+		meta.NoSkills = opts.NoSkills
+		meta.NoRules = opts.NoRules
+		meta.NoAgentCache = opts.NoAgentCache
+		if meta.ProxyBridge {
+			proxyPolicyPath, pErr := resolveProxyPolicyPath(opts.ProxyPolicy, a.Env.DataDir, opts.AllowRoot || a.Env.AllowRoot)
+			if pErr != nil {
 				metaLock.unlock()
-				return vErr
+				return pErr
 			}
-			maskMode := meta.MaskMode
-			if maskMode == "" {
-				maskMode = opts.MaskMode
+			meta.ProxyPolicy = proxyPolicyPath
+			meta.ProxyOptIn = effectiveProxyOptIn(opts.NoNet, opts.NetSpecs, opts.ProxyOptIn)
+		}
+		if meta.WorkspaceHub {
+			// Reconcile Workspace Hub shares from the service spec on supervised restart
+			// so deferred service edits apply and --transient shares are cleared.
+			if len(opts.Paths) == 0 && len(opts.ShareSpecs) == 0 {
+				meta.Shares = nil
+			} else {
+				validated, vErr := a.resolveRunShareTargets(opts)
+				if vErr != nil {
+					metaLock.unlock()
+					return vErr
+				}
+				maskMode := meta.MaskMode
+				if maskMode == "" {
+					maskMode = opts.MaskMode
+				}
+				if maskMode == "" {
+					maskMode = config.MaskStrict
+				}
+				meta.Shares = shareRecordsFromTargets(validated, maskMode)
 			}
-			if maskMode == "" {
-				maskMode = config.MaskStrict
-			}
-			meta.Shares = shareRecordsFromTargets(validated, maskMode)
 		}
 	}
 
