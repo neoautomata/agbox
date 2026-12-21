@@ -171,7 +171,7 @@ func newServiceTestApp(t *testing.T, svcCtl *fakeServiceCtl, fakeMSB msb.Runner)
 	}
 	if err := config.SaveFile(filepath.Join(dataDir, "config"), config.State{
 		Agent:    "both",
-		Image:    "debian:bookworm",
+		Image:    "debian:trixie",
 		Snapshot: "agbox:v1",
 	}); err != nil {
 		t.Fatal(err)

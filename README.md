@@ -26,7 +26,7 @@ The [User Guide](USER_GUIDE.md) describes workflows, package categories, share o
 ## Quick Start
 
 > [!NOTE]
-> Host requirements: Linux with `/dev/kvm` (Debian or Ubuntu target), `glibc` 2.28 or newer, Go, and `fuse3`.
+> Host requirements: Linux with `/dev/kvm` (Debian or Ubuntu target), `glibc` 2.28 or newer, Go 1.26 or newer, and `fuse3`.
 
 ### 1. Install and check the host
 
@@ -38,7 +38,7 @@ Run the installer as your normal user. Pass `--allow-root` when you run it as `r
 
 The installer runs these steps:
 
-1. It checks `glibc` (2.28 or newer), `go`, and `fusermount3` (or `fusermount`).
+1. It checks `glibc` (2.28 or newer), `go` (1.26 or newer), and `fusermount3` (or `fusermount`).
 1. It downloads the `msb` installer over HTTPS (TLS 1.2 or newer) if `msb` is missing.
 1. It builds a static `agbox` binary and installs it atomically in `~/.local/bin` (`/usr/local/bin` for `root`).
 1. It installs the default sandbox rules (`AGBOX_ENV_RULES.md`) into `~/.local/share/agbox/rules`.

@@ -1248,7 +1248,7 @@ func GuestEnvFlags() []string {
 const KeyLoaderPrefix = "test -f /etc/profile.d/agbox-path.sh && . /etc/profile.d/agbox-path.sh; test -f " + config.GuestKeysFile + " && . " + config.GuestKeysFile + ";"
 
 // ProvisionGuestUserScript returns a bash script that prepares user agent (1000:1000) with sudo.
-// It handles node:24-bookworm-slim (UID 1000 is node) and debian:bookworm-slim.
+// It handles node:24-trixie-slim (UID 1000 is node) and debian:trixie-slim.
 func ProvisionGuestUserScript() string {
 	return `set -euo pipefail
 if ! command -v sudo >/dev/null 2>&1; then

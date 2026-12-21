@@ -197,7 +197,7 @@ func TestRemoteBridgeRunResumeAndServiceLifecycle(t *testing.T) {
 	ctx := context.Background()
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -351,7 +351,7 @@ func TestRemoteBridgeRunResumeAndServiceLifecycle(t *testing.T) {
 	colonCfg := filepath.Join(colonDataDir, "config")
 	if err := config.SaveFile(colonCfg, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {

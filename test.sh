@@ -2725,7 +2725,7 @@ EOF
   chmod 0700 "${prune_data}" "${prune_msb}" "${prune_msb}/state"
   cat > "${prune_data}/config" <<'EOF'
 agent=opencode
-image=node:24-bookworm-slim
+image=node:24-trixie-slim
 snapshot=agbox:v2
 snap_count=2
 EOF

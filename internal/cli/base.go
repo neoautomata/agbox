@@ -149,9 +149,9 @@ func (a *appRuntime) createBase(ctx context.Context, args []string) error {
 		}
 	}
 
-	image := "debian:bookworm-slim"
+	image := "debian:trixie-slim"
 	if opts.Agent == "opencode" || opts.Agent == "both" {
-		image = "node:24-bookworm-slim"
+		image = "node:24-trixie-slim"
 	}
 
 	a.logf("Creating base sandbox %q from %s (%s vCPU, %s, %s disk)...",

@@ -522,15 +522,15 @@ func TestBuildCreateAndRestoreAndExecArgs(t *testing.T) {
 	if _, err := BuildCreateArgs(CreateOpts{Name: "agbox-base"}); err == nil {
 		t.Fatal("expected error when Image is empty")
 	}
-	if _, err := BuildCreateArgs(CreateOpts{Image: "debian:bookworm-slim"}); err == nil {
+	if _, err := BuildCreateArgs(CreateOpts{Image: "debian:trixie-slim"}); err == nil {
 		t.Fatal("expected error when Name is empty")
 	}
-	if _, err := BuildCreateArgs(CreateOpts{Image: "debian:bookworm-slim", Name: "agbox-base", NetSpecs: []string{"bad-spec"}}); err == nil {
+	if _, err := BuildCreateArgs(CreateOpts{Image: "debian:trixie-slim", Name: "agbox-base", NetSpecs: []string{"bad-spec"}}); err == nil {
 		t.Fatal("expected BuildCreateArgs to propagate invalid NetSpecs error")
 	}
 
 	createArgs, err := BuildCreateArgs(CreateOpts{
-		Image:    "node:24-bookworm-slim",
+		Image:    "node:24-trixie-slim",
 		Name:     "agbox-base",
 		RootDisk: "8G",
 		Workdir:  "/workspace",
@@ -541,7 +541,7 @@ func TestBuildCreateAndRestoreAndExecArgs(t *testing.T) {
 	assertAllNetRuleTokensValid(t, createArgs)
 	createJoined := strings.Join(createArgs, " ")
 	for _, want := range []string{
-		"create node:24-bookworm-slim --name agbox-base --cpus 4 --memory 8G --root-disk 8G --workdir /workspace --mkdir /workspace",
+		"create node:24-trixie-slim --name agbox-base --cpus 4 --memory 8G --root-disk 8G --workdir /workspace --mkdir /workspace",
 		"--net-default deny",
 		"--net-rule allow@dns",
 		"--net-rule deny@meta",
@@ -802,8 +802,8 @@ func TestParseSandboxAndSnapshotLists(t *testing.T) {
 
 	realLS := `
 NAME          IMAGE                     STATUS     CREATED
-agbox-blip    node:24-bookworm-slim     running    2026-11-14 14:59:39
-agbox-base    node:24-bookworm-slim     stopped    2026-11-14 14:49:18
+agbox-blip    node:24-trixie-slim     running    2026-11-14 14:59:39
+agbox-base    node:24-trixie-slim     stopped    2026-11-14 14:49:18
 agbox-running my-running-image:latest   stopped    2026-11-14 14:50:00
 `
 	realSBs := ParseSandboxList(realLS)
@@ -846,7 +846,7 @@ agbox-run-1234         running   2      2048 MiB
 	}
 
 	// Check ANSI escape stripping and fallback when no STATUS or STATE header exists.
-	fallbackLS := "NAME IMAGE INFO\nagbox-running node:24-bookworm-slim stopped\nagbox-ansi node:24-bookworm-slim \x1b[32mrunning\x1b[0m\n"
+	fallbackLS := "NAME IMAGE INFO\nagbox-running node:24-trixie-slim stopped\nagbox-ansi node:24-trixie-slim \x1b[32mrunning\x1b[0m\n"
 	fallbackSBs := ParseSandboxList(fallbackLS)
 	if sb, ok := FindSandbox(fallbackSBs, "agbox-running"); !ok || sb.Running {
 		t.Errorf("fallback agbox-running = %+v, ok=%v", sb, ok)
@@ -857,8 +857,8 @@ agbox-run-1234         running   2      2048 MiB
 
 	realSnapOut := `
 NAME        SCOPE   MIGRATION   IMAGE                    SIZE       CREATED               DIGEST
-agbox:v1    local   offline     node:24-bookworm-slim    1.12 GiB   2026-11-14 14:52:01   sha256:abcd1234
-agbox:v2    local   offline     node:24-bookworm-slim    1.15 GiB   2026-11-14 15:01:10   sha256:ef567890
+agbox:v1    local   offline     node:24-trixie-slim    1.12 GiB   2026-11-14 14:52:01   sha256:abcd1234
+agbox:v2    local   offline     node:24-trixie-slim    1.15 GiB   2026-11-14 15:01:10   sha256:ef567890
 `
 	if gotRealSnaps := ParseSnapshotList(realSnapOut); !slices.Equal(gotRealSnaps, []string{"agbox:v1", "agbox:v2"}) {
 		t.Errorf("ParseSnapshotList(real layout) = %v", gotRealSnaps)

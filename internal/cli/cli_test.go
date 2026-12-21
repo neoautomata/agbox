@@ -421,7 +421,7 @@ func fakeMSBLS(entries ...string) string {
 	for _, entry := range entries {
 		fields := strings.Fields(entry)
 		if len(fields) == 2 {
-			fmt.Fprintf(&b, "%-13s %-24s %-10s 2026-11-14 14:59:39\n", fields[0], "node:24-bookworm-slim", fields[1])
+			fmt.Fprintf(&b, "%-13s %-24s %-10s 2026-11-14 14:59:39\n", fields[0], "node:24-trixie-slim", fields[1])
 		} else if strings.TrimSpace(entry) != "" {
 			b.WriteString(entry + "\n")
 		}
@@ -444,7 +444,7 @@ func newTestApp(t *testing.T) (*appRuntime, *fakeMSBRunner, *bytes.Buffer, *byte
 
 	runner := &fakeMSBRunner{
 		sandboxes: fakeMSBLS("agbox-base stopped"),
-		snapshots: "NAME        SCOPE   MIGRATION   IMAGE                    SIZE       CREATED               DIGEST\nagbox:v1    local   offline     node:24-bookworm-slim    1.12 GiB   2026-11-14 14:52:01   sha256:abcd1234\n",
+		snapshots: "NAME        SCOPE   MIGRATION   IMAGE                    SIZE       CREATED               DIGEST\nagbox:v1    local   offline     node:24-trixie-slim    1.12 GiB   2026-11-14 14:52:01   sha256:abcd1234\n",
 	}
 	var stdout, stderr bytes.Buffer
 
@@ -648,7 +648,7 @@ func TestReapOrphanRunsAndTUIAndServeProbe(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -874,7 +874,7 @@ func TestRootExecutionOverrideAcrossModes(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -918,7 +918,7 @@ func TestSecureByDefaultAndFailClosedRun(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -1062,7 +1062,7 @@ func TestSuspendResumeStopAndReaper(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "both",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -1303,7 +1303,7 @@ func TestInstallScriptRootOverride(t *testing.T) {
 	writeExec("id", "#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo 0; exit 0; fi\nexec /usr/bin/id \"$@\"\n")
 	writeExec("msb", "#!/bin/sh\necho \"msb 0.7.14\"\n")
 	writeExec("fusermount3", "#!/bin/sh\nexit 0\n")
-	writeExec("go", "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"go version go1.24 linux/amd64\"; exit 0; fi\nif [ \"$1\" = \"build\" ] && [ \"$2\" = \"-o\" ]; then\n  cat <<'EOS' > \"$3\"\n#!/bin/sh\nprintf '%s\\n' \"$*\" >> \""+setupLog+"\"\nEOS\n  chmod 0755 \"$3\"\n  exit 0\nfi\nexit 1\n")
+	writeExec("go", "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"go version go1.26.0 linux/amd64\"; exit 0; fi\nif [ \"$1\" = \"build\" ] && [ \"$2\" = \"-o\" ]; then\n  cat <<'EOS' > \"$3\"\n#!/bin/sh\nprintf '%s\\n' \"$*\" >> \""+setupLog+"\"\nEOS\n  chmod 0755 \"$3\"\n  exit 0\nfi\nexit 1\n")
 
 	baseEnv := append(os.Environ(),
 		"HOME="+homeDir,
@@ -1319,6 +1319,26 @@ func TestInstallScriptRootOverride(t *testing.T) {
 	denyOut, err := cmdDeny.CombinedOutput()
 	if err == nil || !strings.Contains(string(denyOut), "--allow-root") {
 		t.Fatalf("expected root install without --allow-root to fail, err=%v, out=%s", err, string(denyOut))
+	}
+
+	// 3b. Go older than 1.26 fails closed.
+	oldGoBin := filepath.Join(tmp, "old-go-bin")
+	if err := os.MkdirAll(oldGoBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldGoBin, "go"), []byte("#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"go version go1.24.4 linux/amd64\"; exit 0; fi\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmdOldGo := exec.Command("bash", scriptPath, "--allow-root", "--remote-only", "--skip-completion")
+	cmdOldGo.Env = append(os.Environ(),
+		"HOME="+homeDir,
+		"AGBOX_INSTALL_DIR="+installDir,
+		"AGBOX_ALLOW_ROOT=0",
+		"PATH="+oldGoBin+":"+mockBin+":"+os.Getenv("PATH"),
+	)
+	oldGoOut, err := cmdOldGo.CombinedOutput()
+	if err == nil || !strings.Contains(string(oldGoOut), "Go 1.26 or newer") {
+		t.Fatalf("expected install.sh with Go 1.24.4 to fail, err=%v, out=%s", err, string(oldGoOut))
 	}
 
 	// 4. Running as root with --allow-root succeeds and passes --allow-root to rules add, completion, and setup.
@@ -1465,7 +1485,7 @@ func TestSecurityPropertiesAcrossModes(t *testing.T) {
 	// 2. EditBase fails closed and stops agbox-base if guest user verification fails.
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -1758,7 +1778,7 @@ func TestPersistentAuthLifecycleAndStdinStreaming(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "both",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -1923,7 +1943,7 @@ func TestPersistentSkillsAndProjectWorkingDirectory(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "both",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -2039,7 +2059,7 @@ func TestPersistModeAutoSuspendAndRepeatResume(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -2171,7 +2191,7 @@ func TestPersistModeAutoSuspendAndRepeatResume(t *testing.T) {
 	// must delete the failed sandbox instead of suspending it.
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "both",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -2282,7 +2302,7 @@ func TestProfileModeDiskVolumeLockingAndCleanup(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "antigravity",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -2662,7 +2682,7 @@ func TestRulesLifecycleRunResumeAndSecurity(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "both",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -2952,7 +2972,7 @@ func TestUpdateModeCacheAndRunIntegration(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "both",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -3178,7 +3198,7 @@ func TestShareLiveAndSuspended(t *testing.T) {
 	ctx := context.Background()
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "both",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -3372,7 +3392,7 @@ func TestPersistRemoteControlWithAuthSkillsRulesAndErrorReporting(t *testing.T) 
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "both",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -3661,7 +3681,7 @@ case "$cmd" in
   ls)
     if [ -n "${FAKE_MSB_RUNNING:-}" ]; then
       echo "NAME          IMAGE                    STATUS     CREATED"
-      echo "$FAKE_MSB_RUNNING    node:24-bookworm-slim    running    2026-11-14 14:59:39"
+      echo "$FAKE_MSB_RUNNING    node:24-trixie-slim    running    2026-11-14 14:59:39"
     fi
     exit 0
     ;;
@@ -4465,7 +4485,7 @@ func TestCreateBaseAndEditBaseTeardownUnderCanceledContext(t *testing.T) {
 		app, runner, _, _ := newTestApp(t)
 		if err := config.SaveFile(app.Env.ConfigFile, config.State{
 			Agent:     "opencode",
-			Image:     "node:24-bookworm-slim",
+			Image:     "node:24-trixie-slim",
 			Snapshot:  "agbox:v1",
 			SnapCount: 1,
 		}); err != nil {
@@ -4846,7 +4866,7 @@ func TestSetupInstallsDefaultEnvRuleAndPreservesRemoval(t *testing.T) {
 	runner.snapshots = "NAME CREATED\nagbox:v1 1m\n"
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -5180,7 +5200,7 @@ func TestAuthSecretsAndPushKeysZeroClear(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -5279,7 +5299,7 @@ func TestProfileLockRefreshAndInitialRunMeta(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -5666,7 +5686,7 @@ func TestProfileSizePreservationSuspendStopFailureAndMaskAutoWarn(t *testing.T) 
 	// 4. MaskAuto emits explicit WARN on fallback while MaskStrict never falls back.
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -5738,7 +5758,7 @@ func TestEditBaseNoSnapCategoriesRequireBaseAndResume(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:      "opencode",
-		Image:      "node:24-bookworm-slim",
+		Image:      "node:24-trixie-slim",
 		Snapshot:   "agbox:v1",
 		SnapCount:  1,
 		Categories: "core",
@@ -5872,7 +5892,7 @@ func TestPersistAndResumeSuspendOnCtrlCOrNonZeroExit(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -5997,7 +6017,7 @@ func TestDirectMountReadOnlySingleFileMaskAutoAndResume(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -6090,7 +6110,7 @@ func TestSingleRootWarningAcrossAuthUpdateAndPersistResume(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -6189,7 +6209,7 @@ func TestPersistRemoteControlCmdOverrideAndRestore(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "both",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -6465,7 +6485,7 @@ func TestShareListRealMSBLSLayoutAndMissingRunMeta(t *testing.T) {
 
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "both",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v1",
 		SnapCount: 1,
 	}); err != nil {
@@ -6526,8 +6546,8 @@ func TestShareListRealMSBLSLayoutAndMissingRunMeta(t *testing.T) {
 	}
 	runner.sandboxes = strings.Join([]string{
 		"NAME          IMAGE                    STATUS     CREATED",
-		"agbox-blip    node:24-bookworm-slim    running    2026-11-14 14:59:39",
-		"agbox-base    node:24-bookworm-slim    stopped    2026-11-14 14:49:18",
+		"agbox-blip    node:24-trixie-slim    running    2026-11-14 14:59:39",
+		"agbox-base    node:24-trixie-slim    stopped    2026-11-14 14:49:18",
 		"",
 	}, "\n")
 
@@ -6799,7 +6819,7 @@ func (s *fakeSnapshotStore) renderSnapLS() string {
 	var b strings.Builder
 	b.WriteString("NAME          SCOPE   MIGRATION   IMAGE                    SIZE       CREATED               DIGEST\n")
 	for _, ref := range s.liveSnapshotsNewestFirst() {
-		fmt.Fprintf(&b, "%-13s local   offline     node:24-bookworm-slim    1.12 GiB   2026-11-20 20:00:00   sha256:abcd1234\n", ref)
+		fmt.Fprintf(&b, "%-13s local   offline     node:24-trixie-slim    1.12 GiB   2026-11-20 20:00:00   sha256:abcd1234\n", ref)
 	}
 	return b.String()
 }
@@ -7237,7 +7257,7 @@ func TestTeardownOrderRunAndRemove(t *testing.T) {
 	app, runner, _, stderr := newTestApp(t)
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:    "opencode",
-		Image:    "node:24-bookworm-slim",
+		Image:    "node:24-trixie-slim",
 		Snapshot: "agbox:v1",
 	}); err != nil {
 		t.Fatal(err)
@@ -7345,7 +7365,7 @@ func TestResumeFromRunPersistSecurityAndTupleMatchingAndRestore(t *testing.T) {
 	app, runner, _, stderr := newTestApp(t)
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:    "both",
-		Image:    "node:24-bookworm-slim",
+		Image:    "node:24-trixie-slim",
 		Snapshot: "agbox:v1",
 	}); err != nil {
 		t.Fatal(err)
@@ -8339,7 +8359,7 @@ func TestEditBaseResizeFailClosedBaseModesTuplesServeProbeAndRulesWriteErr(t *te
 		app, runner, stdout, stderr := newTestApp(t)
 		if err := config.SaveFile(app.Env.ConfigFile, config.State{
 			Agent:     "opencode",
-			Image:     "node:24-bookworm-slim",
+			Image:     "node:24-trixie-slim",
 			Snapshot:  "agbox:v1",
 			SnapCount: 1,
 		}); err != nil {
@@ -8713,7 +8733,7 @@ func TestPruneDryRunAndCleanup(t *testing.T) {
 	// Configure active base snapshot agbox:v3.
 	if err := config.SaveFile(app.Env.ConfigFile, config.State{
 		Agent:     "opencode",
-		Image:     "node:24-bookworm-slim",
+		Image:     "node:24-trixie-slim",
 		Snapshot:  "agbox:v3",
 		SnapCount: 3,
 	}); err != nil {

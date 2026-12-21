@@ -37,7 +37,7 @@ The installer runs these steps:
 1. It rejects `root` unless you pass `--allow-root` or set `AGBOX_ALLOW_ROOT=1`.
 1. It warns when the host is not Debian or Ubuntu.
 1. It checks that `glibc` is version 2.28 or newer.
-1. It requires the `go` toolchain and `fusermount3` (or `fusermount`).
+1. It requires the `go` toolchain (1.26 or newer) and `fusermount3` (or `fusermount`).
 1. It downloads the `msb` installer to a temporary file over HTTPS (TLS 1.2 or newer) when `msb` is missing. Then it runs that file.
 1. It builds a static `agbox` binary and installs it atomically. The default directory is `~/.local/bin` (`/usr/local/bin` for `root`, or `$AGBOX_INSTALL_DIR`).
 1. It refuses to replace a symlink or a directory at the target path.

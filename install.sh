@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install.sh - Check host prerequisites, build agbox, and install the binary.
 #
-# This script checks user permissions, glibc >= 2.28, Go, fusermount3, and msb.
+# This script checks user permissions, glibc >= 2.28, Go >= 1.26, fusermount3, and msb.
 # It builds a static agbox binary, installs default rules, and runs 'agbox setup'.
 
 set -euo pipefail
@@ -210,11 +210,22 @@ main() {
     fi
   fi
 
-  # 1. Check the Go toolchain (required for all installs).
+  # 1. Check the Go toolchain (1.26 or newer, required for all installs).
   if ! command -v go >/dev/null 2>&1; then
-    die "Go toolchain is missing. Install it with: sudo apt-get install -y golang-go"
+    die "Go 1.26 or newer is missing. Install Go from https://go.dev/dl/."
   fi
-  log "Go toolchain: $(go version)"
+  local go_ver_raw=""
+  local go_ver=""
+  go_ver_raw="$(go version 2>/dev/null || true)"
+  if [[ "${go_ver_raw}" =~ (^|[[:space:]])go([0-9]+\.[0-9]+(\.[0-9]+)?) ]]; then
+    go_ver="${BASH_REMATCH[2]}"
+  else
+    die "install.sh requires Go 1.26 or newer (could not parse 'go version': ${go_ver_raw})."
+  fi
+  if [[ "$(printf '%s\n' 1.26 "${go_ver}" | sort -V | awk 'NR==1{first=$0} END{if (NR>0) print first}')" != "1.26" ]]; then
+    die "install.sh requires Go 1.26 or newer (found ${go_ver}). Install Go from https://go.dev/dl/."
+  fi
+  log "Go toolchain: ${go_ver_raw}"
 
   local orig_path="${PATH}"
   if [[ "${euid}" -eq 0 ]]; then

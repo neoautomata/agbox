@@ -271,7 +271,7 @@ func TestFromLookupCanonicalizesSymlinkAncestors(t *testing.T) {
 func TestParseFormatAndSaveLoadFile(t *testing.T) {
 	orig := State{
 		Agent:      "both",
-		Image:      "node:24-bookworm-slim",
+		Image:      "node:24-trixie-slim",
 		Snapshot:   "agbox:v3",
 		SnapCount:  3,
 		CPUs:       "2",
