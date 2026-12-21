@@ -500,11 +500,8 @@ func (a *appRuntime) runCoalescedGuestRootSetup(ctx context.Context, sandbox str
 	return err
 }
 
-func stopSandboxArgs(sandbox string, withTimeout bool) []string {
-	if withTimeout {
-		return []string{"stop", "-t", "10", sandbox}
-	}
-	return []string{"stop", sandbox}
+func stopSandboxArgs(sandbox string) []string {
+	return []string{"stop", "-t", "10", sandbox}
 }
 
 func isMSBSandboxNotFound(res msb.CommandResult) bool {
@@ -519,7 +516,7 @@ func (a *appRuntime) destroySandbox(ctx context.Context, sandbox string, flushPr
 	stoppedOK := false
 	if flushProfile {
 		stopCtx, cancel := context.WithTimeout(detached, 15*time.Second)
-		_, stopErr := a.MSB.Run(stopCtx, msb.CommandRequest{Args: stopSandboxArgs(sandbox, true)})
+		_, stopErr := a.MSB.Run(stopCtx, msb.CommandRequest{Args: stopSandboxArgs(sandbox)})
 		cancel()
 		stoppedOK = stopErr == nil
 	}

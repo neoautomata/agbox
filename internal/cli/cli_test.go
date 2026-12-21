@@ -1098,12 +1098,12 @@ func TestSuspendResumeStopAndReaper(t *testing.T) {
 	}
 	foundStop := false
 	for _, c := range runner.calls {
-		if slices.Equal(c.Args, []string{"stop", "agbox-work1"}) {
+		if slices.Equal(c.Args, []string{"stop", "-t", "10", "agbox-work1"}) {
 			foundStop = true
 		}
 	}
 	if !foundStop {
-		t.Error("expected 'msb stop agbox-work1' during suspend")
+		t.Error("expected 'msb stop -t 10 agbox-work1' during suspend")
 	}
 
 	// 3. Orphan reaper must preserve stopped sandboxes that have a suspended marker.
@@ -1222,7 +1222,7 @@ func TestSuspendResumeStopAndReaper(t *testing.T) {
 			runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-tui1 running")
 			return msb.CommandResult{}, nil
 		}
-		if len(req.Args) >= 2 && req.Args[0] == "stop" && req.Args[1] == "agbox-tui1" {
+		if slices.Equal(req.Args, []string{"stop", "-t", "10", "agbox-tui1"}) {
 			runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-tui1 stopped")
 			return msb.CommandResult{}, nil
 		}
@@ -2119,12 +2119,12 @@ func TestPersistModeAutoSuspendAndRepeatResume(t *testing.T) {
 		if slices.Equal(c.Args, []string{"rm", "-f", "agbox-dev1"}) {
 			t.Fatal("--persist run deleted agbox-dev1 on exit instead of suspending")
 		}
-		if slices.Equal(c.Args, []string{"stop", "agbox-dev1"}) {
+		if slices.Equal(c.Args, []string{"stop", "-t", "10", "agbox-dev1"}) {
 			foundStop = true
 		}
 	}
 	if !foundStop {
-		t.Error("expected msb stop agbox-dev1 on --persist exit")
+		t.Error("expected msb stop -t 10 agbox-dev1 on --persist exit")
 	}
 
 	// 3. Repeat --persist run with different share path fails closed and keeps suspended marker.
@@ -2222,7 +2222,7 @@ func TestPersistModeAutoSuspendAndRepeatResume(t *testing.T) {
 	}
 	foundRCRM := false
 	for _, c := range runner.calls {
-		if slices.Equal(c.Args, []string{"stop", "agbox-rcfail"}) {
+		if len(c.Args) >= 2 && c.Args[0] == "stop" && c.Args[len(c.Args)-1] == "agbox-rcfail" {
 			t.Fatal("failed --persist -d --remote-control called msb stop instead of deleting resources")
 		}
 		if slices.Equal(c.Args, []string{"rm", "-f", "agbox-rcfail"}) {
@@ -2249,7 +2249,7 @@ func TestPersistModeAutoSuspendAndRepeatResume(t *testing.T) {
 	}
 	foundSrvRM := false
 	for _, c := range runner.calls {
-		if slices.Equal(c.Args, []string{"stop", "agbox-srvfail"}) {
+		if len(c.Args) >= 2 && c.Args[0] == "stop" && c.Args[len(c.Args)-1] == "agbox-srvfail" {
 			t.Fatal("failed --persist -d --serve called msb stop instead of deleting resources")
 		}
 		if slices.Equal(c.Args, []string{"rm", "-f", "agbox-srvfail"}) {
@@ -5877,7 +5877,7 @@ func TestEditBaseNoSnapCategoriesRequireBaseAndResume(t *testing.T) {
 	}
 	stoppedAfterStart := false
 	for _, c := range runner.calls {
-		if slices.Equal(c.Args, []string{"stop", "agbox-remfail"}) {
+		if slices.Equal(c.Args, []string{"stop", "-t", "10", "agbox-remfail"}) {
 			stoppedAfterStart = true
 		}
 	}
@@ -5924,7 +5924,7 @@ func TestPersistAndResumeSuspendOnCtrlCOrNonZeroExit(t *testing.T) {
 			runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-pctrl running")
 			return msb.CommandResult{}, nil
 		}
-		if slices.Equal(req.Args, []string{"stop", "agbox-pctrl"}) {
+		if slices.Equal(req.Args, []string{"stop", "-t", "10", "agbox-pctrl"}) {
 			runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-pctrl stopped")
 			return msb.CommandResult{}, nil
 		}
@@ -5973,7 +5973,7 @@ func TestPersistAndResumeSuspendOnCtrlCOrNonZeroExit(t *testing.T) {
 			runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-pctrl running")
 			return msb.CommandResult{}, nil
 		}
-		if slices.Equal(req.Args, []string{"stop", "agbox-pctrl"}) {
+		if slices.Equal(req.Args, []string{"stop", "-t", "10", "agbox-pctrl"}) {
 			runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-pctrl stopped")
 			return msb.CommandResult{}, nil
 		}
@@ -6000,7 +6000,7 @@ func TestPersistAndResumeSuspendOnCtrlCOrNonZeroExit(t *testing.T) {
 			runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-pctrl running")
 			return msb.CommandResult{}, nil
 		}
-		if slices.Equal(req.Args, []string{"stop", "agbox-pctrl"}) {
+		if slices.Equal(req.Args, []string{"stop", "-t", "10", "agbox-pctrl"}) {
 			runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-pctrl stopped")
 			return msb.CommandResult{}, nil
 		}
@@ -6180,7 +6180,7 @@ func TestSingleRootWarningAcrossAuthUpdateAndPersistResume(t *testing.T) {
 			runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-rootp running")
 			return msb.CommandResult{}, nil
 		}
-		if slices.Equal(req.Args, []string{"stop", "agbox-rootp"}) {
+		if slices.Equal(req.Args, []string{"stop", "-t", "10", "agbox-rootp"}) {
 			runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-rootp stopped")
 			return msb.CommandResult{}, nil
 		}
@@ -8899,5 +8899,33 @@ func TestSupportsUserXattr(t *testing.T) {
 	want := !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP)
 	if got != want {
 		t.Fatalf("supportsUserXattr(%q) = %v, want %v (err=%v)", dir, got, want, err)
+	}
+}
+
+func TestStopSandboxArgs(t *testing.T) {
+	tests := []struct {
+		name    string
+		sandbox string
+		want    []string
+	}{
+		{
+			name:    "named persistent sandbox",
+			sandbox: "agbox-blip",
+			want:    []string{"stop", "-t", "10", "agbox-blip"},
+		},
+		{
+			name:    "ephemeral run sandbox",
+			sandbox: "agbox-run-1234",
+			want:    []string{"stop", "-t", "10", "agbox-run-1234"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := stopSandboxArgs(tc.sandbox)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("stopSandboxArgs(%q) = %v, want %v", tc.sandbox, got, tc.want)
+			}
+		})
 	}
 }

@@ -276,7 +276,7 @@ func (a *appRuntime) suspend(ctx context.Context, args []string) error {
 	}
 
 	a.logf("Suspending %s...", opts.Sandbox)
-	stopRes, err := a.MSB.Run(ctx, msb.CommandRequest{Args: stopSandboxArgs(opts.Sandbox, meta.Profile != "")})
+	stopRes, err := a.MSB.Run(ctx, msb.CommandRequest{Args: stopSandboxArgs(opts.Sandbox)})
 	if err != nil {
 		if rErr := os.Remove(suspendingPath); rErr != nil && !os.IsNotExist(rErr) {
 			a.warnf("Could not delete suspending marker for %s: %v", opts.Sandbox, rErr)
@@ -527,7 +527,7 @@ func (a *appRuntime) resumeSandboxTracked(ctx context.Context, opts resumeOpts) 
 			sandboxStopped := true
 			if sandboxStarted {
 				stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-				stopRes, stopErr := a.MSB.Run(stopCtx, msb.CommandRequest{Args: stopSandboxArgs(opts.Sandbox, meta.Profile != "")})
+				stopRes, stopErr := a.MSB.Run(stopCtx, msb.CommandRequest{Args: stopSandboxArgs(opts.Sandbox)})
 				cancel()
 				if stopErr != nil {
 					sandboxStopped = false

@@ -410,7 +410,7 @@ agbox suspend agbox-feature-auth
 
 `agbox suspend` runs these steps:
 
-1. It runs `msb stop <sandbox>` (with `-t 10` for `--profile` sandboxes). This stops the guest kernel and keeps the root disk.
+1. It runs `msb stop -t 10 <sandbox>`. This stops the guest kernel and keeps the root disk.
 1. It writes `$DATA_DIR/run/<id>/suspended` with the share paths and run mode, then deletes `detached`.
 1. It unmounts all host FUSE filters. Zero background processes remain.
 

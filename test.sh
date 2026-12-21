@@ -1902,7 +1902,7 @@ EOF
   chmod 0700 "${inst_ro_dir}" "${inst_ro_data}" "${inst_ro_home}" "${inst_ro_path}"
   local ro_tool=""
   local ro_src=""
-  for ro_tool in bash sh go id getent cut dirname pwd mkdir mktemp install mv rm chmod awk tr env cat; do
+  for ro_tool in bash sh go id getent cut dirname pwd mkdir mktemp install mv rm chmod awk tr env cat sort date stat; do
     ro_src="$(command -v "${ro_tool}" 2>/dev/null || true)"
     if [[ -n "${ro_src}" ]]; then
       ln -s "${ro_src}" "${inst_ro_path}/${ro_tool}"
