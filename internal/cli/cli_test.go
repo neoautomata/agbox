@@ -8929,3 +8929,295 @@ func TestStopSandboxArgs(t *testing.T) {
 		})
 	}
 }
+
+func TestForceStopSandboxArgsAndErrorClassifiers(t *testing.T) {
+	if got := forceStopSandboxArgs("agbox-blip"); !slices.Equal(got, []string{"stop", "--force", "agbox-blip"}) {
+		t.Fatalf("forceStopSandboxArgs() = %v, want [stop --force agbox-blip]", got)
+	}
+
+	timeoutTests := []struct {
+		name string
+		res  msb.CommandResult
+		want bool
+	}{
+		{
+			name: "exact msb graceful stop timeout",
+			res: msb.CommandResult{
+				Stderr: `error: graceful stop of sandbox "agbox-t204913-83558-blip" (Local(399)) timed out after 10s waiting for shutdown completion and runtime release`,
+			},
+			want: true,
+		},
+		{
+			name: "no kill requested timeout",
+			res: msb.CommandResult{
+				Stderr: "timed out after 10s (no kill was requested)",
+			},
+			want: true,
+		},
+		{
+			name: "stdout shutdown completion timeout",
+			res: msb.CommandResult{
+				Stdout: "waiting for shutdown completion timed out",
+			},
+			want: true,
+		},
+		{
+			name: "generic timeout without stop context",
+			res: msb.CommandResult{
+				Stderr: "dial tcp timed out",
+			},
+			want: false,
+		},
+		{
+			name: "generic stop failure",
+			res: msb.CommandResult{
+				Stderr: "simulated msb backend failure detail",
+			},
+			want: false,
+		},
+	}
+	for _, tc := range timeoutTests {
+		t.Run("timeout/"+tc.name, func(t *testing.T) {
+			if got := isMSBStopTimeout(tc.res); got != tc.want {
+				t.Fatalf("isMSBStopTimeout(%+v) = %v, want %v", tc.res, got, tc.want)
+			}
+		})
+	}
+
+	stoppedTests := []struct {
+		name string
+		res  msb.CommandResult
+		want bool
+	}{
+		{
+			name: "not running",
+			res:  msb.CommandResult{Stderr: `sandbox "agbox-blip" is not running`},
+			want: true,
+		},
+		{
+			name: "already stopped",
+			res:  msb.CommandResult{Stderr: `sandbox "agbox-blip" is already stopped`},
+			want: true,
+		},
+		{
+			name: "other error",
+			res:  msb.CommandResult{Stderr: "permission denied"},
+			want: false,
+		},
+	}
+	for _, tc := range stoppedTests {
+		t.Run("alreadyStopped/"+tc.name, func(t *testing.T) {
+			if got := isMSBAlreadyStopped(tc.res); got != tc.want {
+				t.Fatalf("isMSBAlreadyStopped(%+v) = %v, want %v", tc.res, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSuspendGracefulStopTimeoutFallback(t *testing.T) {
+	ctx := context.Background()
+	const timeoutStderr = `error: graceful stop of sandbox "agbox-blip" (Local(399)) timed out after 10s waiting for shutdown completion and runtime release`
+
+	// 1. agbox suspend escalates to msb stop --force when graceful stop times out.
+	t.Run("suspend escalates to force stop on timeout", func(t *testing.T) {
+		app, runner, _, stderr := newTestApp(t)
+		runDir := filepath.Join(app.Env.DataDir, "run", "blip")
+		wsDir := filepath.Join(runDir, "ws")
+		if err := os.MkdirAll(wsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.SaveRunMeta(filepath.Join(runDir, "run.meta"), config.RunMeta{
+			Sandbox: "agbox-blip",
+			Agent:   "antigravity",
+			Mode:    config.RunModeRemoteControl,
+			Persist: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		var events []string
+		app.MountCtl = &recordingMountCtl{mu: &mu, events: &events, mounts: map[string]bool{wsDir: true}}
+		runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-blip running")
+		runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+			if len(req.Args) >= 1 && req.Args[0] == "ls" {
+				return msb.CommandResult{Stdout: runner.sandboxes}, nil
+			}
+			if slices.Equal(req.Args, []string{"stop", "-t", "10", "agbox-blip"}) {
+				return msb.CommandResult{Stderr: timeoutStderr, ExitCode: 1}, errors.New("exit status 1")
+			}
+			if slices.Equal(req.Args, []string{"stop", "--force", "agbox-blip"}) {
+				return msb.CommandResult{}, nil
+			}
+			return msb.CommandResult{}, nil
+		}
+		if err := app.suspend(ctx, []string{"agbox-blip"}); err != nil {
+			t.Fatalf("suspend failed despite force stop fallback: %v (stderr=%s)", err, stderr.String())
+		}
+		if !hasMarker(filepath.Join(runDir, "suspended")) {
+			t.Fatal("expected suspended marker after force stop fallback")
+		}
+		if hasMarker(filepath.Join(runDir, "suspending")) {
+			t.Fatal("expected suspending marker removed after force stop fallback")
+		}
+		if !slices.Contains(events, "unmount:"+wsDir) {
+			t.Fatalf("expected FUSE unmount after force stop fallback, events=%v", events)
+		}
+		if !strings.Contains(stderr.String(), "Graceful stop of agbox-blip timed out. Forcing stop.") {
+			t.Fatalf("expected timeout warning on stderr, got: %s", stderr.String())
+		}
+	})
+
+	// 2. agbox suspend treats an already-stopped force fallback response as success.
+	t.Run("suspend accepts already stopped on force fallback", func(t *testing.T) {
+		app, runner, _, _ := newTestApp(t)
+		runDir := filepath.Join(app.Env.DataDir, "run", "blipdone")
+		if err := os.MkdirAll(runDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.SaveRunMeta(filepath.Join(runDir, "run.meta"), config.RunMeta{
+			Sandbox: "agbox-blipdone",
+			Agent:   "opencode",
+			Mode:    config.RunModeCmd,
+			Persist: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-blipdone running")
+		runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+			if len(req.Args) >= 1 && req.Args[0] == "ls" {
+				return msb.CommandResult{Stdout: runner.sandboxes}, nil
+			}
+			if slices.Equal(req.Args, []string{"stop", "-t", "10", "agbox-blipdone"}) {
+				return msb.CommandResult{Stderr: timeoutStderr, ExitCode: 1}, errors.New("exit status 1")
+			}
+			if slices.Equal(req.Args, []string{"stop", "--force", "agbox-blipdone"}) {
+				return msb.CommandResult{Stderr: `sandbox "agbox-blipdone" is already stopped`, ExitCode: 1}, errors.New("exit status 1")
+			}
+			return msb.CommandResult{}, nil
+		}
+		if err := app.suspend(ctx, []string{"agbox-blipdone"}); err != nil {
+			t.Fatalf("suspend failed when sandbox finished stopping before force stop: %v", err)
+		}
+		if !hasMarker(filepath.Join(runDir, "suspended")) {
+			t.Fatal("expected suspended marker when sandbox finished stopping")
+		}
+	})
+
+	// 3. agbox suspend fails closed when msb stop --force also fails.
+	t.Run("suspend fails closed when force stop fails", func(t *testing.T) {
+		app, runner, _, _ := newTestApp(t)
+		runDir := filepath.Join(app.Env.DataDir, "run", "blipfail")
+		wsDir := filepath.Join(runDir, "ws")
+		if err := os.MkdirAll(wsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.SaveRunMeta(filepath.Join(runDir, "run.meta"), config.RunMeta{
+			Sandbox: "agbox-blipfail",
+			Agent:   "opencode",
+			Mode:    config.RunModeCmd,
+			Persist: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		var events []string
+		app.MountCtl = &recordingMountCtl{mu: &mu, events: &events, mounts: map[string]bool{wsDir: true}}
+		runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-blipfail running")
+		runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+			if len(req.Args) >= 1 && req.Args[0] == "ls" {
+				return msb.CommandResult{Stdout: runner.sandboxes}, nil
+			}
+			if slices.Equal(req.Args, []string{"stop", "-t", "10", "agbox-blipfail"}) {
+				return msb.CommandResult{Stderr: timeoutStderr, ExitCode: 1}, errors.New("exit status 1")
+			}
+			if slices.Equal(req.Args, []string{"stop", "--force", "agbox-blipfail"}) {
+				return msb.CommandResult{Stderr: "runtime lock busy", ExitCode: 1}, errors.New("exit status 1")
+			}
+			return msb.CommandResult{}, nil
+		}
+		if err := app.suspend(ctx, []string{"agbox-blipfail"}); err == nil || !strings.Contains(err.Error(), "runtime lock busy") {
+			t.Fatalf("expected force stop error, got %v", err)
+		}
+		if hasMarker(filepath.Join(runDir, "suspended")) || hasMarker(filepath.Join(runDir, "suspending")) {
+			t.Fatal("expected neither suspended nor suspending marker after force stop failure")
+		}
+		if len(events) != 0 {
+			t.Fatalf("expected zero FUSE unmounts after force stop failure, got %v", events)
+		}
+	})
+
+	// 4. agbox suspend does not call msb stop --force on non-timeout errors.
+	t.Run("suspend does not force stop on non-timeout error", func(t *testing.T) {
+		app, runner, _, _ := newTestApp(t)
+		runDir := filepath.Join(app.Env.DataDir, "run", "blipnontimeout")
+		if err := os.MkdirAll(runDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.SaveRunMeta(filepath.Join(runDir, "run.meta"), config.RunMeta{
+			Sandbox: "agbox-blipnontimeout",
+			Agent:   "opencode",
+			Mode:    config.RunModeCmd,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		runner.sandboxes = fakeMSBLS("agbox-base stopped", "agbox-blipnontimeout running")
+		sawForce := false
+		runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+			if len(req.Args) >= 1 && req.Args[0] == "ls" {
+				return msb.CommandResult{Stdout: runner.sandboxes}, nil
+			}
+			if slices.Equal(req.Args, []string{"stop", "--force", "agbox-blipnontimeout"}) {
+				sawForce = true
+				return msb.CommandResult{}, nil
+			}
+			if len(req.Args) >= 1 && req.Args[0] == "stop" {
+				return msb.CommandResult{Stderr: "permission denied", ExitCode: 1}, errors.New("exit status 1")
+			}
+			return msb.CommandResult{}, nil
+		}
+		if err := app.suspend(ctx, []string{"agbox-blipnontimeout"}); err == nil {
+			t.Fatal("expected suspend to fail on non-timeout stop error")
+		}
+		if sawForce {
+			t.Fatal("suspend must not call msb stop --force on non-timeout errors")
+		}
+	})
+
+	// 5. suspendSandboxOnExit also escalates to msb stop --force on timeout.
+	t.Run("suspendSandboxOnExit escalates to force stop on timeout", func(t *testing.T) {
+		app, runner, _, _ := newTestApp(t)
+		runDir := filepath.Join(app.Env.DataDir, "run", "exitblip")
+		wsDir := filepath.Join(runDir, "ws")
+		if err := os.MkdirAll(wsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		meta := config.RunMeta{
+			Sandbox: "agbox-exitblip",
+			Agent:   "opencode",
+			Mode:    config.RunModeCmd,
+			Persist: true,
+		}
+		if err := config.SaveRunMeta(filepath.Join(runDir, "run.meta"), meta); err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		var events []string
+		app.MountCtl = &recordingMountCtl{mu: &mu, events: &events, mounts: map[string]bool{wsDir: true}}
+		runner.handler = func(req msb.CommandRequest) (msb.CommandResult, error) {
+			if slices.Equal(req.Args, []string{"stop", "-t", "10", "agbox-exitblip"}) {
+				return msb.CommandResult{Stderr: timeoutStderr, ExitCode: 1}, errors.New("exit status 1")
+			}
+			if slices.Equal(req.Args, []string{"stop", "--force", "agbox-exitblip"}) {
+				return msb.CommandResult{}, nil
+			}
+			return msb.CommandResult{}, nil
+		}
+		app.suspendSandboxOnExit("agbox-exitblip", runDir, meta)
+		if !hasMarker(filepath.Join(runDir, "suspended")) {
+			t.Fatal("expected suspended marker after suspendSandboxOnExit force stop fallback")
+		}
+		if !slices.Contains(events, "unmount:"+wsDir) {
+			t.Fatalf("expected FUSE unmount after suspendSandboxOnExit force stop fallback, events=%v", events)
+		}
+	})
+}

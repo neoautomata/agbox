@@ -504,9 +504,46 @@ func stopSandboxArgs(sandbox string) []string {
 	return []string{"stop", "-t", "10", sandbox}
 }
 
+func forceStopSandboxArgs(sandbox string) []string {
+	return []string{"stop", "--force", sandbox}
+}
+
 func isMSBSandboxNotFound(res msb.CommandResult) bool {
 	combined := strings.ToLower(res.Stderr + "\n" + res.Stdout)
 	return strings.Contains(combined, "sandbox not found")
+}
+
+func isMSBStopTimeout(res msb.CommandResult) bool {
+	combined := strings.ToLower(res.Stderr + "\n" + res.Stdout)
+	if !strings.Contains(combined, "timed out") {
+		return false
+	}
+	return strings.Contains(combined, "graceful stop") ||
+		strings.Contains(combined, "no kill was requested") ||
+		strings.Contains(combined, "shutdown completion")
+}
+
+func isMSBAlreadyStopped(res msb.CommandResult) bool {
+	combined := strings.ToLower(res.Stderr + "\n" + res.Stdout)
+	return strings.Contains(combined, "not running") ||
+		strings.Contains(combined, "already stopped")
+}
+
+// stopSandboxGracefully requests a graceful stop first and falls back to msb stop --force
+// only when msb reports a graceful-stop timeout.
+func (a *appRuntime) stopSandboxGracefully(ctx context.Context, sandbox string) (msb.CommandResult, error) {
+	stopRes, err := a.MSB.Run(ctx, msb.CommandRequest{Args: stopSandboxArgs(sandbox)})
+	if err == nil || !isMSBStopTimeout(stopRes) {
+		return stopRes, err
+	}
+	a.warnf("Graceful stop of %s timed out. Forcing stop.", sandbox)
+	forceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	forceRes, forceErr := a.MSB.Run(forceCtx, msb.CommandRequest{Args: forceStopSandboxArgs(sandbox)})
+	if forceErr != nil && isMSBAlreadyStopped(forceRes) {
+		return msb.CommandResult{}, nil
+	}
+	return forceRes, forceErr
 }
 
 // destroySandbox stops sandboxes with mounted ext4 profile disks before removal.

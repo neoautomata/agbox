@@ -1,6 +1,9 @@
 package msb
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -88,5 +91,42 @@ func TestBuildGuestProxyCleanupScript(t *testing.T) {
 		if !strings.Contains(script, want) {
 			t.Errorf("BuildGuestProxyCleanupScript() missing %q", want)
 		}
+	}
+}
+
+func TestBuildGuestProxySetupScriptBreaksSupervisorOnCleanExit(t *testing.T) {
+	script := BuildGuestProxySetupScript(false)
+	if !strings.Contains(script, "/home/agent/.agbox-proxy/bin/agbox-proxy >/dev/null 2>&1 && break") {
+		t.Fatalf("BuildGuestProxySetupScript() must break out of the restart loop when agbox-proxy exits 0")
+	}
+	if strings.Contains(script, "/home/agent/.agbox-proxy/bin/agbox-proxy >/dev/null 2>&1 || true") {
+		t.Fatalf("BuildGuestProxySetupScript() must not ignore clean exit status with || true")
+	}
+
+	// Verify the exact supervisor loop restarts on failure and exits on status 0.
+	dir := t.TempDir()
+	counterFile := filepath.Join(dir, "count")
+	fakeBin := filepath.Join(dir, "fake-proxy")
+	fakeScript := "#!/bin/sh\n" +
+		"n=0\n" +
+		"if [ -f " + ShellQuote(counterFile) + " ]; then n=$(cat " + ShellQuote(counterFile) + "); fi\n" +
+		"n=$((n + 1))\n" +
+		"printf '%s' \"$n\" > " + ShellQuote(counterFile) + "\n" +
+		"if [ \"$n\" -lt 2 ]; then exit 1; fi\n" +
+		"exit 0\n"
+	if err := os.WriteFile(fakeBin, []byte(fakeScript), 0o700); err != nil {
+		t.Fatalf("write fake proxy: %v", err)
+	}
+	loopCmd := "while [ -x " + ShellQuote(fakeBin) + " ]; do " + ShellQuote(fakeBin) + " >/dev/null 2>&1 && break; sleep 0.01; done"
+	cmd := exec.Command("/bin/sh", "-c", loopCmd)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("supervisor loop failed: %v (output=%q)", err, string(out))
+	}
+	gotCount, err := os.ReadFile(counterFile)
+	if err != nil {
+		t.Fatalf("read counter: %v", err)
+	}
+	if strings.TrimSpace(string(gotCount)) != "2" {
+		t.Fatalf("supervisor ran fake-proxy %q times, want 2 (1 crash restart + 1 clean exit)", strings.TrimSpace(string(gotCount)))
 	}
 }

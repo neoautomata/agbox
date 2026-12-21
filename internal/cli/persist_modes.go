@@ -636,7 +636,7 @@ func (a *appRuntime) suspendSandboxOnExit(sandbox, runFilterDir string, meta con
 
 	teardownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	stopRes, stopErr := a.MSB.Run(teardownCtx, msb.CommandRequest{Args: stopSandboxArgs(sandbox)})
+	stopRes, stopErr := a.stopSandboxGracefully(teardownCtx, sandbox)
 	if stopErr != nil {
 		a.warnf("Could not stop persistent sandbox %s: %v", sandbox, formatMSBError("msb stop", stopRes, stopErr))
 		return

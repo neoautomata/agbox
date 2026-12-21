@@ -62,8 +62,8 @@ func BuildGuestProxySetupScript(optIn bool) string {
 		b.WriteString("rm -f /etc/apt/apt.conf.d/99agbox-proxy /etc/sudoers.d/agbox-proxy\n")
 	}
 	b.WriteString("ln -sf /home/agent/.agbox-proxy/bin/agbox-proxy /usr/local/bin/agbox-proxy\n")
-	// Start lightweight setsid restart loop as agent.
-	b.WriteString("su -s /bin/sh agent -c 'setsid sh -c \"while [ -x /home/agent/.agbox-proxy/bin/agbox-proxy ]; do /home/agent/.agbox-proxy/bin/agbox-proxy >/dev/null 2>&1 || true; sleep 0.2; done\" </dev/null >/dev/null 2>&1 &'\n")
+	// Start lightweight setsid restart loop as agent. Exit when agbox-proxy exits 0 on signal.
+	b.WriteString("su -s /bin/sh agent -c 'setsid sh -c \"while [ -x /home/agent/.agbox-proxy/bin/agbox-proxy ]; do /home/agent/.agbox-proxy/bin/agbox-proxy >/dev/null 2>&1 && break; sleep 0.2; done\" </dev/null >/dev/null 2>&1 &'\n")
 	// Wait up to 5 seconds for 127.0.0.1:18080 to accept TCP connections.
 	b.WriteString("i=0\n")
 	b.WriteString("while [ $i -lt 100 ]; do\n")
