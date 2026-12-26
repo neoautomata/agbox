@@ -11,6 +11,8 @@ import (
 
 	"agbox/internal/config"
 	"agbox/internal/dashboard"
+	"agbox/internal/proxybridge"
+	"agbox/internal/proxypolicy"
 	"agbox/internal/scanner"
 )
 
@@ -137,5 +139,123 @@ func TestCLIProxyPolicyDiffAndApply(t *testing.T) {
 	// With --yes it succeeds.
 	if err := app.proxyMode([]string{"policy", "apply", "--yes", "--target", targetPol, newPol}); err != nil {
 		t.Fatalf("proxy policy apply --yes: %v", err)
+	}
+
+	// --dry-run --json previews tightening without modifying targetPol.
+	stdout.Reset()
+	if err := app.proxyMode([]string{"policy", "apply", "--dry-run", "--json", "--target", targetPol, oldPol}); err != nil {
+		t.Fatalf("proxy policy apply --dry-run --json: %v", err)
+	}
+	if !strings.Contains(stdout.String(), `"expands_access": false`) {
+		t.Fatalf("expected expands_access=false in JSON dry-run: %s", stdout.String())
+	}
+	afterDry, _ := os.ReadFile(targetPol)
+	if !strings.Contains(string(afterDry), "preset:npm") {
+		t.Fatalf("dry-run modified target policy: %s", string(afterDry))
+	}
+
+	// Tightening policy succeeds without --yes.
+	if err := app.proxyMode([]string{"policy", "apply", "--target", targetPol, oldPol}); err != nil {
+		t.Fatalf("tightening apply without --yes failed: %v", err)
+	}
+}
+
+func TestCLICredentialSwapBindingsAndPlaceholderKeyPush(t *testing.T) {
+	swaps := []proxypolicy.CredentialSwap{
+		{ID: "ant", EnvVar: "ANTHROPIC_API_KEY", Hosts: []string{"api.anthropic.com"}, Header: "x-api-key", Required: true},
+		{ID: "opt", EnvVar: "OPTIONAL_KEY", Hosts: []string{"api.example.com"}, Header: "Authorization", Required: false},
+	}
+
+	// Missing required env var must fail closed.
+	if _, _, err := buildCredentialSwapBindings(swaps, func(string) string { return "" }); err == nil {
+		t.Fatal("expected error when required credential swap env var is unset")
+	}
+
+	const realKey = "sk-ant-real-secret-value-123456"
+	bindings, placeholders, err := buildCredentialSwapBindings(swaps, func(k string) string {
+		if k == "ANTHROPIC_API_KEY" {
+			return realKey
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("buildCredentialSwapBindings: %v", err)
+	}
+	if len(bindings) != 1 || bindings[0].Secret != realKey {
+		t.Fatalf("unexpected bindings: %+v", bindings)
+	}
+	ph := placeholders["ANTHROPIC_API_KEY"]
+	if !strings.HasPrefix(ph, "agbox-cred-") || ph == realKey {
+		t.Fatalf("unexpected placeholder %q", ph)
+	}
+
+	// Verify pushKeysWithPlaceholders streams placeholder and never the real secret.
+	app, _, _ := newOfflineTestRuntime(t)
+	app.Getenv = func(k string) string {
+		if k == "ANTHROPIC_API_KEY" {
+			return realKey
+		}
+		return ""
+	}
+	fake := &fakeMSBRunner{}
+	app.MSB = fake
+	if err := app.pushKeysWithPlaceholders(context.Background(), "agbox-test", placeholders); err != nil {
+		t.Fatalf("pushKeysWithPlaceholders: %v", err)
+	}
+	if len(fake.calls) != 1 {
+		t.Fatalf("expected 1 msb call, got %d", len(fake.calls))
+	}
+	streamed := fake.calls[0].Stdin
+	if strings.Contains(streamed, realKey) {
+		t.Fatalf("real secret leaked into guest keys script: %s", streamed)
+	}
+	if !strings.Contains(streamed, ph) {
+		t.Fatalf("placeholder missing from guest keys script: %s", streamed)
+	}
+}
+
+func TestCLIProxyLockUnlockAndRunFlagValidation(t *testing.T) {
+	app, stdout, _ := newOfflineTestRuntime(t)
+	runDir := filepath.Join(app.Env.DataDir, "run", "mybox")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(runDir, "proxy.sock")
+	b, err := proxybridge.NewBridge(proxybridge.Options{
+		MountPoint: filepath.Join(runDir, "mnt"),
+		SockPath:   sockPath,
+	})
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	defer b.Close()
+	if err := b.StartControlSocket(); err != nil {
+		t.Fatalf("StartControlSocket: %v", err)
+	}
+
+	if err := app.proxyMode([]string{"lock", "mybox"}); err != nil {
+		t.Fatalf("proxy lock failed: %v", err)
+	}
+	if !b.IsLocked() || !strings.Contains(stdout.String(), "Locked proxy egress for agbox-mybox") {
+		t.Fatalf("expected locked bridge, isLocked=%t out=%q", b.IsLocked(), stdout.String())
+	}
+	stdout.Reset()
+	if err := app.proxyMode([]string{"unlock", "agbox-mybox"}); err != nil {
+		t.Fatalf("proxy unlock failed: %v", err)
+	}
+	if b.IsLocked() || !strings.Contains(stdout.String(), "Unlocked proxy egress for agbox-mybox") {
+		t.Fatalf("expected unlocked bridge, isLocked=%t out=%q", b.IsLocked(), stdout.String())
+	}
+
+	// Validate --setup-cmd / --lock-net parsing and conflicts.
+	if _, err := parseRunArgs([]string{"--setup-cmd", "a", "--setup-cmd", "b", "--cmd", "c"}, config.MaskStrict, nil); err == nil {
+		t.Fatal("expected duplicate --setup-cmd to fail")
+	}
+	opts, err := parseRunArgs([]string{"--lock-net", "--cmd", "true"}, config.MaskStrict, nil)
+	if err != nil {
+		t.Fatalf("parseRunArgs --lock-net: %v", err)
+	}
+	if !opts.LockNet {
+		t.Fatal("expected opts.LockNet=true")
 	}
 }

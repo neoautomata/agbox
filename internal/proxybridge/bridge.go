@@ -482,8 +482,8 @@ func (b *Bridge) SetLocked(locked bool) {
 	}
 }
 
-func (b *Bridge) triggerTripwire(location string) {
-	b.SetLocked(true)
+func (b *Bridge) recordTripwireAlert(location string) {
+	b.locked.Store(true)
 	alertPath := b.opts.TripwireAlertPath
 	if alertPath == "" && b.opts.SockPath != "" {
 		alertPath = filepath.Join(filepath.Dir(b.opts.SockPath), "tripwire.alert")
@@ -497,32 +497,40 @@ func (b *Bridge) triggerTripwire(location string) {
 	}
 }
 
-func (b *Bridge) scanRequestTripwire(method, canonHost, rawPath, rawQuery string, hdr http.Header, body []byte) bool {
+func (b *Bridge) triggerTripwire(location string) {
+	b.recordTripwireAlert(location)
+	b.SetLocked(true)
+}
+
+func (b *Bridge) findRequestTripwire(method, canonHost, rawPath, rawQuery string, hdr http.Header, body []byte) (string, bool) {
 	if b.tripwire == nil || b.tripwire.Count() == 0 {
-		return false
+		return "", false
 	}
 	if _, hit := b.tripwire.FindString(rawPath); hit {
-		b.triggerTripwire(fmt.Sprintf("proxy request path %s %s", method, canonHost))
-		return true
+		return fmt.Sprintf("proxy request path %s %s", method, canonHost), true
 	}
 	if _, hit := b.tripwire.FindString(rawQuery); hit {
-		b.triggerTripwire(fmt.Sprintf("proxy request query %s %s", method, canonHost))
-		return true
+		return fmt.Sprintf("proxy request query %s %s", method, canonHost), true
 	}
 	for k, vals := range hdr {
 		if _, hit := b.tripwire.FindString(k); hit {
-			b.triggerTripwire(fmt.Sprintf("proxy request header %s %s", method, canonHost))
-			return true
+			return fmt.Sprintf("proxy request header %s %s", method, canonHost), true
 		}
 		for _, v := range vals {
 			if _, hit := b.tripwire.FindString(v); hit {
-				b.triggerTripwire(fmt.Sprintf("proxy request header %s %s", method, canonHost))
-				return true
+				return fmt.Sprintf("proxy request header %s %s", method, canonHost), true
 			}
 		}
 	}
 	if _, hit := b.tripwire.FindBytes(body); hit {
-		b.triggerTripwire(fmt.Sprintf("proxy request body %s %s", method, canonHost))
+		return fmt.Sprintf("proxy request body %s %s", method, canonHost), true
+	}
+	return "", false
+}
+
+func (b *Bridge) scanRequestTripwire(method, canonHost, rawPath, rawQuery string, hdr http.Header, body []byte) bool {
+	if loc, hit := b.findRequestTripwire(method, canonHost, rawPath, rawQuery, hdr, body); hit {
+		b.triggerTripwire(loc)
 		return true
 	}
 	return false

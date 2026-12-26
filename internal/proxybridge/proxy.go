@@ -570,8 +570,10 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 		bodyBytes = limited
 	}
 
-	if b.scanRequestTripwire(req.Method, canonHost, rawPath, req.URL.RawQuery, req.Header, bodyBytes) {
+	if loc, hit := b.findRequestTripwire(req.Method, canonHost, rawPath, req.URL.RawQuery, req.Header, bodyBytes); hit {
+		b.recordTripwireAlert(loc)
 		writeSimpleHTTPResponse(conn, http.StatusForbidden, proxyDenyBody)
+		b.SetLocked(true)
 		return false
 	}
 

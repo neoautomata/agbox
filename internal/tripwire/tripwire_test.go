@@ -1,6 +1,7 @@
 package tripwire
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -64,5 +65,45 @@ func TestEnsureHostDecoyTokensRoundTrip(t *testing.T) {
 	}
 	if len(loaded) != 2 || loaded[0] != toks[0] || loaded[1] != toks[1] {
 		t.Fatalf("loaded mismatch: got %v, want %v", loaded, toks)
+	}
+}
+
+func TestValidateTokenBoundariesAndSymlinkRejection(t *testing.T) {
+	badTokens := []string{
+		"short",
+		strings.Repeat("a", 257),
+		"has space123",
+		"has\ttab1234",
+		"has/slash123",
+		"has\"quote123",
+		"has\\back123",
+		"has<angle123",
+	}
+	for _, tok := range badTokens {
+		if err := ValidateToken(tok); err == nil {
+			t.Errorf("ValidateToken(%q): expected error, got nil", tok)
+		}
+	}
+	if err := ValidateToken("ValidToken_12345678"); err != nil {
+		t.Fatalf("ValidateToken valid failed: %v", err)
+	}
+
+	dir := t.TempDir()
+	// Missing file returns nil, nil.
+	if toks, err := LoadTokensFile(filepath.Join(dir, "missing.tokens")); err != nil || len(toks) != 0 {
+		t.Fatalf("missing file: toks=%v err=%v", toks, err)
+	}
+
+	// Symlinked tokens file must be rejected by O_NOFOLLOW.
+	realFile := filepath.Join(dir, "real.tokens")
+	if err := os.WriteFile(realFile, []byte("ValidToken_12345678\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "link.tokens")
+	if err := os.Symlink(realFile, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTokensFile(linkPath); err == nil {
+		t.Fatal("expected LoadTokensFile to reject symlink")
 	}
 }

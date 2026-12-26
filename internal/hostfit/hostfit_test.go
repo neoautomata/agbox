@@ -51,3 +51,22 @@ func TestCheckMemoryAndDiskFit(t *testing.T) {
 		t.Fatalf("expected disk deficit error, got: %v", err)
 	}
 }
+
+func TestParseMemAvailableFallbackAndHostCheck(t *testing.T) {
+	freeOnly := "MemTotal: 4096000 kB\nMemFree: 512000 kB\n"
+	got, ok := ParseMemAvailableBytes(freeOnly)
+	if !ok || got != 512000*1024 {
+		t.Fatalf("MemFree fallback = (%d, %t), want (%d, true)", got, ok, uint64(512000*1024))
+	}
+	if _, ok := ParseMemAvailableBytes("corrupt\n"); ok {
+		t.Fatal("expected ok=false for corrupt meminfo")
+	}
+
+	dir := t.TempDir()
+	if err := CheckHostResources("1M", dir, "1M"); err != nil {
+		t.Fatalf("expected 1M fit on temp dir, got: %v", err)
+	}
+	if err := CheckHostResources("", dir, "999999999G"); err == nil || !strings.Contains(err.Error(), "host disk deficit") {
+		t.Fatalf("expected disk deficit for huge size, got: %v", err)
+	}
+}
