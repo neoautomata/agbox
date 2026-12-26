@@ -250,11 +250,26 @@ func (b *Bridge) PushStreamChunk(slotID string, isStderr bool, chunk remoteproto
 		ft = StreamFrameStderr
 	}
 	if !ss.enqueueOut(EncodeStreamFrame(ft, raw)) {
+		var stalled *brokerSession
 		b.mu.Lock()
 		if cur, ok := b.slots[slotID]; ok && cur == sl && cur.doneAt.IsZero() {
 			cur.doneAt = b.opts.Now()
+			if b.broker != nil {
+				// Enqueue cancel while holding b.mu so the remote command stops immediately.
+				if !b.broker.enqueue(remoteproto.BridgeMessage{
+					Op:     "cancel",
+					SlotID: slotID,
+				}) {
+					stalled = b.broker
+					b.broker = nil
+					b.denyAllPendingLocked()
+				}
+			}
 		}
 		b.mu.Unlock()
+		if stalled != nil {
+			stalled.close()
+		}
 	}
 }
 

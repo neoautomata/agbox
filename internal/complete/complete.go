@@ -84,6 +84,11 @@ var allModes = []string{
 var (
 	globalFlags     = []string{"--allow-root", "-h", "--help", "--version"}
 	basicFlags      = []string{"--allow-root", "-h", "--help"}
+	statusFlags     = []string{"--json", "--allow-root", "-h", "--help"}
+	dashboardFlags  = []string{"--once", "--json", "--allow-root", "-h", "--help"}
+	scanFlags       = []string{"--json", "--fail-high", "--allow-root", "-h", "--help"}
+	selftestFlags   = []string{"--json", "--allow-root", "-h", "--help"}
+	tripwireFlags   = []string{"--json", "--allow-root", "-h", "--help"}
 	removeFlags     = []string{"-y", "--yes", "--allow-root", "-h", "--help"}
 	pruneFlags      = []string{"-n", "--dry-run", "--allow-root", "-h", "--help"}
 	createBaseFlags = []string{"--force", "--allow-root", "--add", "--categories", "-h", "--help"}
@@ -111,7 +116,7 @@ var (
 	cpuSuggestions = []string{"1", "2", "4", "8"}
 	memSuggestions = []string{"2G", "4G", "8G", "16G"}
 	sizeOptions    = []string{"5G", "10G", "20G", "50G"}
-	shareModifiers = []string{"ro", "rw", "mask", "vcs", "vcs-hooks", "as="}
+	shareModifiers = []string{"ro", "rw", "mask", "vcs", "vcs-hooks", "secrets", "mask-secrets", "as="}
 )
 
 // FormatResult formats completion candidates and the trailing directive line.
@@ -200,8 +205,18 @@ func completeNormalized(args []string, p Providers) Result {
 	switch mode {
 	case "completion":
 		return completeCompletion(modePrev, cur)
-	case "setup", "status":
+	case "setup":
 		return completeFlagsOnly(basicFlags, cur)
+	case "status":
+		return completeFlagsOnly(statusFlags, cur)
+	case "dashboard":
+		return completeFlagsOnly(dashboardFlags, cur)
+	case "scan":
+		return completeScan(modePrev, cur)
+	case "selftest":
+		return completeFlagsOnly(selftestFlags, cur)
+	case "tripwire":
+		return completeTripwire(modePrev, cur)
 	case "remove":
 		return completeFlagsOnly(removeFlags, cur)
 	case "prune":
@@ -236,7 +251,7 @@ func completeNormalized(args []string, p Providers) Result {
 	case "review":
 		return completeReview(modePrev, cur, p)
 	case "proxy":
-		return completeProxy(modePrev, cur)
+		return completeProxy(modePrev, cur, p)
 	case "run":
 		return completeRun(modePrev, cur, p)
 	case "suspend":
@@ -253,6 +268,30 @@ func completeNormalized(args []string, p Providers) Result {
 func completeFlagsOnly(flags []string, cur string) Result {
 	if strings.HasPrefix(cur, "-") || cur == "" {
 		return filterResult(flags, cur, DirectiveNoFiles)
+	}
+	return Result{Directive: DirectiveNoFiles}
+}
+
+func completeScan(prev []string, cur string) Result {
+	if strings.HasPrefix(cur, "-") {
+		return filterResult(scanFlags, cur, DirectiveNoFiles)
+	}
+	if countPositionals(prev, nil) == 0 {
+		return Result{Directive: DirectiveDir}
+	}
+	return Result{Directive: DirectiveNoFiles}
+}
+
+func completeTripwire(prev []string, cur string) Result {
+	pos := collectPositionals(prev, nil)
+	if len(pos) == 0 {
+		if strings.HasPrefix(cur, "-") {
+			return filterResult(tripwireFlags, cur, DirectiveNoFiles)
+		}
+		return filterResult([]string{"status", "rotate", "add"}, cur, DirectiveNoFiles)
+	}
+	if strings.HasPrefix(cur, "-") {
+		return filterResult(tripwireFlags, cur, DirectiveNoFiles)
 	}
 	return Result{Directive: DirectiveNoFiles}
 }
@@ -708,6 +747,7 @@ func completeServiceAdd(tail []string, cur string, p Providers) Result {
 		"--share":        true,
 		"--port":         true,
 		"--cmd":          true,
+		"--setup-cmd":    true,
 		"--net":          true,
 		"--net-rule":     true,
 		"--cpus":         true,
@@ -1010,7 +1050,7 @@ func completeReview(prev []string, cur string, p Providers) Result {
 	return Result{Directive: DirectiveNoFiles}
 }
 
-func completeProxy(prev []string, cur string) Result {
+func completeProxy(prev []string, cur string, p Providers) Result {
 	actionIdx := -1
 	for i, tok := range prev {
 		if strings.HasPrefix(tok, "-") {
@@ -1023,12 +1063,22 @@ func completeProxy(prev []string, cur string) Result {
 		if strings.HasPrefix(cur, "-") {
 			return filterResult(basicFlags, cur, DirectiveNoFiles)
 		}
-		return filterResult([]string{"policy"}, cur, DirectiveNoFiles)
+		return filterResult([]string{"policy", "lock", "unlock"}, cur, DirectiveNoFiles)
 	}
-	if prev[actionIdx] != "policy" {
+	action := prev[actionIdx]
+	tail := prev[actionIdx+1:]
+	if action == "lock" || action == "unlock" {
+		if strings.HasPrefix(cur, "-") {
+			return filterResult(basicFlags, cur, DirectiveNoFiles)
+		}
+		if countPositionals(tail, nil) == 0 {
+			return filterResult(callSandboxes(p.Sandboxes, SandboxRunning), cur, DirectiveNoFiles)
+		}
 		return Result{Directive: DirectiveNoFiles}
 	}
-	tail := prev[actionIdx+1:]
+	if action != "policy" {
+		return Result{Directive: DirectiveNoFiles}
+	}
 	subIdx := -1
 	for i, tok := range tail {
 		if strings.HasPrefix(tok, "-") {
@@ -1041,7 +1091,7 @@ func completeProxy(prev []string, cur string) Result {
 		if strings.HasPrefix(cur, "-") {
 			return filterResult(basicFlags, cur, DirectiveNoFiles)
 		}
-		return filterResult([]string{"init", "check", "test"}, cur, DirectiveNoFiles)
+		return filterResult([]string{"init", "check", "test", "diff", "apply"}, cur, DirectiveNoFiles)
 	}
 	sub := tail[subIdx]
 	subTail := tail[subIdx+1:]
@@ -1099,6 +1149,35 @@ func completeProxy(prev []string, cur string) Result {
 			return filterResult([]string{"--policy", "--method", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
 		}
 		return Result{Directive: DirectiveNoFiles}
+	case "diff":
+		if strings.HasPrefix(cur, "-") {
+			return filterResult([]string{"--json", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
+		}
+		if countPositionals(subTail, nil) < 2 {
+			return Result{Directive: DirectiveFile}
+		}
+		return Result{Directive: DirectiveNoFiles}
+	case "apply":
+		valFlags := map[string]bool{"--target": true, "--sandbox": true}
+		if flag, ok := pendingFlagValue(subTail, valFlags); ok {
+			if flag == "--sandbox" {
+				return filterResult(callSandboxes(p.Sandboxes, SandboxRunning), cur, DirectiveNoFiles)
+			}
+			return Result{Directive: DirectiveFile}
+		}
+		if flag, val, ok := splitEqualsFlag(cur); ok && valFlags[flag] {
+			if flag == "--sandbox" {
+				return filterPrefixedResult(flag+"=", callSandboxes(p.Sandboxes, SandboxRunning), val, DirectiveNoFiles)
+			}
+			return Result{Directive: DirectiveFile}
+		}
+		if strings.HasPrefix(cur, "-") {
+			return filterResult([]string{"--dry-run", "--yes", "--target", "--sandbox", "--json", "--allow-root", "-h", "--help"}, cur, DirectiveNoFiles)
+		}
+		if countPositionals(subTail, valFlags) == 0 {
+			return Result{Directive: DirectiveFile}
+		}
+		return Result{Directive: DirectiveNoFiles}
 	default:
 		return Result{Directive: DirectiveNoFiles}
 	}
@@ -1115,6 +1194,7 @@ func completeRun(prev []string, cur string, p Providers) Result {
 		"-s":             true,
 		"--port":         true,
 		"--cmd":          true,
+		"--setup-cmd":    true,
 		"--net":          true,
 		"--net-rule":     true,
 		"--cpus":         true,
@@ -1347,6 +1427,7 @@ func completeShareSpec(flagPrefix, cur string, ctx shareFlagContext) Result {
 
 	hasAccess := used["ro"] || used["rw"]
 	hasVCS := used["mask"] || used["vcs"] || used["vcs-hooks"]
+	hasSecrets := used["secrets"] || used["mask-secrets"]
 
 	var out []string
 	needsNoSpace := false
@@ -1358,6 +1439,9 @@ func completeShareSpec(flagPrefix, cur string, ctx shareFlagContext) Result {
 			continue
 		}
 		if (mod == "mask" || mod == "vcs" || mod == "vcs-hooks") && hasVCS {
+			continue
+		}
+		if (mod == "secrets" || mod == "mask-secrets") && hasSecrets {
 			continue
 		}
 		if mod == "vcs-hooks" && used["ro"] {

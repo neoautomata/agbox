@@ -85,7 +85,7 @@ func TestValidateSymlinkTarget(t *testing.T) {
 }
 
 func validateSymlinkTarget(parentRelPath, linkName, target string, hidden map[string]struct{}) syscall.Errno {
-	return validateSymlinkTargetForPolicy(parentRelPath, linkName, target, hidden, config.VCSMask)
+	return validateSymlinkTargetForPolicy(parentRelPath, linkName, target, hidden, config.VCSMask, false)
 }
 
 func newShareSlot(slotID uint64, guestName, hostPath string, isFile bool, fileName string, pr *pinnedRoot, hidden map[string]struct{}, readOnly bool, policy config.VCSPolicy) *shareSlot {
@@ -964,19 +964,19 @@ func TestVCSHookProtectionAndPolicySymlinks(t *testing.T) {
 	}
 
 	// Symlink validation under VCSAllow allows intra-repo .git/refs links while blocking .git/hooks targets and host escapes.
-	if errNo := validateSymlinkTargetForPolicy("", "ref-link", ".git/HEAD", hidden, config.VCSAllow); errNo != 0 {
+	if errNo := validateSymlinkTargetForPolicy("", "ref-link", ".git/HEAD", hidden, config.VCSAllow, false); errNo != 0 {
 		t.Errorf("expected intra-share .git/HEAD symlink under VCSAllow to succeed, got %v", errNo)
 	}
-	if errNo := validateSymlinkTargetForPolicy("src", "evil-hook", "../.git/hooks/pre-commit", hidden, config.VCSAllow); errNo != syscall.EPERM {
+	if errNo := validateSymlinkTargetForPolicy("src", "evil-hook", "../.git/hooks/pre-commit", hidden, config.VCSAllow, false); errNo != syscall.EPERM {
 		t.Errorf("expected symlink targeting .git/hooks under VCSAllow to fail with EPERM, got %v", errNo)
 	}
-	if errNo := validateSymlinkTargetForPolicy(".git/hooks", "pre-commit", "../../script.sh", hidden, config.VCSAllow); errNo != syscall.EPERM {
+	if errNo := validateSymlinkTargetForPolicy(".git/hooks", "pre-commit", "../../script.sh", hidden, config.VCSAllow, false); errNo != syscall.EPERM {
 		t.Errorf("expected symlink inside .git/hooks under VCSAllow to fail with EPERM, got %v", errNo)
 	}
-	if errNo := validateSymlinkTargetForPolicy(".git/hooks", "pre-commit", "../../script.sh", hidden, config.VCSAllowHooks); errNo != 0 {
+	if errNo := validateSymlinkTargetForPolicy(".git/hooks", "pre-commit", "../../script.sh", hidden, config.VCSAllowHooks, false); errNo != 0 {
 		t.Errorf("expected intra-share symlink inside .git/hooks under VCSAllowHooks to succeed, got %v", errNo)
 	}
-	if errNo := validateSymlinkTargetForPolicy(".git/hooks", "escape", "../../../etc/passwd", hidden, config.VCSAllowHooks); errNo != syscall.EPERM {
+	if errNo := validateSymlinkTargetForPolicy(".git/hooks", "escape", "../../../etc/passwd", hidden, config.VCSAllowHooks, false); errNo != syscall.EPERM {
 		t.Errorf("expected escaping symlink under VCSAllowHooks to fail with EPERM, got %v", errNo)
 	}
 }
@@ -4571,7 +4571,7 @@ func TestNestedSubmoduleAndNonColocatedJJProtection(t *testing.T) {
 	}
 
 	hidden := buildHiddenSet(defaultHiddenEntries())
-	if sErr := validateSymlinkTargetForPolicy("", "bad-jj-target", ".jj/repo/store/git_target", hidden, config.VCSAllow); sErr != syscall.EPERM {
+	if sErr := validateSymlinkTargetForPolicy("", "bad-jj-target", ".jj/repo/store/git_target", hidden, config.VCSAllow, false); sErr != syscall.EPERM {
 		t.Errorf("validateSymlinkTargetForPolicy(.jj/repo/store/git_target) = %v, want EPERM", sErr)
 	}
 
@@ -5723,11 +5723,11 @@ func TestFilteredNodeBoundaryErrorsAndWalkLimits(t *testing.T) {
 
 	var targets []movedHandleTarget
 	visited := 0
-	if e := walkMovedDir(dirFD, "a", "b", maxRenameWalkDepth+1, &visited, root.hidden, config.VCSMask, &targets); e != syscall.EPERM {
+	if e := walkMovedDir(dirFD, "a", "b", maxRenameWalkDepth+1, &visited, root.hidden, config.VCSMask, false, &targets); e != syscall.EPERM {
 		t.Errorf("walkMovedDir(depth > max) = %v, want EPERM", e)
 	}
 	visited = maxRenameWalkEntries
-	if e := walkMovedDir(dirFD, "a", "b", 1, &visited, root.hidden, config.VCSMask, &targets); e != syscall.EPERM {
+	if e := walkMovedDir(dirFD, "a", "b", 1, &visited, root.hidden, config.VCSMask, false, &targets); e != syscall.EPERM {
 		t.Errorf("walkMovedDir(visited > max) = %v, want EPERM", e)
 	}
 }

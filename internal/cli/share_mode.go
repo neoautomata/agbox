@@ -244,14 +244,15 @@ func (a *appRuntime) addSandboxShare(ctx context.Context, opts shareOpts, runnin
 
 	accessMode := shareAccessMode(newTarget.ReadOnly)
 	meta.Shares = append(meta.Shares, config.ShareRecord{
-		Index:      maxIndex + 1,
-		HostPath:   newTarget.HostPath,
-		GuestName:  newTarget.GuestName,
-		IsDir:      newTarget.IsDir,
-		Masked:     newTarget.IsDir && newTarget.VCSPolicy == config.VCSMask,
-		AccessMode: accessMode,
-		ReadOnly:   newTarget.ReadOnly,
-		VCSPolicy:  newTarget.VCSPolicy,
+		Index:         maxIndex + 1,
+		HostPath:      newTarget.HostPath,
+		GuestName:     newTarget.GuestName,
+		IsDir:         newTarget.IsDir,
+		Masked:        newTarget.IsDir && newTarget.VCSPolicy == config.VCSMask,
+		AccessMode:    accessMode,
+		ReadOnly:      newTarget.ReadOnly,
+		VCSPolicy:     newTarget.VCSPolicy,
+		ExposeSecrets: newTarget.ExposeSecrets,
 	})
 	if err := config.SaveRunMeta(metaPath, meta); err != nil {
 		if running {

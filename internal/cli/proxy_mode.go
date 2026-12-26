@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"agbox/internal/config"
@@ -584,7 +586,10 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 		}
 		diff := proxypolicy.DiffPolicies(oldP, newP)
 		if jsonOut {
-			enc, _ := json.MarshalIndent(diff, "", "  ")
+			enc, mErr := json.MarshalIndent(diff, "", "  ")
+			if mErr != nil {
+				return mErr
+			}
 			a.outf("%s\n", string(enc))
 			return nil
 		}
@@ -596,13 +601,19 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 		yes := false
 		jsonOut := false
 		targetPath := defaultPath
+		sawTarget := false
 		sandboxName := ""
+		sawSandbox := false
 		var newPath string
 		for i := 0; i < len(tail); i++ {
 			if val, ok, err := consumeFlagValue(tail, &i, "--target"); ok {
 				if err != nil || strings.TrimSpace(val) == "" {
 					return errors.New("--target requires a file path")
 				}
+				if sawTarget {
+					return errors.New("duplicate --target flag")
+				}
+				sawTarget = true
 				targetPath = strings.TrimSpace(val)
 				continue
 			}
@@ -610,6 +621,10 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 				if err != nil || strings.TrimSpace(val) == "" {
 					return errors.New("--sandbox requires a sandbox name")
 				}
+				if sawSandbox {
+					return errors.New("duplicate --sandbox flag")
+				}
+				sawSandbox = true
 				norm := strings.TrimSpace(val)
 				if !strings.HasPrefix(norm, sandboxPrefix) {
 					norm = sandboxPrefix + norm
@@ -648,7 +663,11 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 		if newPath == "" {
 			return errors.New("proxy policy apply requires <NEW_PATH>")
 		}
-		newP, warnings, err := proxypolicy.LoadCheckedFile(newPath, allowRoot)
+		rawBytes, err := readCheckedPolicyFileBytes(newPath, allowRoot)
+		if err != nil {
+			return fmt.Errorf("load new policy %s: %w", newPath, err)
+		}
+		newP, warnings, err := proxypolicy.ParseOrUnified(rawBytes)
 		if err != nil {
 			return fmt.Errorf("load new policy %s: %w", newPath, err)
 		}
@@ -656,18 +675,26 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 			a.warnf("%s", w)
 		}
 		var oldP *proxypolicy.Policy
-		if _, stErr := os.Lstat(targetPath); stErr == nil {
+		if info, stErr := os.Lstat(targetPath); stErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return fmt.Errorf("refusing to overwrite symlink or non-regular file %q", targetPath)
+			}
 			oldP, _, err = proxypolicy.LoadCheckedFile(targetPath, allowRoot)
 			if err != nil {
 				return fmt.Errorf("load target policy %s: %w", targetPath, err)
 			}
+		} else if !os.IsNotExist(stErr) {
+			return fmt.Errorf("stat target policy %s: %w", targetPath, stErr)
 		} else {
 			oldP = proxypolicy.DefaultPolicy()
 		}
 		diff := proxypolicy.DiffPolicies(oldP, newP)
 		if dryRun {
 			if jsonOut {
-				enc, _ := json.MarshalIndent(diff, "", "  ")
+				enc, mErr := json.MarshalIndent(diff, "", "  ")
+				if mErr != nil {
+					return mErr
+				}
 				a.outf("%s\n", string(enc))
 				return nil
 			}
@@ -677,9 +704,12 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 		if diff.ExpandsAccess && !yes {
 			return errors.New("policy change expands access. Pass --yes to confirm or --dry-run to preview")
 		}
-		rawBytes, err := os.ReadFile(newPath)
-		if err != nil {
-			return fmt.Errorf("read policy %s: %w", newPath, err)
+		if info, stErr := os.Lstat(targetPath); stErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return fmt.Errorf("refusing to overwrite symlink or non-regular file %q", targetPath)
+			}
+		} else if !os.IsNotExist(stErr) {
+			return fmt.Errorf("stat target policy %s: %w", targetPath, stErr)
 		}
 		if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
 			return fmt.Errorf("create target directory: %w", err)
@@ -697,7 +727,10 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 			}
 		}
 		if jsonOut {
-			enc, _ := json.MarshalIndent(diff, "", "  ")
+			enc, mErr := json.MarshalIndent(diff, "", "  ")
+			if mErr != nil {
+				return mErr
+			}
 			a.outf("%s\n", string(enc))
 			return nil
 		}
@@ -814,9 +847,51 @@ func effectiveProxyOptIn(noNet bool, netSpecs []string, explicitOptIn bool) bool
 	return !isProxyOnlyNetMode(noNet, netSpecs)
 }
 
-func (a *appRuntime) setupGuestProxy(ctx context.Context, sandbox string, optIn bool) error {
-	_, err := a.runGuestRootScript(ctx, sandbox, "setup guest proxy", "bash", msb.BuildGuestProxySetupScript(optIn))
-	return err
+func readCheckedPolicyFileBytes(path string, allowRoot bool) ([]byte, error) {
+	if path == "" {
+		return nil, errors.New("proxy policy file path must not be empty")
+	}
+	euid := os.Geteuid()
+	if !allowRoot && euid == 0 {
+		return nil, errors.New("refusing to load proxy policy file as root without --allow-root")
+	}
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("refusing symlinked proxy policy file %q", path)
+		}
+		return nil, fmt.Errorf("open proxy policy file %q: %w", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() {
+		// Ignore close error on a read-only descriptor.
+		_ = f.Close()
+	}()
+
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return nil, fmt.Errorf("stat proxy policy file %q: %w", path, err)
+	}
+	if (st.Mode & syscall.S_IFMT) != syscall.S_IFREG {
+		return nil, fmt.Errorf("refusing non-regular proxy policy file %q", path)
+	}
+	if int(st.Uid) != euid {
+		return nil, fmt.Errorf("proxy policy file %q owner UID %d does not match current UID %d", path, st.Uid, euid)
+	}
+	if st.Mode&0o022 != 0 {
+		return nil, fmt.Errorf("proxy policy file %q has insecure permissions %04o (remove group and world write bits)", path, st.Mode&0o7777)
+	}
+	if st.Size > proxypolicy.MaxPolicyFileBytes {
+		return nil, fmt.Errorf("proxy policy file %q exceeds %d bytes", path, proxypolicy.MaxPolicyFileBytes)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, proxypolicy.MaxPolicyFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read proxy policy file %q: %w", path, err)
+	}
+	if len(raw) > proxypolicy.MaxPolicyFileBytes {
+		return nil, fmt.Errorf("proxy policy file %q exceeds %d bytes", path, proxypolicy.MaxPolicyFileBytes)
+	}
+	return raw, nil
 }
 
 func (a *appRuntime) cleanupGuestProxy(ctx context.Context, sandbox string) error {

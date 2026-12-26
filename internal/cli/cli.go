@@ -40,7 +40,7 @@ import (
 	"agbox/internal/vcsfuse"
 )
 
-// version is stamped at build time via -ldflags "-X agbox/internal/cli.version=...".
+// Build flags set version via -ldflags "-X agbox/internal/cli.version=...".
 // When empty, currentVersion derives YYYY.MM.DD_HHMM[-<short_hash>] from Go VCS build info.
 var version = ""
 
@@ -85,7 +85,7 @@ func shortCommitHash(rev string) string {
 		return ""
 	}
 	for _, r := range rev {
-		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
 			return ""
 		}
 	}
@@ -488,8 +488,8 @@ func (a *appRuntime) runGuestRootScript(ctx context.Context, sandbox, label, she
 }
 
 // runCoalescedGuestRootSetup runs all guest root setup scripts in one msb exec
-// invocation. Each script runs in a subshell under set -eu so early exit 0 in
-// one script does not skip later scripts while any failure stops immediately.
+// invocation. Each script runs in a subshell under set -eu. An early exit 0
+// does not skip later scripts, and any failure stops execution.
 func (a *appRuntime) runCoalescedGuestRootSetup(ctx context.Context, sandbox string, scripts []string) error {
 	if len(scripts) == 0 {
 		return nil

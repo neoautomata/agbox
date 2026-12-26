@@ -658,6 +658,75 @@ func TestPushStreamChunkAndBackpressureTimeout(t *testing.T) {
 	}
 }
 
+func TestPushStreamChunkBackpressureSendsCancel(t *testing.T) {
+	b := newTestStreamBridge(t, time.Now)
+	defer closeTestBridge(t, b)
+
+	slotID := "66666666666666666666666666666666"
+	sl, fh, errno := b.createSlot(slotID)
+	if errno != 0 {
+		t.Fatalf("createSlot errno=%d", errno)
+	}
+	rawReq := mustMarshal(t, remoteproto.GuestRequest{
+		Version:    remoteproto.ProtocolVersion,
+		Executable: "cat",
+		Stream:     true,
+	})
+	if _, errno := b.writeSlot(fh, rawReq, 0); errno != 0 {
+		t.Fatalf("writeSlot errno=%d", errno)
+	}
+	sess := &brokerSession{
+		sendCh: make(chan remoteproto.BridgeMessage, 8),
+		closed: make(chan struct{}),
+	}
+	b.mu.Lock()
+	b.broker = sess
+	b.mu.Unlock()
+
+	if errno := b.flushSlot(fh); errno != 0 {
+		t.Fatalf("flushSlot errno=%d", errno)
+	}
+	select {
+	case msg := <-sess.sendCh:
+		if msg.Op != "req" {
+			t.Fatalf("expected req message, got %q", msg.Op)
+		}
+	default:
+		t.Fatal("expected initial req message on broker sendCh")
+	}
+
+	b.StartStreamSlot(slotID)
+	sl.stream.mu.Lock()
+	sl.stream.outWaitTimeout = 30 * time.Millisecond
+	sl.stream.mu.Unlock()
+
+	bigChunk := remoteproto.StreamChunkPayload{
+		ReqID:   slotID,
+		Seq:     1,
+		DataB64: base64.StdEncoding.EncodeToString(make([]byte, 200*1024)),
+	}
+	b.PushStreamChunk(slotID, false, bigChunk)
+	b.PushStreamChunk(slotID, false, bigChunk)
+	b.PushStreamChunk(slotID, false, bigChunk)
+
+	select {
+	case msg := <-sess.sendCh:
+		if msg.Op != "cancel" || msg.SlotID != slotID {
+			t.Fatalf("got broker message %+v, want cancel for slot %s", msg, slotID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected cancel message after backpressure revocation")
+	}
+
+	// A second chunk after revocation does not enqueue a duplicate cancel.
+	b.PushStreamChunk(slotID, false, bigChunk)
+	select {
+	case msg := <-sess.sendCh:
+		t.Fatalf("unexpected duplicate broker message %+v", msg)
+	default:
+	}
+}
+
 func TestStreamDirNodeLookup(t *testing.T) {
 	b := newTestStreamBridge(t, time.Now)
 	defer closeTestBridge(t, b)

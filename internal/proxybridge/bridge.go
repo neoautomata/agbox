@@ -441,8 +441,15 @@ func (b *Bridge) closeUpstreamTransports() {
 }
 
 func (b *Bridge) registerActiveStream(scheme, canonHost string, port int, closeFn func()) uint64 {
-	id := b.streamSeq.Add(1)
 	b.mu.Lock()
+	if b.locked.Load() {
+		b.mu.Unlock()
+		if closeFn != nil {
+			closeFn()
+		}
+		return 0
+	}
+	id := b.streamSeq.Add(1)
 	b.activeStreams[id] = &activeProxyStream{
 		id:        id,
 		scheme:    scheme,
@@ -455,13 +462,16 @@ func (b *Bridge) registerActiveStream(scheme, canonHost string, port int, closeF
 }
 
 func (b *Bridge) unregisterActiveStream(id uint64) {
+	if id == 0 {
+		return
+	}
 	b.mu.Lock()
 	delete(b.activeStreams, id)
 	b.mu.Unlock()
 }
 
-// SetLocked toggles emergency egress lockdown. When locked, all proxy traffic is
-// denied immediately and all active streams are closed.
+// SetLocked toggles emergency egress lockdown.
+// When locked, the bridge denies all proxy traffic immediately and closes all active streams.
 func (b *Bridge) SetLocked(locked bool) {
 	b.locked.Store(locked)
 	if locked {
@@ -490,6 +500,7 @@ func (b *Bridge) recordTripwireAlert(location string) {
 	}
 	if alertPath != "" {
 		msg := fmt.Sprintf("time=%s location=%s\n", time.Now().UTC().Format(time.RFC3339), location)
+		// Ignore alert file write error because lockdown and the callback still run.
 		_ = writeRegularNoFollow(alertPath, []byte(msg), 0o600)
 	}
 	if b.opts.OnTripwire != nil {
@@ -545,6 +556,7 @@ func (b *Bridge) IsLocked() bool {
 // that the updated policy or lockdown now denies. It returns the closed count.
 func (b *Bridge) RevokeDisallowedStreams() int {
 	b.reloader.CheckReload()
+	// Ignore reloader error because denyAll already reflects any load failure.
 	p, denyAll, _ := b.reloader.Current()
 	if b.locked.Load() {
 		denyAll = true
@@ -979,21 +991,27 @@ func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
 	case "lock":
 		b.SetLocked(true)
 		st := b.Status()
+		// Ignore deadline error because this one-shot control connection closes immediately.
 		_ = conn.SetWriteDeadline(time.Now().Add(proxyStatusQueryTimeout))
+		// Ignore write error because the peer closes after reading the status frame.
 		_, _ = remoteproto.WriteFrame(conn, "proxy_status", st, proxyStatusQueryMax)
 		return
 
 	case "unlock":
 		b.SetLocked(false)
 		st := b.Status()
+		// Ignore deadline error because this one-shot control connection closes immediately.
 		_ = conn.SetWriteDeadline(time.Now().Add(proxyStatusQueryTimeout))
+		// Ignore write error because the peer closes after reading the status frame.
 		_, _ = remoteproto.WriteFrame(conn, "proxy_status", st, proxyStatusQueryMax)
 		return
 
 	case "reload":
 		b.RevokeDisallowedStreams()
 		st := b.Status()
+		// Ignore deadline error because this one-shot control connection closes immediately.
 		_ = conn.SetWriteDeadline(time.Now().Add(proxyStatusQueryTimeout))
+		// Ignore write error because the peer closes after reading the status frame.
 		_, _ = remoteproto.WriteFrame(conn, "proxy_status", st, proxyStatusQueryMax)
 		return
 
@@ -1740,6 +1758,7 @@ func StartDaemonWithCreds(exePath, mountDir, sockPath, policyPath, netMode strin
 		var mErr error
 		credStdin, mErr = json.Marshal(creds)
 		if mErr != nil {
+			// Ignore close error because credential payload encoding already failed.
 			_ = ef.Close()
 			return nil, fmt.Errorf("encode credential swap payload: %w", mErr)
 		}
@@ -1777,7 +1796,9 @@ func StartDaemonWithCreds(exePath, mountDir, sockPath, policyPath, netMode strin
 	cleanupFailedStart := func(alreadyExited bool) {
 		if !alreadyExited {
 			select {
-			case <-exitCh:
+			case exitErr := <-exitCh:
+				// Ignore child exit error because failed-start cleanup already reports the startup error.
+				_ = exitErr
 				alreadyExited = true
 			default:
 			}
@@ -1786,12 +1807,16 @@ func StartDaemonWithCreds(exePath, mountDir, sockPath, policyPath, netMode strin
 			// Ignore SIGTERM error because the child may have exited concurrently.
 			_ = syscall.Kill(pid, syscall.SIGTERM)
 			select {
-			case <-exitCh:
+			case exitErr := <-exitCh:
+				// Ignore child exit error because failed-start cleanup already reports the startup error.
+				_ = exitErr
 			case <-time.After(500 * time.Millisecond):
 				// Ignore SIGKILL error because the child may have exited concurrently.
 				_ = syscall.Kill(pid, syscall.SIGKILL)
 				select {
-				case <-exitCh:
+				case exitErr := <-exitCh:
+					// Ignore child exit error because failed-start cleanup already reports the startup error.
+					_ = exitErr
 				case <-time.After(500 * time.Millisecond):
 				}
 			}
@@ -1943,6 +1968,7 @@ func RunMain(args []string) int {
 		var cErr error
 		credBindings, cErr = readCredentialBindingsStdin(os.Stdin)
 		if cErr != nil {
+			// Ignore stderr write error because the process exits with status 1 immediately.
 			_, _ = fmt.Fprintf(os.Stderr, "read credential swaps: %v\n", cErr)
 			return 1
 		}

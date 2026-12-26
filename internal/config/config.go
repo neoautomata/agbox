@@ -491,14 +491,15 @@ func ParseVCSPolicy(raw string) (VCSPolicy, error) {
 
 // ShareRecord records one validated host share attached to a sandbox.
 type ShareRecord struct {
-	Index      int       `json:"index"`
-	HostPath   string    `json:"host_path"`
-	GuestName  string    `json:"guest_name"`
-	IsDir      bool      `json:"is_dir"`
-	Masked     bool      `json:"masked"`
-	AccessMode string    `json:"access_mode,omitempty"`
-	ReadOnly   bool      `json:"read_only,omitempty"`
-	VCSPolicy  VCSPolicy `json:"vcs_policy,omitempty"`
+	Index         int       `json:"index"`
+	HostPath      string    `json:"host_path"`
+	GuestName     string    `json:"guest_name"`
+	IsDir         bool      `json:"is_dir"`
+	Masked        bool      `json:"masked"`
+	AccessMode    string    `json:"access_mode,omitempty"`
+	ReadOnly      bool      `json:"read_only,omitempty"`
+	VCSPolicy     VCSPolicy `json:"vcs_policy,omitempty"`
+	ExposeSecrets bool      `json:"expose_secrets,omitempty"`
 }
 
 // EffectiveReadOnly returns true when the share forbids writes.

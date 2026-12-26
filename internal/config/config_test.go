@@ -413,9 +413,20 @@ func TestRunMetaRoundTripAndValidation(t *testing.T) {
 		NoSkills:        true,
 		SkillsMounted:   true,
 		Shares: []ShareRecord{
-			{Index: 0, HostPath: "/home/alice/proj", GuestName: "proj", IsDir: true, Masked: true},
+			{Index: 0, HostPath: "/home/alice/proj", GuestName: "proj", IsDir: true, Masked: true, ExposeSecrets: true},
 			{Index: 1, HostPath: "/home/alice/notes.md", GuestName: "notes.md", IsDir: false, Masked: false},
 		},
+	}
+
+	rawMeta, err := FormatRunMeta(orig)
+	if err != nil {
+		t.Fatalf("FormatRunMeta: %v", err)
+	}
+	if !strings.Contains(string(rawMeta), `"expose_secrets": true`) {
+		t.Errorf("FormatRunMeta output missing expose_secrets: %s", rawMeta)
+	}
+	if strings.Contains(string(rawMeta), `"expose_secrets": false`) {
+		t.Errorf("FormatRunMeta output should omit false expose_secrets: %s", rawMeta)
 	}
 
 	tmpDir := t.TempDir()

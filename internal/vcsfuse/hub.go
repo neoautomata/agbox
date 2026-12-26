@@ -582,6 +582,7 @@ func slotToStatus(s *shareSlot) HubShareStatus {
 		IsFile:          s.isFile,
 		ReadOnly:        s.isReadOnly(),
 		VCSPolicy:       s.getVCSPolicy(),
+		ExposeSecrets:   s.isExposeSecrets(),
 		OpenWritableFDs: s.openWritableCount(),
 	}
 }

@@ -2322,7 +2322,10 @@ func TestServiceSetLiveHubSyncAndVMDriftDetection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = ln.Close() }()
+	defer func() {
+		// Ignore close error on mock Unix listener during test cleanup.
+		_ = ln.Close()
+	}()
 
 	var mu sync.Mutex
 	var hubCmds []string
@@ -2333,7 +2336,10 @@ func TestServiceSetLiveHubSyncAndVMDriftDetection(t *testing.T) {
 				return
 			}
 			go func(c net.Conn) {
-				defer func() { _ = c.Close() }()
+				defer func() {
+					// Ignore close error on mock client connection in test handler.
+					_ = c.Close()
+				}()
 				buf := make([]byte, 2048)
 				n, rErr := c.Read(buf)
 				if rErr != nil && n == 0 {
@@ -2344,9 +2350,11 @@ func TestServiceSetLiveHubSyncAndVMDriftDetection(t *testing.T) {
 				hubCmds = append(hubCmds, req)
 				mu.Unlock()
 				if strings.Contains(req, `"op":"list"`) {
+					// Ignore mock response write error when test client disconnects early.
 					_, _ = c.Write([]byte(`{"ok":true,"shares":[{"guest_name":"proj-a","host_path":"` + projA + `","read_only":true,"vcs_policy":"mask"}]}` + "\n"))
 					return
 				}
+				// Ignore mock response write error when test client disconnects early.
 				_, _ = c.Write([]byte(`{"ok":true,"share":{"guest_name":"proj-b"}}` + "\n"))
 			}(conn)
 		}

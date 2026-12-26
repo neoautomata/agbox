@@ -718,6 +718,17 @@ func parseRunArgs(args []string, defaultMask config.MaskMode, pathExists func(st
 	if opts.ProxyOptIn && opts.NoProxy {
 		return runOpts{}, errors.New("conflicting options: cannot combine --proxy-opt-in and --no-proxy")
 	}
+	if opts.LockNet {
+		if opts.SetupCmd == "" {
+			return runOpts{}, errors.New("--lock-net requires --setup-cmd")
+		}
+		if opts.NoProxy {
+			return runOpts{}, errors.New("conflicting options: cannot combine --lock-net and --no-proxy")
+		}
+		if !isProxyOnlyNetMode(opts.NoNet, opts.NetSpecs) {
+			return runOpts{}, errors.New("--lock-net requires proxy-only networking (pass --net proxy or --no-net)")
+		}
+	}
 	opts.LockAccess = sawRO || sawRW
 	opts.LockVCS = sawMaskVCS || sawVCS || sawVCSHooks
 	opts.ExplicitMask = sawMaskVCS || sawNoMask || sawVCS || sawVCSHooks

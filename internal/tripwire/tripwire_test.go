@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -47,6 +48,26 @@ func TestGenerateDecoyAWSPairAndScript(t *testing.T) {
 	}
 	if !strings.Contains(script, "/home/agent/.aws/credentials") {
 		t.Error("guest decoy script should plant /home/agent/.aws/credentials")
+	}
+	for _, guard := range []string{
+		"[ ! -L /home/agent ]",
+		"[ ! -L /home/agent/.aws ]",
+		"[ ! -L /home/agent/.aws/credentials ]",
+		"[ ! -e /home/agent/.aws/credentials ]",
+		"chown 1000:1000 /home/agent/.aws /home/agent/.aws/credentials",
+	} {
+		if !strings.Contains(script, guard) {
+			t.Errorf("guest decoy script missing expected guard or chown: %q", guard)
+		}
+	}
+	if strings.Contains(script, "chown -R") {
+		t.Error("guest decoy script must not use recursive chown -R")
+	}
+	if got := BuildGuestDecoySetupScript("bad", sec); got != "" {
+		t.Errorf("BuildGuestDecoySetupScript with invalid key ID returned %q, want empty", got)
+	}
+	if got := BuildGuestDecoySetupScript(id, "bad\nline12345"); got != "" {
+		t.Errorf("BuildGuestDecoySetupScript with invalid secret returned %q, want empty", got)
 	}
 }
 
@@ -105,5 +126,40 @@ func TestValidateTokenBoundariesAndSymlinkRejection(t *testing.T) {
 	}
 	if _, err := LoadTokensFile(linkPath); err == nil {
 		t.Fatal("expected LoadTokensFile to reject symlink")
+	}
+}
+
+func TestLoadTokensFileSecurityChecks(t *testing.T) {
+	dir := t.TempDir()
+
+	// Permissions wider than 0600 must be rejected.
+	wideFile := filepath.Join(dir, "wide.tokens")
+	if err := os.WriteFile(wideFile, []byte("ValidToken_12345678\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wideFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTokensFile(wideFile); err == nil || !strings.Contains(err.Error(), "permissions") {
+		t.Fatalf("LoadTokensFile(0644) = %v, want permissions error", err)
+	}
+
+	// FIFO must be rejected immediately without blocking.
+	fifoPath := filepath.Join(dir, "pipe.tokens")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTokensFile(fifoPath); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("LoadTokensFile(FIFO) = %v, want regular file error", err)
+	}
+
+	// Oversized file must be rejected.
+	bigFile := filepath.Join(dir, "big.tokens")
+	payload := strings.Repeat("a", maxTokensFileBytes+1)
+	if err := os.WriteFile(bigFile, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTokensFile(bigFile); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("LoadTokensFile(oversized) = %v, want exceeds error", err)
 	}
 }

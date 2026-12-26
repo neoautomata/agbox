@@ -560,10 +560,11 @@ func (a *appRuntime) resumeSandboxTracked(ctx context.Context, opts resumeOpts) 
 		initialHub := make([]vcsfuse.HubShareConfig, len(meta.Shares))
 		for idx, sh := range meta.Shares {
 			initialHub[idx] = vcsfuse.HubShareConfig{
-				GuestName: sh.GuestName,
-				HostPath:  sh.HostPath,
-				ReadOnly:  sh.EffectiveReadOnly(meta.ReadOnly),
-				VCSPolicy: sh.EffectiveVCSPolicy(),
+				GuestName:     sh.GuestName,
+				HostPath:      sh.HostPath,
+				ReadOnly:      sh.EffectiveReadOnly(meta.ReadOnly),
+				VCSPolicy:     sh.EffectiveVCSPolicy(),
+				ExposeSecrets: sh.ExposeSecrets,
 			}
 		}
 		mountsActive = true
@@ -1080,7 +1081,10 @@ func (a *appRuntime) status(ctx context.Context, args []string) error {
 		if sErr != nil {
 			return sErr
 		}
-		raw, _ := json.MarshalIndent(snap, "", "  ")
+		raw, mErr := json.MarshalIndent(snap, "", "  ")
+		if mErr != nil {
+			return mErr
+		}
 		a.outf("%s\n", string(raw))
 		return nil
 	}

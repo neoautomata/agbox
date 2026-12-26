@@ -149,7 +149,10 @@ func TestCLIProxyPolicyDiffAndApply(t *testing.T) {
 	if !strings.Contains(stdout.String(), `"expands_access": false`) {
 		t.Fatalf("expected expands_access=false in JSON dry-run: %s", stdout.String())
 	}
-	afterDry, _ := os.ReadFile(targetPol)
+	afterDry, err := os.ReadFile(targetPol)
+	if err != nil {
+		t.Fatalf("read target policy after dry-run: %v", err)
+	}
 	if !strings.Contains(string(afterDry), "preset:npm") {
 		t.Fatalf("dry-run modified target policy: %s", string(afterDry))
 	}
@@ -157,6 +160,23 @@ func TestCLIProxyPolicyDiffAndApply(t *testing.T) {
 	// Tightening policy succeeds without --yes.
 	if err := app.proxyMode([]string{"policy", "apply", "--target", targetPol, oldPol}); err != nil {
 		t.Fatalf("tightening apply without --yes failed: %v", err)
+	}
+
+	// Reject duplicate --target and duplicate --sandbox.
+	if err := app.proxyMode([]string{"policy", "apply", "--target", targetPol, "--target", targetPol, oldPol}); err == nil {
+		t.Fatal("expected duplicate --target to fail")
+	}
+	if err := app.proxyMode([]string{"policy", "apply", "--sandbox", "box1", "--sandbox", "box2", "--target", targetPol, oldPol}); err == nil {
+		t.Fatal("expected duplicate --sandbox to fail")
+	}
+
+	// Reject symlinked targetPath.
+	symTarget := filepath.Join(dir, "sym-target.json")
+	if err := os.Symlink(targetPol, symTarget); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.proxyMode([]string{"policy", "apply", "--yes", "--target", symTarget, newPol}); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink target error, got %v", err)
 	}
 }
 
@@ -251,11 +271,137 @@ func TestCLIProxyLockUnlockAndRunFlagValidation(t *testing.T) {
 	if _, err := parseRunArgs([]string{"--setup-cmd", "a", "--setup-cmd", "b", "--cmd", "c"}, config.MaskStrict, nil); err == nil {
 		t.Fatal("expected duplicate --setup-cmd to fail")
 	}
-	opts, err := parseRunArgs([]string{"--lock-net", "--cmd", "true"}, config.MaskStrict, nil)
-	if err != nil {
-		t.Fatalf("parseRunArgs --lock-net: %v", err)
+	if _, err := parseRunArgs([]string{"--lock-net", "--net", "proxy", "--cmd", "true"}, config.MaskStrict, nil); err == nil {
+		t.Fatal("expected --lock-net without --setup-cmd to fail")
 	}
-	if !opts.LockNet {
-		t.Fatal("expected opts.LockNet=true")
+	if _, err := parseRunArgs([]string{"--lock-net", "--setup-cmd", "npm ci", "--no-proxy", "--no-net", "--cmd", "true"}, config.MaskStrict, nil); err == nil {
+		t.Fatal("expected --lock-net with --no-proxy to fail")
+	}
+	if _, err := parseRunArgs([]string{"--lock-net", "--setup-cmd", "npm ci", "--cmd", "true"}, config.MaskStrict, nil); err == nil {
+		t.Fatal("expected --lock-net under default --net public to fail")
+	}
+	opts, err := parseRunArgs([]string{"--net", "proxy", "--setup-cmd", "npm ci", "--lock-net", "--cmd", "true"}, config.MaskStrict, nil)
+	if err != nil {
+		t.Fatalf("parseRunArgs --net proxy --setup-cmd --lock-net: %v", err)
+	}
+	if !opts.LockNet || opts.SetupCmd != "npm ci" {
+		t.Fatalf("unexpected opts: LockNet=%t SetupCmd=%q", opts.LockNet, opts.SetupCmd)
+	}
+}
+
+func TestCLISecurityModesHelpDispatch(t *testing.T) {
+	cases := []struct {
+		mode string
+		want string
+	}{
+		{"scan", "Usage: agbox scan"},
+		{"selftest", "Usage: agbox selftest"},
+		{"tripwire", "Usage: agbox tripwire"},
+		{"dashboard", "Usage: agbox dashboard"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			app, stdout, stderr := newOfflineTestRuntime(t)
+			code := app.dispatch(context.Background(), []string{tc.mode, "--help"})
+			if code != 0 {
+				t.Fatalf("dispatch(%s --help) = %d, stderr=%s", tc.mode, code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), tc.want) {
+				t.Fatalf("dispatch(%s --help) stdout = %q, want substring %q", tc.mode, stdout.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestCLITripwireAddJSONAndExtraArgErrors(t *testing.T) {
+	app, stdout, _ := newOfflineTestRuntime(t)
+
+	if err := app.tripwireMode([]string{"status", "extra"}); err == nil {
+		t.Fatal("expected tripwire status with extra argument to fail")
+	}
+	if err := app.tripwireMode([]string{"rotate", "extra"}); err == nil {
+		t.Fatal("expected tripwire rotate with extra argument to fail")
+	}
+
+	if err := app.tripwireMode([]string{"add", "--json", "CustomSecretTok_JSON1"}); err != nil {
+		t.Fatalf("tripwire add --json failed: %v", err)
+	}
+	var addedResp struct {
+		TokensPath string `json:"tokens_path"`
+		TokenCount int    `json:"token_count"`
+		Added      bool   `json:"added"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &addedResp); err != nil {
+		t.Fatalf("decode tripwire add --json: %v\n%s", err, stdout.String())
+	}
+	if !addedResp.Added || addedResp.TokenCount != 1 {
+		t.Fatalf("unexpected first add JSON response: %+v", addedResp)
+	}
+
+	stdout.Reset()
+	if err := app.tripwireMode([]string{"add", "--json", "CustomSecretTok_JSON1"}); err != nil {
+		t.Fatalf("duplicate tripwire add --json failed: %v", err)
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &addedResp); err != nil {
+		t.Fatalf("decode duplicate tripwire add --json: %v\n%s", err, stdout.String())
+	}
+	if addedResp.Added || addedResp.TokenCount != 1 {
+		t.Fatalf("unexpected duplicate add JSON response: %+v", addedResp)
+	}
+}
+
+func TestCLIBuildDashboardSnapshotProfilesServicesAndAlerts(t *testing.T) {
+	app, _, _ := newOfflineTestRuntime(t)
+	app.MSB = &fakeMSBRunner{
+		sandboxes: "SANDBOX\tSTATE\nagbox-box1\tRUNNING\nagbox-box2\tSTOPPED\n",
+	}
+
+	// Create profiles directory with two profiles and one regular file (ignored).
+	profilesDir := filepath.Join(app.Env.DataDir, "profiles")
+	if err := os.MkdirAll(filepath.Join(profilesDir, "alpha"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(profilesDir, "beta"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profilesDir, ".alpha.lock"), []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create one regular tripwire.alert for box1 and one symlinked tripwire.alert for box2.
+	runDir1 := filepath.Join(app.Env.DataDir, "run", "box1")
+	runDir2 := filepath.Join(app.Env.DataDir, "run", "box2")
+	if err := os.MkdirAll(runDir1, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(runDir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir1, "tripwire.alert"), []byte("EXFIL DETECTED: token1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secretTarget := filepath.Join(app.Env.DataDir, "secret.txt")
+	if err := os.WriteFile(secretTarget, []byte("should not read via symlink"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretTarget, filepath.Join(runDir2, "tripwire.alert")); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := app.buildDashboardSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("buildDashboardSnapshot: %v", err)
+	}
+	if len(snap.Profiles) != 2 || snap.Profiles[0] != "alpha" || snap.Profiles[1] != "beta" {
+		t.Fatalf("unexpected snap.Profiles: %+v", snap.Profiles)
+	}
+	if len(snap.Sandboxes) != 2 {
+		t.Fatalf("expected 2 sandboxes, got %d", len(snap.Sandboxes))
+	}
+	if snap.Sandboxes[0].TripwireAlert != "EXFIL DETECTED: token1" {
+		t.Fatalf("unexpected box1 TripwireAlert: %q", snap.Sandboxes[0].TripwireAlert)
+	}
+	if snap.Sandboxes[1].TripwireAlert != "" {
+		t.Fatalf("expected symlinked box2 TripwireAlert to be ignored, got %q", snap.Sandboxes[1].TripwireAlert)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1644,6 +1645,7 @@ func TestProxyStartDaemonSuspendResumeCycle(t *testing.T) {
 	if err != nil {
 		t.Skipf("/dev/fuse unavailable: %v", err)
 	}
+	// Ignore close error after probing /dev/fuse availability.
 	_ = fuseDev.Close()
 	if _, err := exec.LookPath("fusermount3"); err != nil {
 		if _, err2 := exec.LookPath("fusermount"); err2 != nil {
@@ -1666,6 +1668,7 @@ func TestProxyStartDaemonSuspendResumeCycle(t *testing.T) {
 	mntDir := filepath.Join(runDir, "proxy")
 	sockPath := filepath.Join(runDir, "proxy.sock")
 	t.Cleanup(func() {
+		// Ignore unmount error because the test loop unmounts each cycle already.
 		_ = mounttab.UnmountFilterDir(runDir, mounttab.OSController{})
 	})
 
@@ -1691,5 +1694,134 @@ func TestProxyStartDaemonSuspendResumeCycle(t *testing.T) {
 		if err := syscall.Kill(info.PID, 0); !errors.Is(err, syscall.ESRCH) {
 			t.Fatalf("cycle %d: expected proxy daemon PID %d to exit before UnmountFilterDir returned, kill(0) err = %v", i, info.PID, err)
 		}
+	}
+}
+
+func TestEphemeralCALeafCertCacheHitTouchesLRU(t *testing.T) {
+	ca, err := NewEphemeralCA()
+	if err != nil {
+		t.Fatalf("NewEphemeralCA: %v", err)
+	}
+
+	c1, err := ca.LeafCertForHost("a.example")
+	if err != nil {
+		t.Fatalf("LeafCertForHost a.example: %v", err)
+	}
+	if _, err := ca.LeafCertForHost("b.example"); err != nil {
+		t.Fatalf("LeafCertForHost b.example: %v", err)
+	}
+
+	// Cache hit on a.example must return the same cert and move it to the MRU tail.
+	c1Again, err := ca.LeafCertForHost("a.example")
+	if err != nil {
+		t.Fatalf("LeafCertForHost a.example cache hit: %v", err)
+	}
+	if c1Again != c1 {
+		t.Fatal("expected cached certificate pointer on cache hit")
+	}
+
+	ca.mu.Lock()
+	order := append([]string(nil), ca.order...)
+	ca.mu.Unlock()
+	if len(order) != 2 || order[0] != "b.example" || order[1] != "a.example" {
+		t.Fatalf("LRU order = %v, want [b.example a.example]", order)
+	}
+
+	// Touching the current tail is a no-op and preserves the order.
+	if _, err := ca.LeafCertForHost("a.example"); err != nil {
+		t.Fatalf("LeafCertForHost a.example second hit: %v", err)
+	}
+	ca.mu.Lock()
+	order2 := append([]string(nil), ca.order...)
+	ca.mu.Unlock()
+	if len(order2) != 2 || order2[0] != "b.example" || order2[1] != "a.example" {
+		t.Fatalf("LRU order after tail hit = %v, want [b.example a.example]", order2)
+	}
+}
+
+func TestMuxStreamCloseWriteHalfClose(t *testing.T) {
+	hostMux := NewMuxSession(4)
+	guestMux := NewMuxSession(4)
+	defer hostMux.Close()
+	defer guestMux.Close()
+
+	go func() {
+		buf := make([]byte, 16*1024)
+		for {
+			n, err := guestMux.ReadRx(buf, 50*time.Millisecond)
+			if n > 0 {
+				// Ignore FeedTx error after test teardown closes hostMux.
+				_ = hostMux.FeedTx(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		buf := make([]byte, 16*1024)
+		for {
+			n, err := hostMux.ReadRx(buf, 50*time.Millisecond)
+			if n > 0 {
+				// Ignore FeedTx error after test teardown closes guestMux.
+				_ = guestMux.FeedTx(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	srvErrCh := make(chan error, 1)
+	go func() {
+		st, err := hostMux.AcceptStream()
+		if err != nil {
+			srvErrCh <- err
+			return
+		}
+		defer func() {
+			// Ignore close error on test stream teardown.
+			_ = st.Close()
+		}()
+		got, err := io.ReadAll(st)
+		if err != nil {
+			srvErrCh <- err
+			return
+		}
+		if string(got) != "half-close-request" {
+			srvErrCh <- fmt.Errorf("server read %q, want %q", string(got), "half-close-request")
+			return
+		}
+		// Write reply after receiving peer FIN (half-close).
+		if _, err := io.WriteString(st, "half-close-reply"); err != nil {
+			srvErrCh <- err
+			return
+		}
+		srvErrCh <- nil
+	}()
+
+	cli, err := guestMux.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer func() {
+		// Ignore close error on test stream teardown.
+		_ = cli.Close()
+	}()
+	if _, err := io.WriteString(cli, "half-close-request"); err != nil {
+		t.Fatalf("client write: %v", err)
+	}
+	if err := cli.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	reply, err := io.ReadAll(cli)
+	if err != nil {
+		t.Fatalf("client read after CloseWrite: %v", err)
+	}
+	if string(reply) != "half-close-reply" {
+		t.Fatalf("client reply = %q, want %q", string(reply), "half-close-reply")
+	}
+	if err := <-srvErrCh; err != nil {
+		t.Fatalf("server error: %v", err)
 	}
 }

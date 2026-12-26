@@ -4,11 +4,14 @@ package dashboard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -148,7 +151,7 @@ func Render(snap Snapshot, selected int, statusMsg string, color bool) string {
 				sel.ProxyStreams, sel.ProxyCredSwaps, sel.ProxyLocked)
 		}
 		if sel.TripwireAlert != "" {
-			fmt.Fprintf(&sb, "  %sTripwire alert:%s %s\n", red, reset, sel.TripwireAlert)
+			fmt.Fprintf(&sb, "  %sTripwire alert:%s %s\n", red, reset, sanitizeTerminalText(sel.TripwireAlert))
 		}
 	}
 
@@ -161,11 +164,87 @@ func Render(snap Snapshot, selected int, statusMsg string, color bool) string {
 	}
 
 	sb.WriteString(strings.Repeat("-", 88) + "\n")
-	if statusMsg != "" {
-		fmt.Fprintf(&sb, "%s%s%s\n", yellow, statusMsg, reset)
+	if cleanMsg := sanitizeTerminalText(statusMsg); cleanMsg != "" {
+		fmt.Fprintf(&sb, "%s%s%s\n", yellow, cleanMsg, reset)
 	}
 	sb.WriteString("[j/k] select  [l] lock/unlock proxy  [s] stop sandbox  [r] refresh  [q] quit\n")
 	return sb.String()
+}
+
+// sanitizeTerminalText removes ANSI escape sequences and control characters from terminal output.
+func sanitizeTerminalText(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			i = skipEscapeSequence(s, i)
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
+		if r == 0x9b {
+			i = skipCSIParams(s, i+size)
+			continue
+		}
+		if r == 0x9d {
+			i = skipOSCBody(s, i+size)
+			continue
+		}
+		if unicode.IsControl(r) {
+			i += size
+			continue
+		}
+		sb.WriteRune(r)
+		i += size
+	}
+	return sb.String()
+}
+
+func skipEscapeSequence(s string, i int) int {
+	if i+1 >= len(s) {
+		return len(s)
+	}
+	switch s[i+1] {
+	case '[':
+		return skipCSIParams(s, i+2)
+	case ']', 'P', 'X', '^', '_':
+		return skipOSCBody(s, i+2)
+	default:
+		if s[i+1] >= 0x20 && s[i+1] <= 0x7e {
+			return i + 2
+		}
+		return i + 1
+	}
+}
+
+func skipCSIParams(s string, i int) int {
+	for i < len(s) && s[i] >= 0x20 && s[i] <= 0x3f {
+		i++
+	}
+	if i < len(s) && s[i] >= 0x40 && s[i] <= 0x7e {
+		i++
+	}
+	return i
+}
+
+func skipOSCBody(s string, i int) int {
+	for i < len(s) {
+		if s[i] == 0x07 {
+			return i + 1
+		}
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+			return i + 2
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == 0x9c {
+			return i + size
+		}
+		i += size
+	}
+	return len(s)
 }
 
 func defaultDash(s string) string {
@@ -190,27 +269,24 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.RefreshInterval = 2 * time.Second
 	}
 
+	// Raw mode is optional when stdin is not a terminal.
 	restore, _ := makeRawStdin(cfg.Stdin)
 	if restore != nil {
 		defer restore()
 	}
 
-	keyCh := make(chan byte, 16)
-	go func() {
-		buf := make([]byte, 1)
-		for {
-			n, err := cfg.Stdin.Read(buf)
-			if err != nil || n == 0 {
-				close(keyCh)
-				return
-			}
-			select {
-			case keyCh <- buf[0]:
-			case <-ctx.Done():
-				return
-			}
+	done := make(chan struct{})
+	readerDone := make(chan struct{})
+	_, isFile := cfg.Stdin.(*os.File)
+	defer func() {
+		close(done)
+		if isFile {
+			<-readerDone
 		}
 	}()
+
+	keyCh := make(chan byte, 16)
+	go readKeys(ctx, done, readerDone, cfg.Stdin, keyCh)
 
 	selected := 0
 	statusMsg := ""
@@ -218,8 +294,22 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	clampSelected := func() {
+		if len(snap.Sandboxes) == 0 {
+			selected = 0
+			return
+		}
+		if selected < 0 {
+			selected = 0
+		}
+		if selected >= len(snap.Sandboxes) {
+			selected = len(snap.Sandboxes) - 1
+		}
+	}
+	clampSelected()
 
 	draw := func() {
+		// Terminal frame writes are best-effort during interactive rendering.
 		_, _ = io.WriteString(cfg.Stdout, "\x1b[2J\x1b[H"+Render(snap, selected, statusMsg, cfg.Color))
 	}
 	draw()
@@ -234,6 +324,7 @@ func Run(ctx context.Context, cfg Config) error {
 		case <-ticker.C:
 			if next, fErr := cfg.Fetch(ctx); fErr == nil {
 				snap = next
+				clampSelected()
 			}
 			draw()
 		case b, ok := <-keyCh:
@@ -243,6 +334,7 @@ func Run(ctx context.Context, cfg Config) error {
 			statusMsg = ""
 			switch b {
 			case 'q', 'Q', 3: // Ctrl-C
+				// Exit newline write is best-effort on terminal shutdown.
 				_, _ = io.WriteString(cfg.Stdout, "\n")
 				return nil
 			case 'j', 'B': // j or Down arrow tail
@@ -256,6 +348,7 @@ func Run(ctx context.Context, cfg Config) error {
 			case 'r', 'R':
 				if next, fErr := cfg.Fetch(ctx); fErr == nil {
 					snap = next
+					clampSelected()
 					statusMsg = "Refreshed."
 				} else {
 					statusMsg = "Refresh failed: " + fErr.Error()
@@ -275,6 +368,7 @@ func Run(ctx context.Context, cfg Config) error {
 						}
 						if next, fErr := cfg.Fetch(ctx); fErr == nil {
 							snap = next
+							clampSelected()
 						}
 					}
 				}
@@ -287,11 +381,79 @@ func Run(ctx context.Context, cfg Config) error {
 						statusMsg = "Stopped " + sbx.Name
 						if next, fErr := cfg.Fetch(ctx); fErr == nil {
 							snap = next
+							clampSelected()
 						}
 					}
 				}
 			}
 			draw()
+		}
+	}
+}
+
+func readKeys(ctx context.Context, done <-chan struct{}, readerDone chan<- struct{}, r io.Reader, keyCh chan<- byte) {
+	defer close(readerDone)
+	defer close(keyCh)
+
+	if f, ok := r.(*os.File); ok {
+		fd := int(f.Fd())
+		var buf [1]byte
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			default:
+			}
+			pfds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+			n, err := unix.Poll(pfds, 50)
+			if err != nil {
+				if errors.Is(err, unix.EINTR) {
+					continue
+				}
+				return
+			}
+			if n == 0 {
+				continue
+			}
+			if pfds[0].Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
+				return
+			}
+			if pfds[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0 {
+				nr, rErr := unix.Read(fd, buf[:])
+				if rErr != nil {
+					if errors.Is(rErr, unix.EINTR) {
+						continue
+					}
+					return
+				}
+				if nr <= 0 {
+					return
+				}
+				select {
+				case keyCh <- buf[0]:
+				case <-done:
+					return
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}
+
+	buf := make([]byte, 1)
+	for {
+		n, err := r.Read(buf)
+		if err != nil || n == 0 {
+			return
+		}
+		select {
+		case keyCh <- buf[0]:
+		case <-done:
+			return
+		case <-ctx.Done():
+			return
 		}
 	}
 }
@@ -314,6 +476,7 @@ func makeRawStdin(r io.Reader) (func(), error) {
 		return nil, err
 	}
 	return func() {
+		// Terminal restore runs on exit when no recovery path exists.
 		_ = unix.IoctlSetTermios(fd, unix.TCSETS, orig)
 	}, nil
 }

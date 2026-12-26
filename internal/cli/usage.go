@@ -79,7 +79,7 @@ Modes:
         --proxy-policy PATH  Use PATH as the host proxy policy or unified policy file
         --proxy-opt-in       Export AGBOX_PROXY_URL without global HTTP_PROXY (default with direct network)
         --allow-root         Allow agbox to run as the root user
-        --share PATH[:OPTS]  Share a host path with modifiers (ro,rw,mask,vcs,vcs-hooks,as=NAME)
+        --share PATH[:OPTS]  Share a host path with modifiers (ro,rw,mask,vcs,vcs-hooks,secrets,mask-secrets,as=NAME)
         --share-hub          Require the /workspace FUSE hub to add shares live (default: enabled when masking is active)
         --no-share-hub       Disable the empty /workspace FUSE hub when you pass no paths
         --ro / --rw          Set default share access mode (rejects conflicting modifiers)
@@ -94,7 +94,7 @@ Modes:
         -d, --detach         Keep --remote-control or --serve running in the background
         --cmd "shell"        Run one command in the sandbox and exit
         --setup-cmd "shell"  Run a setup command before the main command or agent session
-        --lock-net           Lock proxy egress immediately after --setup-cmd finishes
+        --lock-net           Lock proxy egress immediately after --setup-cmd finishes (requires --net proxy or --no-net)
         --no-tripwire        Disable planting subtle decoy credential files in the sandbox
         --no-net             Disable guest network access
         --net SPEC           Set network profile (public|none|proxy|private|host|all) or rule
@@ -154,7 +154,7 @@ func runUsageText() string {
   --proxy-policy PATH  Use PATH as the host proxy policy or unified policy file
   --proxy-opt-in       Export AGBOX_PROXY_URL without global HTTP_PROXY (default with direct network)
   --allow-root         Allow agbox to run as the root user
-  --share PATH[:OPTS]  Share a host path with modifiers (ro,rw,mask,vcs,vcs-hooks,as=NAME)
+  --share PATH[:OPTS]  Share a host path with modifiers (ro,rw,mask,vcs,vcs-hooks,secrets,mask-secrets,as=NAME)
   --share-hub          Require the /workspace FUSE hub to add shares live (default: enabled when masking is active)
   --no-share-hub       Disable the empty /workspace FUSE hub when you pass no paths
   --ro / --rw          Set default share access mode (rejects conflicting modifiers)
@@ -168,6 +168,9 @@ func runUsageText() string {
   --remote-control     Run 'agy' with Remote Control for https://antigravity.google.com
   -d, --detach         Keep --remote-control or --serve running in the background
   --cmd 'shell'        Run one command in the sandbox and exit
+  --setup-cmd 'shell'  Run a setup command before the main command or agent session
+  --lock-net           Lock proxy egress immediately after --setup-cmd finishes (requires --net proxy or --no-net)
+  --no-tripwire        Disable planting subtle decoy credential files in the sandbox
   --no-net             Disable guest network access
   --net SPEC           Set network profile (public|none|proxy|private|host|all) or rule
   --cpus N / --memory S   Override vCPU count or RAM size for this run

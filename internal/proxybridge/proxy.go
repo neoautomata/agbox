@@ -268,8 +268,12 @@ func (b *Bridge) handleConnect(conn net.Conn, req *http.Request) {
 
 	if dec.Action == proxypolicy.ActionAllow && dec.TLSMode == proxypolicy.TLSModePassthrough && !b.credSwap.HasHost(canonHost) {
 		streamID := b.registerActiveStream("https", canonHost, port, func() {
+			// Ignore close error during stream revocation or lockdown teardown.
 			_ = conn.Close()
 		})
+		if streamID == 0 {
+			return
+		}
 		defer b.unregisterActiveStream(streamID)
 		b.handlePassthroughTunnel(conn, canonHost, port, dec, p)
 		return
@@ -306,8 +310,12 @@ func (b *Bridge) handleConnect(conn net.Conn, req *http.Request) {
 	_ = tlsConn.SetDeadline(time.Time{})
 
 	streamID := b.registerActiveStream("https", canonHost, port, func() {
+		// Ignore close error during stream revocation or lockdown teardown.
 		_ = tlsConn.Close()
 	})
+	if streamID == 0 {
+		return
+	}
 	defer b.unregisterActiveStream(streamID)
 
 	// Serve sequential HTTP/1.1 requests inside the MITM tunnel (no pipelining).
@@ -491,9 +499,17 @@ func (b *Bridge) handlePlainHTTP(conn net.Conn, br *bufio.Reader, req *http.Requ
 				return
 			}
 		}
+		if b.IsLocked() {
+			writeSimpleHTTPResponse(conn, http.StatusForbidden, proxyDenyBody)
+			return
+		}
 		streamID := b.registerActiveStream("http", canonHost, port, func() {
+			// Ignore close error during stream revocation or lockdown teardown.
 			_ = conn.Close()
 		})
+		if streamID == 0 {
+			return
+		}
 		keepAlive := b.processHTTPRequest(conn, "http", canonHost, port, req)
 		b.unregisterActiveStream(streamID)
 		if !keepAlive {
@@ -731,6 +747,16 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 
 	// Phase 2 Response Review.
 	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	if credSwapped || b.credSwap.HasHost(canonHost) {
+		if _, _, sErr := b.credSwap.ScrubResponse(resp.Header, nil); sErr != nil {
+			writeSimpleHTTPResponse(conn, http.StatusBadGateway, "agbox-proxy: upstream response leaked credential in header name\n")
+			return false
+		}
+		if isSSE && credSwapped {
+			writeSimpleHTTPResponse(conn, http.StatusBadGateway, "agbox-proxy: SSE response rejected on credentialed request\n")
+			return false
+		}
+	}
 	if isSSE {
 		revPayload := &remoteproto.ProxyResponseReviewPayload{
 			ReqID:       b.nextReqID(),

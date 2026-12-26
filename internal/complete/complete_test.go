@@ -190,7 +190,7 @@ func TestCompleteTable(t *testing.T) {
 		{
 			name:      "share add path modifiers exclude conflicting ro and vcs-hooks",
 			args:      []string{"share", "add", "agbox-app", "./proj:ro,"},
-			wantCands: []string{"./proj:ro,mask", "./proj:ro,vcs", "./proj:ro,as="},
+			wantCands: []string{"./proj:ro,mask", "./proj:ro,vcs", "./proj:ro,secrets", "./proj:ro,mask-secrets", "./proj:ro,as="},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
@@ -460,7 +460,7 @@ func TestCompleteService(t *testing.T) {
 		{
 			name:      "service add positional share modifiers",
 			args:      []string{"service", "add", "web", "opencode", "./repo:ro,"},
-			wantCands: []string{"./repo:ro,mask", "./repo:ro,vcs", "./repo:ro,as="},
+			wantCands: []string{"./repo:ro,mask", "./repo:ro,vcs", "./repo:ro,secrets", "./repo:ro,mask-secrets", "./repo:ro,as="},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
@@ -611,13 +611,13 @@ func TestCompleteModeCoverageAndSymmetricShareConflict(t *testing.T) {
 		{
 			name:      "share vcs-hooks excludes ro symmetrically",
 			args:      []string{"share", "add", "agbox-app", "./proj:vcs-hooks,"},
-			wantCands: []string{"./proj:vcs-hooks,rw", "./proj:vcs-hooks,as="},
+			wantCands: []string{"./proj:vcs-hooks,rw", "./proj:vcs-hooks,secrets", "./proj:vcs-hooks,mask-secrets", "./proj:vcs-hooks,as="},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
 			name:      "share as= deduplicates as= modifier",
 			args:      []string{"share", "add", "agbox-app", "./proj:as=app,"},
-			wantCands: []string{"./proj:as=app,ro", "./proj:as=app,rw", "./proj:as=app,mask", "./proj:as=app,vcs", "./proj:as=app,vcs-hooks"},
+			wantCands: []string{"./proj:as=app,ro", "./proj:as=app,rw", "./proj:as=app,mask", "./proj:as=app,vcs", "./proj:as=app,vcs-hooks", "./proj:as=app,secrets", "./proj:as=app,mask-secrets"},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
@@ -653,25 +653,25 @@ func TestCompleteModeCoverageAndSymmetricShareConflict(t *testing.T) {
 		{
 			name:      "run --ro excludes ro, rw, and vcs-hooks from share modifiers",
 			args:      []string{"run", "--ro", "./proj:"},
-			wantCands: []string{"./proj:mask", "./proj:vcs", "./proj:as="},
+			wantCands: []string{"./proj:mask", "./proj:vcs", "./proj:secrets", "./proj:mask-secrets", "./proj:as="},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
 			name:      "run --rw excludes ro and rw from share modifiers",
 			args:      []string{"run", "--rw", "./proj:"},
-			wantCands: []string{"./proj:mask", "./proj:vcs", "./proj:vcs-hooks", "./proj:as="},
+			wantCands: []string{"./proj:mask", "./proj:vcs", "./proj:vcs-hooks", "./proj:secrets", "./proj:mask-secrets", "./proj:as="},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
 			name:      "run --vcs excludes vcs modifiers from share modifiers",
 			args:      []string{"run", "--vcs", "./proj:"},
-			wantCands: []string{"./proj:ro", "./proj:rw", "./proj:as="},
+			wantCands: []string{"./proj:ro", "./proj:rw", "./proj:secrets", "./proj:mask-secrets", "./proj:as="},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
 			name:      "run mask-vcs alias excludes vcs modifiers",
 			args:      []string{"run", "./proj:mask-vcs,"},
-			wantCands: []string{"./proj:mask-vcs,ro", "./proj:mask-vcs,rw", "./proj:mask-vcs,as="},
+			wantCands: []string{"./proj:mask-vcs,ro", "./proj:mask-vcs,rw", "./proj:mask-vcs,secrets", "./proj:mask-vcs,mask-secrets", "./proj:mask-vcs,as="},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
@@ -1172,7 +1172,7 @@ func TestCompleteModeCoverageAndSymmetricShareConflict(t *testing.T) {
 		{
 			name:      "run --share value",
 			args:      []string{"run", "--share", "./dir:rw,m"},
-			wantCands: []string{"./dir:rw,mask"},
+			wantCands: []string{"./dir:rw,mask", "./dir:rw,mask-secrets"},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
@@ -1718,15 +1718,15 @@ func TestCompleteRemoteSubcommands(t *testing.T) {
 			wantDir:   DirectiveNoFiles,
 		},
 		{
-			name:      "proxy lists policy subcommand",
+			name:      "proxy lists policy lock unlock subcommands",
 			args:      []string{"proxy", ""},
-			wantCands: []string{"policy"},
+			wantCands: []string{"policy", "lock", "unlock"},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
-			name:      "proxy policy lists init check test",
+			name:      "proxy policy lists init check test diff apply",
 			args:      []string{"proxy", "policy", ""},
-			wantCands: []string{"init", "check", "test"},
+			wantCands: []string{"init", "check", "test", "diff", "apply"},
 			wantDir:   DirectiveNoFiles,
 		},
 		{
@@ -1775,6 +1775,120 @@ func TestCompleteRemoteSubcommands(t *testing.T) {
 			name:      "proxy policy test flags",
 			args:      []string{"proxy", "policy", "test", "--m"},
 			wantCands: []string{"--method"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "proxy lock lists running sandboxes",
+			args:      []string{"proxy", "lock", ""},
+			wantCands: []string{"agbox-dev", "agbox-prod"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "proxy unlock lists running sandboxes",
+			args:      []string{"proxy", "unlock", "agbox-p"},
+			wantCands: []string{"agbox-prod"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "proxy policy diff flags",
+			args:      []string{"proxy", "policy", "diff", "-"},
+			wantCands: []string{"--json", "--allow-root", "-h", "--help"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "proxy policy diff positionals use file directive",
+			args:      []string{"proxy", "policy", "diff", "old.json", ""},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "proxy policy apply flags",
+			args:      []string{"proxy", "policy", "apply", "--"},
+			wantCands: []string{"--dry-run", "--yes", "--target", "--sandbox", "--json", "--allow-root", "--help"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "proxy policy apply --sandbox lists running sandboxes",
+			args:      []string{"proxy", "policy", "apply", "--sandbox", ""},
+			wantCands: []string{"agbox-dev", "agbox-prod"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "proxy policy apply --sandbox= lists running sandboxes",
+			args:      []string{"proxy", "policy", "apply", "--sandbox=agbox-d"},
+			wantCands: []string{"--sandbox=agbox-dev"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "proxy policy apply --target uses file directive",
+			args:      []string{"proxy", "policy", "apply", "--target", ""},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "proxy policy apply positional uses file directive",
+			args:      []string{"proxy", "policy", "apply", "--dry-run", ""},
+			wantCands: nil,
+			wantDir:   DirectiveFile,
+		},
+		{
+			name:      "status flags include --json",
+			args:      []string{"status", "--"},
+			wantCands: []string{"--json", "--allow-root", "--help"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "dashboard flags",
+			args:      []string{"dashboard", "--"},
+			wantCands: []string{"--once", "--json", "--allow-root", "--help"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "scan flags",
+			args:      []string{"scan", "--"},
+			wantCands: []string{"--json", "--fail-high", "--allow-root", "--help"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "scan positional uses dir directive",
+			args:      []string{"scan", "--fail-high", ""},
+			wantCands: nil,
+			wantDir:   DirectiveDir,
+		},
+		{
+			name:      "selftest flags",
+			args:      []string{"selftest", "--"},
+			wantCands: []string{"--json", "--allow-root", "--help"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "tripwire subcommands",
+			args:      []string{"tripwire", ""},
+			wantCands: []string{"status", "rotate", "add"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "tripwire flags after subcommand",
+			args:      []string{"tripwire", "status", "--"},
+			wantCands: []string{"--json", "--allow-root", "--help"},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "run --setup-cmd consumes value",
+			args:      []string{"run", "--setup-cmd", ""},
+			wantCands: nil,
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "share secrets modifier excludes mask-secrets",
+			args:      []string{"run", "./proj:secrets,"},
+			wantCands: []string{"./proj:secrets,ro", "./proj:secrets,rw", "./proj:secrets,mask", "./proj:secrets,vcs", "./proj:secrets,vcs-hooks", "./proj:secrets,as="},
+			wantDir:   DirectiveNoFiles,
+		},
+		{
+			name:      "share mask-secrets modifier excludes secrets",
+			args:      []string{"run", "./proj:mask-secrets,"},
+			wantCands: []string{"./proj:mask-secrets,ro", "./proj:mask-secrets,rw", "./proj:mask-secrets,mask", "./proj:mask-secrets,vcs", "./proj:mask-secrets,vcs-hooks", "./proj:mask-secrets,as="},
 			wantDir:   DirectiveNoFiles,
 		},
 	}

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"reflect"
 	"slices"
 	"strings"
 
@@ -203,7 +202,7 @@ func validateAndCompileCredentialSwap(c *CredentialSwap, idx int, seenIDs, seenE
 		return fmt.Errorf("%s: invalid header name %q", label, c.Header)
 	}
 	if forbiddenSwapHeaders[strings.ToLower(c.Header)] {
-		return fmt.Errorf("%s: header %q is not allowed for credential swap", label, c.Header)
+		return fmt.Errorf("%s: header %q cannot be used for credential swap", label, c.Header)
 	}
 	if c.Format != "" {
 		if !strings.Contains(c.Format, "{secret}") {
@@ -302,10 +301,32 @@ func DiffPolicies(oldP, newP *Policy) PolicyDiff {
 	if oldP.Limits != newP.Limits {
 		exp := newP.Limits.MaxRequestBodyBytes > oldP.Limits.MaxRequestBodyBytes ||
 			newP.Limits.MaxConcurrentStreams > oldP.Limits.MaxConcurrentStreams
+		before, after := formatChangedLimits(oldP.Limits, newP.Limits)
 		diff.FieldChanges = append(diff.FieldChanges, FieldChange{
 			Field:   "limits",
-			Before:  fmt.Sprintf("body=%d streams=%d", oldP.Limits.MaxRequestBodyBytes, oldP.Limits.MaxConcurrentStreams),
-			After:   fmt.Sprintf("body=%d streams=%d", newP.Limits.MaxRequestBodyBytes, newP.Limits.MaxConcurrentStreams),
+			Before:  before,
+			After:   after,
+			Expands: exp,
+		})
+		if exp {
+			diff.ExpandsAccess = true
+		}
+	}
+	oldRedactEnabled := oldP.AutoRedact.AutoRedactEnabled()
+	newRedactEnabled := newP.AutoRedact.AutoRedactEnabled()
+	if oldRedactEnabled != newRedactEnabled || !slicesEqual(oldP.AutoRedact.ExtraPatterns, newP.AutoRedact.ExtraPatterns) {
+		removedPattern := false
+		for _, pat := range oldP.AutoRedact.ExtraPatterns {
+			if !slices.Contains(newP.AutoRedact.ExtraPatterns, pat) {
+				removedPattern = true
+				break
+			}
+		}
+		exp := (oldRedactEnabled && !newRedactEnabled) || removedPattern
+		diff.FieldChanges = append(diff.FieldChanges, FieldChange{
+			Field:   "auto_redact",
+			Before:  formatAutoRedact(oldRedactEnabled, oldP.AutoRedact.ExtraPatterns),
+			After:   formatAutoRedact(newRedactEnabled, newP.AutoRedact.ExtraPatterns),
 			Expands: exp,
 		})
 		if exp {
@@ -341,10 +362,14 @@ func DiffPolicies(oldP, newP *Policy) PolicyDiff {
 			exp := actionRank(r.Action) > actionRank(prev.Action) ||
 				!slicesEqual(prev.Hosts, r.Hosts) ||
 				!slicesEqual(prev.Methods, r.Methods) ||
-				prev.AllowPrivateIPs != r.AllowPrivateIPs && r.AllowPrivateIPs ||
-				prev.AllowLoopback != r.AllowLoopback && r.AllowLoopback ||
-				prev.TLSMode != r.TLSMode && r.TLSMode == TLSModePassthrough ||
-				!reflect.DeepEqual(prev.Paths, r.Paths)
+				!slicesEqual(prev.Schemes, r.Schemes) ||
+				!slicesEqual(prev.Ports, r.Ports) ||
+				(!prev.AllowRequestBody && r.AllowRequestBody) ||
+				(prev.ReviewResponse && !r.ReviewResponse) ||
+				(!prev.AllowPrivateIPs && r.AllowPrivateIPs) ||
+				(!prev.AllowLoopback && r.AllowLoopback) ||
+				(prev.TLSMode != r.TLSMode && r.TLSMode == TLSModePassthrough) ||
+				!pathMatchersEqual(prev.Paths, r.Paths)
 			diff.RuleDiffs = append(diff.RuleDiffs, RuleDiff{
 				Kind:    "changed",
 				ID:      r.ID,
@@ -487,6 +512,35 @@ func slicesEqual[T comparable](a, b []T) bool {
 	return true
 }
 
+func formatChangedLimits(oldL, newL Limits) (string, string) {
+	var before, after []string
+	add := func(name string, ov, nv int) {
+		if ov != nv {
+			before = append(before, fmt.Sprintf("%s=%d", name, ov))
+			after = append(after, fmt.Sprintf("%s=%d", name, nv))
+		}
+	}
+	add("body", oldL.MaxRequestBodyBytes, newL.MaxRequestBodyBytes)
+	add("review_resp", oldL.MaxReviewResponseBytes, newL.MaxReviewResponseBytes)
+	add("req_timeout", oldL.RequestTimeoutSec, newL.RequestTimeoutSec)
+	add("ask_timeout", oldL.AskTimeoutSec, newL.AskTimeoutSec)
+	add("detach_hold", oldL.DetachHoldSec, newL.DetachHoldSec)
+	add("streams", oldL.MaxConcurrentStreams, newL.MaxConcurrentStreams)
+	return strings.Join(before, " "), strings.Join(after, " ")
+}
+
+func formatAutoRedact(enabled bool, patterns []string) string {
+	return fmt.Sprintf("enabled=%t extra_patterns=[%s]", enabled, strings.Join(patterns, ","))
+}
+
+func pathMatchersEqual(a, b PathMatcher) bool {
+	return slicesEqual(a.Exact, b.Exact) &&
+		slicesEqual(a.Prefix, b.Prefix) &&
+		slicesEqual(a.Patterns, b.Patterns) &&
+		slicesEqual(a.ForbidPatterns, b.ForbidPatterns) &&
+		a.AllowAnyPath == b.AllowAnyPath
+}
+
 func rulesStructEqual(a, b Rule) bool {
 	if a.ID != b.ID || a.Action != b.Action || a.ReviewResponse != b.ReviewResponse ||
 		a.TLSMode != b.TLSMode || a.AllowRequestBody != b.AllowRequestBody ||
@@ -497,11 +551,7 @@ func rulesStructEqual(a, b Rule) bool {
 		!slicesEqual(a.Ports, b.Ports) || !slicesEqual(a.Methods, b.Methods) {
 		return false
 	}
-	return slicesEqual(a.Paths.Exact, b.Paths.Exact) &&
-		slicesEqual(a.Paths.Prefix, b.Paths.Prefix) &&
-		slicesEqual(a.Paths.Patterns, b.Paths.Patterns) &&
-		slicesEqual(a.Paths.ForbidPatterns, b.Paths.ForbidPatterns) &&
-		a.Paths.AllowAnyPath == b.Paths.AllowAnyPath
+	return pathMatchersEqual(a.Paths, b.Paths)
 }
 
 // ValidateDoubleSlashPath rejects paths containing double slashes, encoded slashes,
@@ -511,7 +561,8 @@ func ValidateDoubleSlashPath(rawPath string) error {
 		return errors.New("path contains double slash or backslash")
 	}
 	low := strings.ToLower(rawPath)
-	if strings.Contains(low, "%2f") || strings.Contains(low, "%5c") {
+	if strings.Contains(low, "%2f") || strings.Contains(low, "%5c") ||
+		strings.Contains(low, "%ef%bc%8f") || strings.Contains(low, "%ef%bc%bc") {
 		return errors.New("path contains encoded slash or backslash")
 	}
 	if strings.ContainsRune(rawPath, '\uFF0F') || strings.ContainsRune(rawPath, '\uFF3C') {

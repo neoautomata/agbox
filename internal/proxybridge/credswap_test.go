@@ -121,12 +121,15 @@ func TestBridgeLockAndRevokeActiveStreams(t *testing.T) {
 
 	c1, c2 := net.Pipe()
 	defer func() {
+		// Ignore pipe close errors during test teardown.
 		_ = c1.Close()
+		// Ignore pipe close errors during test teardown.
 		_ = c2.Close()
 	}()
 	closed := false
 	id := b.registerActiveStream("https", "api.github.com", 443, func() {
 		closed = true
+		// Ignore pipe close error during stream revocation.
 		_ = c1.Close()
 	})
 	defer b.unregisterActiveStream(id)
@@ -140,6 +143,16 @@ func TestBridgeLockAndRevokeActiveStreams(t *testing.T) {
 	if revoked != 1 || !closed {
 		t.Fatalf("RevokeDisallowedStreams: revoked=%d closed=%t, want 1/true", revoked, closed)
 	}
+
+	// Registering a stream while locked must invoke closeFn and return 0.
+	b.SetLocked(true)
+	lockedClosed := false
+	if lockedID := b.registerActiveStream("https", "api.github.com", 443, func() {
+		lockedClosed = true
+	}); lockedID != 0 || !lockedClosed {
+		t.Fatalf("registerActiveStream while locked: id=%d closed=%t, want 0/true", lockedID, lockedClosed)
+	}
+	b.SetLocked(false)
 
 	// Test LockEgress / UnlockEgress over proxy.sock.
 	if err := b.StartControlSocket(); err != nil {
@@ -212,7 +225,10 @@ func startLocalTestProxy(t *testing.T, b *Bridge) (*http.Client, func()) {
 	}()
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(b.EphemeralCA().CertPEM())
-	proxyURL, _ := url.Parse("http://" + ln.Addr().String())
+	proxyURL, err := url.Parse("http://" + ln.Addr().String())
+	if err != nil {
+		t.Fatalf("url.Parse proxy: %v", err)
+	}
 	client := &http.Client{
 		Transport: &http.Transport{
 			Proxy: http.ProxyURL(proxyURL),
@@ -223,6 +239,7 @@ func startLocalTestProxy(t *testing.T, b *Bridge) (*http.Client, func()) {
 	}
 	return client, func() {
 		client.CloseIdleConnections()
+		// Ignore listener close error during test teardown.
 		_ = ln.Close()
 	}
 }
@@ -237,20 +254,38 @@ func TestEndToEndHTTPSCredentialSwapScrubAndGzipRejection(t *testing.T) {
 	var gotHeader string
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotHeader = r.Header.Get("X-Api-Key")
-		if r.URL.Path == "/gzip" {
+		switch r.URL.Path {
+		case "/gzip":
 			w.Header().Set("Content-Encoding", "gzip")
 			gz := gzip.NewWriter(w)
+			// Ignore test upstream write error if client aborts early.
 			_, _ = gz.Write([]byte("compressed " + realSecret))
+			// Ignore test upstream gzip close error if client aborts early.
 			_ = gz.Close()
+			return
+		case "/hdr-leak":
+			// Go net/http canonicalizes this header name, so case-insensitive matching is required.
+			w.Header().Set("X-"+realSecret, "1")
+			// Ignore test upstream write error if client aborts early.
+			_, _ = io.WriteString(w, "ok")
+			return
+		case "/sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			// Ignore test upstream write error if client aborts early.
+			_, _ = io.WriteString(w, "data: "+realSecret+"\n\n")
 			return
 		}
 		// Deliberately echo the real secret back in both header and body.
 		w.Header().Set("X-Debug-Echo", "seen="+realSecret)
+		// Ignore test upstream write error if client aborts early.
 		_, _ = io.WriteString(w, "echoed="+realSecret)
 	}))
 	defer upstream.Close()
 
-	upURL, _ := url.Parse(upstream.URL)
+	upURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("url.Parse upstream: %v", err)
+	}
 	upPort := upURL.Port()
 
 	dir := t.TempDir()
@@ -260,7 +295,7 @@ func TestEndToEndHTTPSCredentialSwapScrubAndGzipRejection(t *testing.T) {
 		"default_action": "deny",
 		"allow_loopback": true,
 		"rules": [
-			{"id": "allow-api", "action": "allow", "hosts": ["api.anthropic.com", "evil.example"], "ports": [` + upPort + `], "paths": {"allow_any_path": true}}
+			{"id": "allow-local", "action": "allow", "hosts": ["127.0.0.1", "evil.example"], "ports": [` + upPort + `], "paths": {"allow_any_path": true}}
 		]
 	}`
 	if err := os.WriteFile(polPath, []byte(pol), 0o600); err != nil {
@@ -270,34 +305,10 @@ func TestEndToEndHTTPSCredentialSwapScrubAndGzipRejection(t *testing.T) {
 	upPool := x509.NewCertPool()
 	upPool.AddCert(upstream.Certificate())
 
+	// Use 127.0.0.1 as the target host because httptest.NewTLSServer mints a cert for 127.0.0.1.
 	b, err := NewBridge(Options{
 		MountPoint:      filepath.Join(dir, "mnt"),
 		SockPath:        filepath.Join(dir, "proxy.sock"),
-		PolicyPath:      polPath,
-		UpstreamRootCAs: upPool,
-		LookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
-			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
-		},
-		CredentialBindings: []CredentialBinding{
-			{
-				ID:          "anthropic",
-				EnvVar:      "ANTHROPIC_API_KEY",
-				Placeholder: ph,
-				Secret:      realSecret,
-				Hosts:       []string{"api.anthropic.com"},
-				Header:      "X-Api-Key",
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewBridge: %v", err)
-	}
-	defer b.Close()
-
-	// Use 127.0.0.1 as the target host because httptest.NewTLSServer mints a cert for 127.0.0.1.
-	b2, err := NewBridge(Options{
-		MountPoint:      filepath.Join(dir, "mnt2"),
-		SockPath:        filepath.Join(dir, "proxy2.sock"),
 		PolicyPath:      polPath,
 		UpstreamRootCAs: upPool,
 		LookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
@@ -315,34 +326,28 @@ func TestEndToEndHTTPSCredentialSwapScrubAndGzipRejection(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("NewBridge b2: %v", err)
+		t.Fatalf("NewBridge: %v", err)
 	}
-	defer b2.Close()
+	defer b.Close()
 
-	// Update policy to allow 127.0.0.1 and evil.example.
-	pol2 := `{
-		"version": 1,
-		"default_action": "deny",
-		"allow_loopback": true,
-		"rules": [
-			{"id": "allow-local", "action": "allow", "hosts": ["127.0.0.1", "evil.example"], "ports": [` + upPort + `], "paths": {"allow_any_path": true}}
-		]
-	}`
-	if err := os.WriteFile(polPath, []byte(pol2), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	client, closeProxy := startLocalTestProxy(t, b2)
+	client, closeProxy := startLocalTestProxy(t, b)
 	defer closeProxy()
 
 	// 1. Valid HTTPS request swaps placeholder -> real secret and scrubs echoed secret in response.
-	req, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+upPort+"/v1/test", nil)
+	req, err := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+upPort+"/v1/test", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest: %v", err)
+	}
 	req.Header.Set("X-Api-Key", ph)
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("HTTPS request failed: %v", err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("io.ReadAll: %v", err)
+	}
+	// Ignore response body close error after reading full response.
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body=%q)", resp.StatusCode, string(body))
@@ -358,36 +363,93 @@ func TestEndToEndHTTPSCredentialSwapScrubAndGzipRejection(t *testing.T) {
 	}
 
 	// 2. Compressed response on credentialed request is rejected with 502.
-	reqGz, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+upPort+"/gzip", nil)
+	reqGz, err := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+upPort+"/gzip", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest gzip: %v", err)
+	}
 	reqGz.Header.Set("X-Api-Key", ph)
 	respGz, err := client.Do(reqGz)
 	if err != nil {
 		t.Fatalf("HTTPS gzip request failed: %v", err)
 	}
+	// Ignore response body close error during test teardown.
 	_ = respGz.Body.Close()
 	if respGz.StatusCode != http.StatusBadGateway {
 		t.Fatalf("gzip credentialed status = %d, want 502", respGz.StatusCode)
 	}
 
-	// 3. Plain HTTP request carrying placeholder is rejected with 403.
-	reqHTTP, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+upPort+"/v1/test", nil)
+	// 3. Upstream response with real secret in canonicalized header name is rejected with 502.
+	reqHdrLeak, err := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+upPort+"/hdr-leak", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest hdr-leak: %v", err)
+	}
+	reqHdrLeak.Header.Set("X-Api-Key", ph)
+	respHdrLeak, err := client.Do(reqHdrLeak)
+	if err != nil {
+		t.Fatalf("HTTPS hdr-leak request failed: %v", err)
+	}
+	// Ignore response body close error during test teardown.
+	_ = respHdrLeak.Body.Close()
+	if respHdrLeak.StatusCode != http.StatusBadGateway {
+		t.Fatalf("hdr-leak status = %d, want 502", respHdrLeak.StatusCode)
+	}
+
+	// 4. Plain HTTP request carrying placeholder is rejected with 403.
+	reqHTTP, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+upPort+"/v1/test", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest http: %v", err)
+	}
 	reqHTTP.Header.Set("X-Api-Key", ph)
 	respHTTP, err := client.Do(reqHTTP)
 	if err != nil {
 		t.Fatalf("HTTP request failed: %v", err)
 	}
+	// Ignore response body close error during test teardown.
 	_ = respHTTP.Body.Close()
 	if respHTTP.StatusCode != http.StatusForbidden {
 		t.Fatalf("plain HTTP placeholder status = %d, want 403", respHTTP.StatusCode)
+	}
+
+	// 5. Phase 2 review rejects unbuffered SSE on credentialed requests with 502.
+	polReview := `{
+		"version": 1,
+		"default_action": "deny",
+		"response_review": "always",
+		"allow_loopback": true,
+		"rules": [
+			{"id": "allow-local", "action": "allow", "hosts": ["127.0.0.1"], "ports": [` + upPort + `], "paths": {"allow_any_path": true}}
+		]
+	}`
+	if err := os.WriteFile(polPath, []byte(polReview), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.RevokeDisallowedStreams()
+	reqSSE, err := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+upPort+"/sse", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest sse: %v", err)
+	}
+	reqSSE.Header.Set("X-Api-Key", ph)
+	respSSE, err := client.Do(reqSSE)
+	if err != nil {
+		t.Fatalf("HTTPS sse request failed: %v", err)
+	}
+	// Ignore response body close error during test teardown.
+	_ = respSSE.Body.Close()
+	if respSSE.StatusCode != http.StatusBadGateway {
+		t.Fatalf("SSE credentialed status = %d, want 502", respSSE.StatusCode)
 	}
 }
 
 func TestEndToEndProxyTripwireAndLockUnlock(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Ignore test upstream write error if client aborts early.
 		_, _ = io.WriteString(w, "ok")
 	}))
 	defer upstream.Close()
-	upURL, _ := url.Parse(upstream.URL)
+	upURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("url.Parse upstream: %v", err)
+	}
 	upPort := upURL.Port()
 
 	dir := t.TempDir()
@@ -429,6 +491,7 @@ func TestEndToEndProxyTripwireAndLockUnlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("clean GET: %v", err)
 	}
+	// Ignore response body close error during test teardown.
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("clean GET status = %d, want 200", resp.StatusCode)
@@ -439,6 +502,7 @@ func TestEndToEndProxyTripwireAndLockUnlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tripwire POST: %v", err)
 	}
+	// Ignore response body close error during test teardown.
 	_ = respHit.Body.Close()
 	if respHit.StatusCode != http.StatusForbidden {
 		t.Fatalf("tripwire POST status = %d, want 403", respHit.StatusCode)
@@ -452,6 +516,7 @@ func TestEndToEndProxyTripwireAndLockUnlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("locked GET: %v", err)
 	}
+	// Ignore response body close error during test teardown.
 	_ = respLocked.Body.Close()
 	if respLocked.StatusCode != http.StatusForbidden {
 		t.Fatalf("locked GET status = %d, want 403", respLocked.StatusCode)
@@ -465,6 +530,7 @@ func TestEndToEndProxyTripwireAndLockUnlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unlocked GET: %v", err)
 	}
+	// Ignore response body close error during test teardown.
 	_ = respUnlocked.Body.Close()
 	if respUnlocked.StatusCode != http.StatusOK {
 		t.Fatalf("unlocked GET status = %d, want 200", respUnlocked.StatusCode)
@@ -481,6 +547,7 @@ func TestEndToEndProxyTripwireAndLockUnlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("after-reload GET: %v", err)
 	}
+	// Ignore response body close error during test teardown.
 	_ = respDenied.Body.Close()
 	if respDenied.StatusCode != http.StatusForbidden {
 		t.Fatalf("after-reload status = %d, want 403", respDenied.StatusCode)

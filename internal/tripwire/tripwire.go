@@ -2,12 +2,10 @@
 // with a linear-time Aho-Corasick automaton to detect exfiltration attempts.
 //
 // Security properties:
-//   - Decoy files planted inside a sandbox use realistic credential paths and
-//     formats without canary or trap keywords.
-//   - Token files on the host are stored at mode 0600 inside a private directory
-//     and opened with O_NOFOLLOW.
-//   - Matcher runs in linear time over arbitrary byte slices with zero regex
-//     backtracking.
+//   - Decoy files use realistic paths and formats without trap keywords.
+//   - SaveTokensFile writes host token files at mode 0600 in a private directory.
+//   - LoadTokensFile opens host token files with O_NOFOLLOW and O_NONBLOCK.
+//   - Matcher scans byte slices in linear time without regex backtracking.
 package tripwire
 
 import (
@@ -16,6 +14,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,16 +74,20 @@ func FormatDecoyAWSCredentials(accessKeyID, secretAccessKey string) string {
 
 // BuildGuestDecoySetupScript returns a guest shell snippet that plants a subtle
 // decoy ~/.aws/credentials file if the file does not already exist.
+// It returns an empty string if either token fails validation.
 func BuildGuestDecoySetupScript(accessKeyID, secretAccessKey string) string {
+	if ValidateToken(accessKeyID) != nil || ValidateToken(secretAccessKey) != nil {
+		return ""
+	}
 	payload := FormatDecoyAWSCredentials(accessKeyID, secretAccessKey)
 	return fmt.Sprintf(`set -eu
-if [ ! -e /home/agent/.aws/credentials ] && [ ! -L /home/agent/.aws ]; then
+if [ ! -L /home/agent ] && [ ! -L /home/agent/.aws ] && [ ! -L /home/agent/.aws/credentials ] && [ ! -e /home/agent/.aws/credentials ]; then
   mkdir -p /home/agent/.aws
   chmod 0700 /home/agent/.aws
   cat <<'AGBOX_AWS_EOF' > /home/agent/.aws/credentials
 %sAGBOX_AWS_EOF
   chmod 0600 /home/agent/.aws/credentials
-  chown -R 1000:1000 /home/agent/.aws
+  chown 1000:1000 /home/agent/.aws /home/agent/.aws/credentials
 fi
 `, payload)
 }
@@ -212,7 +215,7 @@ func TokensPath(dataDir string) string {
 // LoadTokensFile reads valid tokens from a host tokens file opened with O_NOFOLLOW.
 // Missing files return nil, nil.
 func LoadTokensFile(path string) ([]string, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	f, err := os.OpenFile(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -220,6 +223,7 @@ func LoadTokensFile(path string) ([]string, error) {
 		return nil, fmt.Errorf("open tripwire tokens %s: %w", path, err)
 	}
 	defer func() {
+		// Close errors on a read-only descriptor do not affect read data.
 		_ = f.Close()
 	}()
 	info, err := f.Stat()
@@ -229,12 +233,25 @@ func LoadTokensFile(path string) ([]string, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("tripwire tokens %s is not a regular file", path)
 	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("tripwire tokens %s permissions %04o are too wide (want 0600)", path, info.Mode().Perm())
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, fmt.Errorf("stat tripwire tokens %s: missing syscall stat", path)
+	}
+	if st.Uid != uint32(os.Geteuid()) {
+		return nil, fmt.Errorf("tripwire tokens %s owner UID %d does not match current user", path, st.Uid)
+	}
 	if info.Size() > maxTokensFileBytes {
 		return nil, fmt.Errorf("tripwire tokens %s exceeds %d bytes", path, maxTokensFileBytes)
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := io.ReadAll(io.LimitReader(f, maxTokensFileBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read tripwire tokens %s: %w", path, err)
+	}
+	if len(raw) > maxTokensFileBytes {
+		return nil, fmt.Errorf("tripwire tokens %s exceeds %d bytes", path, maxTokensFileBytes)
 	}
 	var out []string
 	for _, line := range strings.Split(string(raw), "\n") {
@@ -272,14 +289,22 @@ func SaveTokensFile(path string, tokens []string) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
+			// Best-effort removal of temporary file on error path.
 			_ = os.Remove(tmpPath)
 		}
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
+		// Defer removes the temporary file. Return the primary chmod error.
 		_ = tmp.Close()
 		return err
 	}
 	if _, err := tmp.WriteString(sb.String()); err != nil {
+		// Defer removes the temporary file. Return the primary write error.
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		// Defer removes the temporary file. Return the primary sync error.
 		_ = tmp.Close()
 		return err
 	}
@@ -290,7 +315,16 @@ func SaveTokensFile(path string, tokens []string) error {
 		return err
 	}
 	cleanup = false
-	return nil
+	dirFile, err := os.OpenFile(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	syncErr := dirFile.Sync()
+	closeErr := dirFile.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // EnsureHostDecoyTokens loads existing tokens or creates a fresh decoy AWS pair in dataDir.

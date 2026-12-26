@@ -3,7 +3,10 @@ package scanner
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestRunSelfTestAllPass(t *testing.T) {
@@ -78,5 +81,73 @@ func TestScanDirectoryAllDetectorsAndExclusions(t *testing.T) {
 	// Non-directory target must return an error.
 	if _, err := ScanDirectory(filepath.Join(dir, "Makefile")); err == nil {
 		t.Fatal("expected error when scanning a regular file")
+	}
+}
+
+func TestScanDirectorySkipsFIFOWithoutBlocking(t *testing.T) {
+	dir := t.TempDir()
+	fifoPath := filepath.Join(dir, "README.md")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := ScanDirectory(dir)
+	if err != nil {
+		t.Fatalf("ScanDirectory(FIFO) error: %v", err)
+	}
+	if rep.FilesScanned != 0 || len(rep.Findings) != 0 {
+		t.Fatalf("expected FIFO skipped, got scanned=%d findings=%d", rep.FilesScanned, len(rep.Findings))
+	}
+	if _, ok := readBoundedRegularFile(fifoPath, maxScanFileBytes); ok {
+		t.Fatal("expected readBoundedRegularFile to reject FIFO")
+	}
+}
+
+func TestFormatScanReport(t *testing.T) {
+	empty := FormatScanReport(ScanReport{
+		Root:         "/tmp/project",
+		FilesScanned: 3,
+	})
+	if !strings.Contains(empty, "Scan: /tmp/project (3 file(s), 0 high, 0 medium, 0 low)") {
+		t.Fatalf("unexpected empty header:\n%s", empty)
+	}
+	if !strings.Contains(empty, "No findings.") {
+		t.Fatalf("expected No findings in empty report:\n%s", empty)
+	}
+
+	nonEmpty := FormatScanReport(ScanReport{
+		Root:         "/tmp/project",
+		FilesScanned: 5,
+		HighCount:    1,
+		LowCount:     1,
+		Findings: []Finding{
+			{Severity: SeverityHigh, Path: "package.json", Rule: "npm-install-hook-exec", Detail: "runs remote script"},
+			{Severity: SeverityLow, Path: ".env", Rule: "sensitive-project-file", Detail: "sensitive file"},
+		},
+	})
+	if !strings.Contains(nonEmpty, "[HIGH] package.json (npm-install-hook-exec): runs remote script") {
+		t.Fatalf("missing high finding:\n%s", nonEmpty)
+	}
+	if !strings.Contains(nonEmpty, "[LOW] .env (sensitive-project-file): sensitive file") {
+		t.Fatalf("missing low finding:\n%s", nonEmpty)
+	}
+}
+
+func TestFormatSelfTestReport(t *testing.T) {
+	out := FormatSelfTestReport(SelfTestReport{
+		Passed: 1,
+		Failed: 1,
+		Checks: []SelfTestCheck{
+			{Name: "check-ok", Passed: true, Detail: "passed detail"},
+			{Name: "check-bad", Passed: false, Detail: "failed detail"},
+		},
+	})
+	if !strings.Contains(out, "[PASS] check-ok") || !strings.Contains(out, "passed detail") {
+		t.Fatalf("missing PASS line:\n%s", out)
+	}
+	if !strings.Contains(out, "[FAIL] check-bad") || !strings.Contains(out, "failed detail") {
+		t.Fatalf("missing FAIL line:\n%s", out)
+	}
+	if !strings.Contains(out, "Summary: 1 passed, 1 failed") {
+		t.Fatalf("missing summary line:\n%s", out)
 	}
 }

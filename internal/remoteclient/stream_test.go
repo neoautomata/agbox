@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -27,8 +28,7 @@ func setupFakeStreamBridgeDirs(t *testing.T) string {
 	return root
 }
 
-func waitForReqFile(t *testing.T, reqDir string) (string, remoteproto.GuestRequest) {
-	t.Helper()
+func waitForReqFile(reqDir string) (string, remoteproto.GuestRequest, error) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		entries, err := os.ReadDir(reqDir)
@@ -38,14 +38,13 @@ func waitForReqFile(t *testing.T, reqDir string) (string, remoteproto.GuestReque
 			if rErr == nil && len(raw) > 0 {
 				var greq remoteproto.GuestRequest
 				if jErr := json.Unmarshal(raw, &greq); jErr == nil {
-					return name, greq
+					return name, greq, nil
 				}
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("timed out waiting for request file in req/")
-	return "", remoteproto.GuestRequest{}
+	return "", remoteproto.GuestRequest{}, fmt.Errorf("timed out waiting for request file in req/")
 }
 
 func TestParseArgsStreamConflicts(t *testing.T) {
@@ -67,7 +66,11 @@ func TestRunStreamLoopHappyPathAndBidirectionalStdin(t *testing.T) {
 	brokerErrCh := make(chan error, 1)
 
 	go func() {
-		slotID, greq := waitForReqFile(t, reqDir)
+		slotID, greq, err := waitForReqFile(reqDir)
+		if err != nil {
+			brokerErrCh <- err
+			return
+		}
 		if !greq.Stream || greq.Executable != "cat" {
 			brokerErrCh <- os.ErrInvalid
 			return
@@ -209,16 +212,27 @@ func TestRunStreamLoopContextCancel(t *testing.T) {
 
 	// Hold the write end of the .out FIFO open so ReadStreamFrame blocks until ctx cancels.
 	fifoOpened := make(chan struct{})
+	brokerErrCh := make(chan error, 1)
 	go func() {
-		slotID, _ := waitForReqFile(t, reqDir)
+		slotID, _, err := waitForReqFile(reqDir)
+		if err != nil {
+			brokerErrCh <- err
+			close(fifoOpened)
+			return
+		}
 		outFIFO := filepath.Join(streamDir, slotID+".out")
 		if err := syscall.Mkfifo(outFIFO, 0o600); err != nil {
+			brokerErrCh <- err
+			close(fifoOpened)
 			return
 		}
 		f, err := os.OpenFile(outFIFO, os.O_WRONLY, 0)
 		if err != nil {
+			brokerErrCh <- err
+			close(fifoOpened)
 			return
 		}
+		brokerErrCh <- nil
 		close(fifoOpened)
 		<-ctx.Done()
 		// Ignore close error during test cancellation cleanup.
@@ -238,6 +252,9 @@ func TestRunStreamLoopContextCancel(t *testing.T) {
 		Stdout:    &stdout,
 		Stderr:    &stderr,
 	})
+	if err := <-brokerErrCh; err != nil {
+		t.Fatalf("fake broker failed: %v", err)
+	}
 	if rc != 143 {
 		t.Fatalf("expected exit 143 on SIGTERM cancel, got %d (stderr=%q)", rc, stderr.String())
 	}

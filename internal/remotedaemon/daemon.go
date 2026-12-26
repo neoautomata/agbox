@@ -1093,13 +1093,17 @@ func (d *Daemon) confirmPairing(ctx context.Context, peerAddr, sas string) (bool
 		return d.cfg.PromptConfirm(ctx, peerAddr, sas)
 	}
 	var prompt strings.Builder
-	fmt.Fprintf(&prompt, "\n[agbox-remote-serve] Incoming pairing from %s\n", remoteproto.SanitizeLine(peerAddr))
-	fmt.Fprintf(&prompt, "[agbox-remote-serve] Target: %s@%s (uid=%d)\n", remoteproto.SanitizeLine(d.userStr), remoteproto.SanitizeLine(d.hostStr), d.uid)
+	// Ignore strings.Builder write error because Write never fails.
+	_, _ = fmt.Fprintf(&prompt, "\n[agbox-remote-serve] Incoming pairing from %s\n", remoteproto.SanitizeLine(peerAddr))
+	// Ignore strings.Builder write error because Write never fails.
+	_, _ = fmt.Fprintf(&prompt, "[agbox-remote-serve] Target: %s@%s (uid=%d)\n", remoteproto.SanitizeLine(d.userStr), remoteproto.SanitizeLine(d.hostStr), d.uid)
 	if d.uid == 0 {
 		prompt.WriteString("[WARNING: REMOTE DAEMON IS RUNNING AS ROOT]\n")
 	}
-	fmt.Fprintf(&prompt, "[agbox-remote-serve] Default cwd: %s\n", remoteproto.SanitizeLine(d.execCfg.DefaultCWD))
-	fmt.Fprintf(&prompt, "[agbox-remote-serve] Pairing code: %s\n", sas)
+	// Ignore strings.Builder write error because Write never fails.
+	_, _ = fmt.Fprintf(&prompt, "[agbox-remote-serve] Default cwd: %s\n", remoteproto.SanitizeLine(d.execCfg.DefaultCWD))
+	// Ignore strings.Builder write error because Write never fails.
+	_, _ = fmt.Fprintf(&prompt, "[agbox-remote-serve] Pairing code: %s\n", sas)
 	prompt.WriteString("[agbox-remote-serve] Confirm match [y/N]: ")
 	d.logOut("%s", prompt.String())
 

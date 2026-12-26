@@ -927,8 +927,3 @@ func writePolicyFileAtomic(path string, content []byte) error {
 	cleanup = false
 	return syncDir(dir)
 }
-
-func (a *appRuntime) setupGuestRemote(ctx context.Context, sandbox string) error {
-	_, err := a.runGuestRootScript(ctx, sandbox, "install agbox-remote symlink in "+sandbox, "sh", remotebridge.BuildGuestSetupScript())
-	return err
-}

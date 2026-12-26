@@ -115,7 +115,7 @@ func (cs *CredentialSwapper) HasHost(canonHost string) bool {
 }
 
 // ApplyRequest validates placeholder placement and swaps matching HTTPS headers in-place.
-// It returns swapped=true when at least one credential was injected into hdr.
+// It returns swapped=true when it injects at least one credential into hdr.
 func (cs *CredentialSwapper) ApplyRequest(scheme, canonHost, rawPath, rawQuery string, hdr http.Header, body []byte) (bool, error) {
 	if cs == nil {
 		return false, nil
@@ -132,7 +132,7 @@ func (cs *CredentialSwapper) ApplyRequest(scheme, canonHost, rawPath, rawQuery s
 		ph := sw.binding.Placeholder
 		// Never allow a placeholder in the URL path, query string, or request body.
 		if strings.Contains(rawPath, ph) || strings.Contains(rawQuery, ph) || bytes.Contains(body, []byte(ph)) {
-			return false, fmt.Errorf("credential placeholder %q is not allowed in URL or request body", sw.binding.ID)
+			return false, fmt.Errorf("credential placeholder %q cannot appear in URL or request body", sw.binding.ID)
 		}
 		targetHdr := http.CanonicalHeaderKey(sw.binding.Header)
 		for k, vals := range hdr {
@@ -165,8 +165,8 @@ func (cs *CredentialSwapper) ApplyRequest(scheme, canonHost, rawPath, rawQuery s
 	return swapped, nil
 }
 
-// ScrubResponse replaces any echoed real secret in response header values and body
-// with its guest placeholder, and rejects responses that embed a secret in a header name.
+// ScrubResponse replaces any echoed real secret in response header values and body with its guest placeholder.
+// It rejects responses that embed a secret in a header name.
 func (cs *CredentialSwapper) ScrubResponse(hdr http.Header, body []byte) ([]byte, bool, error) {
 	if cs == nil {
 		return body, false, nil
@@ -185,8 +185,9 @@ func (cs *CredentialSwapper) ScrubResponse(hdr http.Header, body []byte) ([]byte
 			continue
 		}
 		ph := sw.binding.Placeholder
+		lowSec := strings.ToLower(sec)
 		for k, vals := range hdr {
-			if strings.Contains(k, sec) {
+			if strings.Contains(strings.ToLower(k), lowSec) {
 				return nil, false, fmt.Errorf("upstream response embedded secret %q in header name", sw.binding.ID)
 			}
 			for vi, v := range vals {

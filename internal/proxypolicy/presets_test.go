@@ -148,7 +148,19 @@ func TestDiffPoliciesAndFormat(t *testing.T) {
 }
 
 func TestValidateDoubleSlashPath(t *testing.T) {
-	for _, bad := range []string{"//v1/messages", "/v1%2fsecret", "/v1%5csecret", "/v1\\secret", "/v1\uff0fsecret"} {
+	badPaths := []string{
+		"//v1/messages",
+		"/v1%2fsecret",
+		"/v1%5csecret",
+		"/v1\\secret",
+		"/v1\uff0fsecret",
+		"/v1\uff3csecret",
+		"/v1%ef%bc%8fsecret",
+		"/v1%EF%BC%8Fsecret",
+		"/v1%ef%bc%bcsecret",
+		"/v1%EF%BC%BCsecret",
+	}
+	for _, bad := range badPaths {
 		if err := ValidateDoubleSlashPath(bad); err == nil {
 			t.Errorf("expected error for %q", bad)
 		}
@@ -251,4 +263,142 @@ func TestDiffPoliciesFullSurface(t *testing.T) {
 	if !dRem.HasChanges || dRem.ExpandsAccess {
 		t.Fatalf("removing swap should not expand access: %+v", dRem)
 	}
+}
+
+func TestDiffPoliciesModifiedRulesAutoRedactAndLimits(t *testing.T) {
+	mustParse := func(t *testing.T, raw string) *Policy {
+		t.Helper()
+		p, _, err := Parse([]byte(raw))
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		return p
+	}
+
+	t.Run("modified rule actionRank and fields", func(t *testing.T) {
+		base := mustParse(t, `{
+			"version": 1,
+			"default_action": "deny",
+			"rules": [{
+				"id": "r1",
+				"action": "ask",
+				"review_response": true,
+				"schemes": ["https"],
+				"hosts": ["api.github.com"],
+				"ports": [443],
+				"allow_request_body": false,
+				"paths": {"prefix": ["/repos"]}
+			}]
+		}`)
+
+		cases := []struct {
+			name        string
+			raw         string
+			wantExpands bool
+		}{
+			{
+				name:        "action ask to allow expands",
+				raw:         `{"version":1,"default_action":"deny","rules":[{"id":"r1","action":"allow","review_response":true,"schemes":["https"],"hosts":["api.github.com"],"ports":[443],"allow_request_body":false,"paths":{"prefix":["/repos"]}}]}`,
+				wantExpands: true,
+			},
+			{
+				name:        "action ask to deny tightens",
+				raw:         `{"version":1,"default_action":"deny","rules":[{"id":"r1","action":"deny","review_response":true,"schemes":["https"],"hosts":["api.github.com"],"ports":[443],"allow_request_body":false,"paths":{"prefix":["/repos"]}}]}`,
+				wantExpands: false,
+			},
+			{
+				name:        "allow_request_body false to true expands",
+				raw:         `{"version":1,"default_action":"deny","rules":[{"id":"r1","action":"ask","review_response":true,"schemes":["https"],"hosts":["api.github.com"],"ports":[443],"allow_request_body":true,"paths":{"prefix":["/repos"]}}]}`,
+				wantExpands: true,
+			},
+			{
+				name:        "review_response true to false expands",
+				raw:         `{"version":1,"default_action":"deny","rules":[{"id":"r1","action":"ask","review_response":false,"schemes":["https"],"hosts":["api.github.com"],"ports":[443],"allow_request_body":false,"paths":{"prefix":["/repos"]}}]}`,
+				wantExpands: true,
+			},
+			{
+				name:        "schemes changed expands",
+				raw:         `{"version":1,"default_action":"deny","rules":[{"id":"r1","action":"ask","review_response":true,"schemes":["http","https"],"hosts":["api.github.com"],"ports":[443],"allow_request_body":false,"paths":{"prefix":["/repos"]}}]}`,
+				wantExpands: true,
+			},
+			{
+				name:        "ports changed expands",
+				raw:         `{"version":1,"default_action":"deny","rules":[{"id":"r1","action":"ask","review_response":true,"schemes":["https"],"hosts":["api.github.com"],"ports":[443,8443],"allow_request_body":false,"paths":{"prefix":["/repos"]}}]}`,
+				wantExpands: true,
+			},
+			{
+				name:        "paths changed expands",
+				raw:         `{"version":1,"default_action":"deny","rules":[{"id":"r1","action":"ask","review_response":true,"schemes":["https"],"hosts":["api.github.com"],"ports":[443],"allow_request_body":false,"paths":{"allow_any_path":true}}]}`,
+				wantExpands: true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				next := mustParse(t, tc.raw)
+				d := DiffPolicies(base, next)
+				if !d.HasChanges {
+					t.Fatalf("expected HasChanges=true")
+				}
+				if d.ExpandsAccess != tc.wantExpands {
+					t.Fatalf("ExpandsAccess = %t, want %t (diff=%+v)", d.ExpandsAccess, tc.wantExpands, d)
+				}
+				if len(d.RuleDiffs) != 1 || d.RuleDiffs[0].Kind != "changed" || d.RuleDiffs[0].Expands != tc.wantExpands {
+					t.Fatalf("unexpected RuleDiffs: %+v", d.RuleDiffs)
+				}
+			})
+		}
+
+		// Verify deny -> ask also expands via actionRank.
+		denyBase := mustParse(t, `{"version":1,"default_action":"deny","rules":[{"id":"r1","action":"deny","hosts":["api.github.com"],"paths":{"allow_any_path":true}}]}`)
+		askNext := mustParse(t, `{"version":1,"default_action":"deny","rules":[{"id":"r1","action":"ask","hosts":["api.github.com"],"paths":{"allow_any_path":true}}]}`)
+		dRank := DiffPolicies(denyBase, askNext)
+		if !dRank.HasChanges || !dRank.ExpandsAccess {
+			t.Fatalf("deny -> ask should expand: %+v", dRank)
+		}
+	})
+
+	t.Run("auto_redact diff", func(t *testing.T) {
+		base := mustParse(t, `{"version":1,"default_action":"deny","auto_redact":{"enabled":true,"extra_patterns":["secret-[0-9]+"]}}`)
+
+		disabled := mustParse(t, `{"version":1,"default_action":"deny","auto_redact":{"enabled":false,"extra_patterns":["secret-[0-9]+"]}}`)
+		dDis := DiffPolicies(base, disabled)
+		if !dDis.HasChanges || !dDis.ExpandsAccess {
+			t.Fatalf("disabling auto_redact should expand: %+v", dDis)
+		}
+
+		removedPat := mustParse(t, `{"version":1,"default_action":"deny","auto_redact":{"enabled":true,"extra_patterns":[]}}`)
+		dRem := DiffPolicies(base, removedPat)
+		if !dRem.HasChanges || !dRem.ExpandsAccess {
+			t.Fatalf("removing extra_patterns should expand: %+v", dRem)
+		}
+
+		addedPat := mustParse(t, `{"version":1,"default_action":"deny","auto_redact":{"enabled":true,"extra_patterns":["secret-[0-9]+","tok-[a-z]+"]}}`)
+		dAdd := DiffPolicies(base, addedPat)
+		if !dAdd.HasChanges || dAdd.ExpandsAccess {
+			t.Fatalf("adding extra_patterns should not expand: %+v", dAdd)
+		}
+	})
+
+	t.Run("timeout limits diff", func(t *testing.T) {
+		base := mustParse(t, `{"version":1,"default_action":"deny","limits":{"request_timeout_sec":300,"ask_timeout_sec":120,"detach_hold_sec":30}}`)
+		next := mustParse(t, `{"version":1,"default_action":"deny","limits":{"request_timeout_sec":60,"ask_timeout_sec":45,"detach_hold_sec":15}}`)
+		d := DiffPolicies(base, next)
+		if !d.HasChanges {
+			t.Fatalf("expected HasChanges=true")
+		}
+		if len(d.FieldChanges) != 1 || d.FieldChanges[0].Field != "limits" {
+			t.Fatalf("unexpected FieldChanges: %+v", d.FieldChanges)
+		}
+		fc := d.FieldChanges[0]
+		for _, want := range []string{"req_timeout=300", "ask_timeout=120", "detach_hold=30"} {
+			if !strings.Contains(fc.Before, want) {
+				t.Errorf("Before %q missing %q", fc.Before, want)
+			}
+		}
+		for _, want := range []string{"req_timeout=60", "ask_timeout=45", "detach_hold=15"} {
+			if !strings.Contains(fc.After, want) {
+				t.Errorf("After %q missing %q", fc.After, want)
+			}
+		}
+	})
 }

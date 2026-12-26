@@ -351,12 +351,15 @@ func joinRelPath(parentRel, name string) string {
 
 // validateSymlinkTargetForPolicy checks a symlink target within a share under policy.
 // It rejects empty targets, absolute paths, escaping '..' segments, and policy-blocked paths.
-func validateSymlinkTargetForPolicy(parentRelPath, linkName, target string, hidden map[string]struct{}, policy config.VCSPolicy) syscall.Errno {
+func validateSymlinkTargetForPolicy(parentRelPath, linkName, target string, hidden map[string]struct{}, policy config.VCSPolicy, exposeSecrets bool) syscall.Errno {
 	if isInvalidComponent(linkName) {
 		return syscall.EINVAL
 	}
 	if policy == "" {
 		policy = config.VCSMask
+	}
+	if !exposeSecrets && pathsec.IsSensitiveProjectFile(linkName) {
+		return syscall.EPERM
 	}
 	if policy == config.VCSMask && isHiddenEntry(linkName, hidden) {
 		return syscall.EPERM
@@ -380,6 +383,9 @@ func validateSymlinkTargetForPolicy(parentRelPath, linkName, target string, hidd
 			if part == ".." {
 				return syscall.EPERM
 			}
+			if !exposeSecrets && pathsec.IsSensitiveProjectFile(part) {
+				return syscall.EPERM
+			}
 			if policy == config.VCSMask && isHiddenEntry(part, hidden) {
 				return syscall.EPERM
 			}
@@ -395,6 +401,9 @@ func validateSymlinkTargetForPolicy(parentRelPath, linkName, target string, hidd
 	for _, seg := range strings.Split(target, "/") {
 		if seg == "" || seg == "." {
 			continue
+		}
+		if !exposeSecrets && pathsec.IsSensitiveProjectFile(seg) {
+			return syscall.EPERM
 		}
 		if policy == config.VCSMask && isHiddenEntry(seg, hidden) {
 			return syscall.EPERM
@@ -1341,6 +1350,7 @@ func (n *filteredNode) validatedRelPath() (string, syscall.Errno) {
 		return "", syscall.ENOENT
 	}
 	hideVCS := n.vcsPolicy() == config.VCSMask
+	exposeSecrets := n.isExposeSecrets()
 	for s := rel; len(s) > 0; {
 		var part string
 		if idx := strings.IndexByte(s, '/'); idx >= 0 {
@@ -1360,6 +1370,9 @@ func (n *filteredNode) validatedRelPath() (string, syscall.Errno) {
 			return "", syscall.ENOENT
 		}
 		if hideVCS && isHiddenEntry(part, n.hidden) {
+			return "", syscall.ENOENT
+		}
+		if !exposeSecrets && pathsec.IsSensitiveProjectFile(part) {
 			return "", syscall.ENOENT
 		}
 	}
@@ -1423,7 +1436,7 @@ func (n *filteredNode) stableAttr(st *syscall.Stat_t, btime *syscall.Timespec) f
 		slotID = n.slot.slotID
 	}
 	return fs.StableAttr{
-		Mode: uint32(st.Mode),
+		Mode: uint32(st.Mode) & syscall.S_IFMT,
 		Gen:  gen,
 		Ino:  computeStableIno(slotID, n.root.dev, uint64(st.Dev), st.Ino),
 	}
@@ -2184,7 +2197,7 @@ func (n *filteredNode) Symlink(ctx context.Context, target, name string, out *fu
 	if errno != 0 {
 		return nil, errno
 	}
-	if errno := validateSymlinkTargetForPolicy(parentRel, name, target, n.hidden, n.vcsPolicy()); errno != 0 {
+	if errno := validateSymlinkTargetForPolicy(parentRel, name, target, n.hidden, n.vcsPolicy(), n.isExposeSecrets()); errno != 0 {
 		return nil, errno
 	}
 	dirFD, err := n.root.openat2(parentRel, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
@@ -2295,7 +2308,7 @@ func (n *filteredNode) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 	if rlErrno != 0 {
 		return nil, rlErrno
 	}
-	if vErr := validateSymlinkTargetForPolicy(parentRel, baseName, string(raw), n.hidden, n.vcsPolicy()); vErr != 0 {
+	if vErr := validateSymlinkTargetForPolicy(parentRel, baseName, string(raw), n.hidden, n.vcsPolicy(), n.isExposeSecrets()); vErr != 0 {
 		return nil, syscall.EPERM
 	}
 	return raw, 0
@@ -2335,7 +2348,7 @@ func (n *filteredNode) Unlink(ctx context.Context, name string) syscall.Errno {
 	return fs.ToErrno(unix.Unlinkat(dirFD, name, 0))
 }
 
-func validateMovedEntryOrSubtree(parentFD int, entryName, fromParentRel, fromName, toParentRel, toName string, st *syscall.Stat_t, hidden map[string]struct{}, policy config.VCSPolicy) ([]movedHandleTarget, syscall.Errno) {
+func validateMovedEntryOrSubtree(parentFD int, entryName, fromParentRel, fromName, toParentRel, toName string, st *syscall.Stat_t, hidden map[string]struct{}, policy config.VCSPolicy, exposeSecrets bool) ([]movedHandleTarget, syscall.Errno) {
 	fromRel := joinRelPath(fromParentRel, fromName)
 	toRel := joinRelPath(toParentRel, toName)
 	modeType := st.Mode & syscall.S_IFMT
@@ -2345,7 +2358,7 @@ func validateMovedEntryOrSubtree(parentFD int, entryName, fromParentRel, fromNam
 		if rlErr != 0 {
 			return nil, syscall.EPERM
 		}
-		if vErr := validateSymlinkTargetForPolicy(toParentRel, toName, string(raw), hidden, policy); vErr != 0 {
+		if vErr := validateSymlinkTargetForPolicy(toParentRel, toName, string(raw), hidden, policy, exposeSecrets); vErr != 0 {
 			return nil, syscall.EPERM
 		}
 		return nil, 0
@@ -2372,13 +2385,13 @@ func validateMovedEntryOrSubtree(parentFD int, entryName, fromParentRel, fromNam
 	defer closeFD(subFD)
 
 	visited := 0
-	if wErr := walkMovedDir(subFD, fromRel, toRel, 1, &visited, hidden, policy, &targets); wErr != 0 {
+	if wErr := walkMovedDir(subFD, fromRel, toRel, 1, &visited, hidden, policy, exposeSecrets, &targets); wErr != 0 {
 		return nil, wErr
 	}
 	return targets, 0
 }
 
-func walkMovedDir(dirFD int, curFromRel, curToRel string, depth int, visited *int, hidden map[string]struct{}, policy config.VCSPolicy, targets *[]movedHandleTarget) syscall.Errno {
+func walkMovedDir(dirFD int, curFromRel, curToRel string, depth int, visited *int, hidden map[string]struct{}, policy config.VCSPolicy, exposeSecrets bool, targets *[]movedHandleTarget) syscall.Errno {
 	if depth > maxRenameWalkDepth {
 		return syscall.EPERM
 	}
@@ -2404,6 +2417,9 @@ func walkMovedDir(dirFD int, curFromRel, curToRel string, depth int, visited *in
 		if policy == config.VCSMask && isHiddenEntry(childName, hidden) {
 			continue
 		}
+		if !exposeSecrets && pathsec.IsSensitiveProjectFile(childName) {
+			continue
+		}
 
 		childFromRel := joinRelPath(curFromRel, childName)
 		childToRel := joinRelPath(curToRel, childName)
@@ -2427,7 +2443,7 @@ func walkMovedDir(dirFD int, curFromRel, curToRel string, depth int, visited *in
 			if rlErr != 0 {
 				return syscall.EPERM
 			}
-			if vErr := validateSymlinkTargetForPolicy(curToRel, childName, string(raw), hidden, policy); vErr != 0 {
+			if vErr := validateSymlinkTargetForPolicy(curToRel, childName, string(raw), hidden, policy, exposeSecrets); vErr != 0 {
 				return syscall.EPERM
 			}
 			continue
@@ -2446,7 +2462,7 @@ func walkMovedDir(dirFD int, curFromRel, curToRel string, depth int, visited *in
 			if oErr != nil {
 				return fs.ToErrno(oErr)
 			}
-			wErrno := walkMovedDir(childDirFD, childFromRel, childToRel, depth+1, visited, hidden, policy, targets)
+			wErrno := walkMovedDir(childDirFD, childFromRel, childToRel, depth+1, visited, hidden, policy, exposeSecrets, targets)
 			closeFD(childDirFD)
 			if wErrno != 0 {
 				return wErrno
@@ -2517,12 +2533,13 @@ func (n *filteredNode) Rename(ctx context.Context, name string, newParent fs.Ino
 	}
 
 	policy := n.vcsPolicy()
+	exposeSecrets := n.isExposeSecrets()
 	var srcSt syscall.Stat_t
 	var srcBtime syscall.Timespec
 	if err := statAtNoFollow(fd1, name, &srcSt, &srcBtime); err != nil {
 		return fs.ToErrno(err)
 	}
-	srcTargets, vErr := validateMovedEntryOrSubtree(fd1, name, srcParentRel, name, dstParentRel, newName, &srcSt, n.hidden, policy)
+	srcTargets, vErr := validateMovedEntryOrSubtree(fd1, name, srcParentRel, name, dstParentRel, newName, &srcSt, n.hidden, policy, exposeSecrets)
 	if vErr != 0 {
 		return vErr
 	}
@@ -2539,7 +2556,7 @@ func (n *filteredNode) Rename(ctx context.Context, name string, newParent fs.Ino
 	var dstTargets []movedHandleTarget
 	if flags&unix.RENAME_EXCHANGE != 0 {
 		var exErr syscall.Errno
-		dstTargets, exErr = validateMovedEntryOrSubtree(fd2, newName, dstParentRel, newName, srcParentRel, name, &dstSt, dst.hidden, policy)
+		dstTargets, exErr = validateMovedEntryOrSubtree(fd2, newName, dstParentRel, newName, srcParentRel, name, &dstSt, dst.hidden, policy, exposeSecrets)
 		if exErr != 0 {
 			return exErr
 		}

@@ -339,14 +339,15 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 				})
 				for idx, sh := range validated {
 					shareRecords = append(shareRecords, config.ShareRecord{
-						Index:      idx,
-						HostPath:   sh.HostPath,
-						GuestName:  sh.GuestName,
-						IsDir:      sh.IsDir,
-						Masked:     sh.IsDir && sh.VCSPolicy == config.VCSMask,
-						AccessMode: shareAccessMode(sh.ReadOnly),
-						ReadOnly:   sh.ReadOnly,
-						VCSPolicy:  sh.VCSPolicy,
+						Index:         idx,
+						HostPath:      sh.HostPath,
+						GuestName:     sh.GuestName,
+						IsDir:         sh.IsDir,
+						Masked:        sh.IsDir && sh.VCSPolicy == config.VCSMask,
+						AccessMode:    shareAccessMode(sh.ReadOnly),
+						ReadOnly:      sh.ReadOnly,
+						VCSPolicy:     sh.VCSPolicy,
+						ExposeSecrets: sh.ExposeSecrets,
 					})
 				}
 			}
@@ -379,14 +380,15 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 				HostPerms: hostPerms,
 			})
 			shareRecords = append(shareRecords, config.ShareRecord{
-				Index:      idx,
-				HostPath:   sh.HostPath,
-				GuestName:  sh.GuestName,
-				IsDir:      sh.IsDir,
-				Masked:     false,
-				AccessMode: shareAccessMode(sh.ReadOnly),
-				ReadOnly:   sh.ReadOnly,
-				VCSPolicy:  directShareVCSPolicy(sh.IsDir, sh.ReadOnly),
+				Index:         idx,
+				HostPath:      sh.HostPath,
+				GuestName:     sh.GuestName,
+				IsDir:         sh.IsDir,
+				Masked:        false,
+				AccessMode:    shareAccessMode(sh.ReadOnly),
+				ReadOnly:      sh.ReadOnly,
+				VCSPolicy:     directShareVCSPolicy(sh.IsDir, sh.ReadOnly),
+				ExposeSecrets: sh.ExposeSecrets,
 			})
 		}
 	}
@@ -466,16 +468,10 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 	explicitProxy := opts.Proxy || opts.ProxyPolicy != "" || opts.ProxyOptIn || msb.HasNetProxySpec(opts.NetSpecs) || opts.LockNet
 	netDisablesDefaultProxy := opts.NoNet || hasNetNoneOrDenySpec(opts.NetSpecs)
 	wantProxy := a.Env.ProxyDefault && !netDisablesDefaultProxy
-	if explicitProxy {
-		wantProxy = true
-	} else if opts.NoProxy {
+	if opts.NoProxy {
 		wantProxy = false
-	}
-	if opts.LockNet && opts.SetupCmd == "" {
-		return errors.New("--lock-net requires --setup-cmd")
-	}
-	if opts.LockNet && !wantProxy {
-		return errors.New("--lock-net requires the proxy bridge (omit --no-proxy)")
+	} else if explicitProxy {
+		wantProxy = true
 	}
 	if wantProxy {
 		allowDisableOnFailure := !explicitProxy && (opts.MaskMode == config.MaskOff || opts.MaskMode == config.MaskAuto)
@@ -497,7 +493,11 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 			}
 			var credBindings []proxybridge.CredentialBinding
 			if proxyPolicyPath != "" {
-				if loadedPol, _, lErr := proxypolicy.LoadCheckedFile(proxyPolicyPath, opts.AllowRoot || a.Env.AllowRoot); lErr == nil && len(loadedPol.CredentialSwaps) > 0 {
+				loadedPol, _, lErr := proxypolicy.LoadCheckedFile(proxyPolicyPath, opts.AllowRoot || a.Env.AllowRoot)
+				if lErr != nil {
+					return fmt.Errorf("load proxy policy %s: %w", proxyPolicyPath, lErr)
+				}
+				if len(loadedPol.CredentialSwaps) > 0 {
 					credBindings, credPlaceholders, pErr = buildCredentialSwapBindings(loadedPol.CredentialSwaps, a.Getenv)
 					if pErr != nil {
 						return pErr
@@ -511,7 +511,10 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 			}
 			netModeLabel := describeProxyNetMode(opts.NoNet, opts.NetSpecs)
 			var startErr error
-			if len(credBindings) > 0 && a.StartProxyBridgeWithCreds != nil {
+			if len(credBindings) > 0 {
+				if a.StartProxyBridgeWithCreds == nil {
+					return errors.New("proxy FUSE bridge starter with credentials is not configured")
+				}
 				_, startErr = a.StartProxyBridgeWithCreds(proxyDir, proxySock, proxyPolicyPath, netModeLabel, !willDetach, credBindings)
 			} else {
 				_, startErr = a.StartProxyBridge(proxyDir, proxySock, proxyPolicyPath, netModeLabel, !willDetach)
@@ -611,8 +614,13 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 		rootScripts = append(rootScripts, persist.BuildGuestProfileMountScript())
 	}
 	if !opts.NoTripwire && a.Env.DataDir != "" {
-		if twToks, twErr := tripwire.EnsureHostDecoyTokens(a.Env.DataDir); twErr == nil && len(twToks) >= 2 {
-			rootScripts = append(rootScripts, tripwire.BuildGuestDecoySetupScript(twToks[0], twToks[1]))
+		twToks, twErr := tripwire.EnsureHostDecoyTokens(a.Env.DataDir)
+		if twErr != nil {
+			a.warnf("Could not prepare tripwire decoy tokens: %v", twErr)
+		} else if len(twToks) >= 2 {
+			if script := tripwire.BuildGuestDecoySetupScript(twToks[0], twToks[1]); script != "" {
+				rootScripts = append(rootScripts, script)
+			}
 		}
 	}
 	if err := a.runCoalescedGuestRootSetup(runCtx, runSandbox, rootScripts); err != nil {

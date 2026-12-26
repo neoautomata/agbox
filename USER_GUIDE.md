@@ -273,14 +273,16 @@ agbox run antigravity \
   ~/projects/main-app:rw,vcs,as=app
 ```
 
-| Modifier    | Effect                                                                                                                                                    |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ro`        | Read-only. Writes fail with `EROFS`. The filter hides write permission bits.                                                                              |
-| `rw`        | Read-write. This is the default for `agbox run` unless you pass `--ro`.                                                                                   |
-| `mask`      | Hides and write-protects 22 VCS names. This is the default. Alias: `mask-vcs`.                                                                            |
-| `vcs`       | Allows VCS tools (`git`, `jj`, `hg`, `svn`, `bzr`, `sl`). Write-protects hooks, executable config files, and admin entries.                               |
-| `vcs-hooks` | Like `vcs`, with writable hooks. Needs a writable share.                                                                                                  |
-| `as=<name>` | Mounts the share at `/workspace/<name>`. Uses up to 128 characters. Rejects `.`, `..`, `:`, `,`, `/`, `\`, whitespace, control characters, and VCS names. |
+| Modifier       | Effect                                                                                                                                                    |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ro`           | Read-only. Writes fail with `EROFS`. The filter hides write permission bits.                                                                              |
+| `rw`           | Read-write. This is the default for `agbox run` unless you pass `--ro`.                                                                                   |
+| `mask`         | Hides and write-protects 22 VCS names. This is the default. Alias: `mask-vcs`.                                                                            |
+| `vcs`          | Allows VCS tools (`git`, `jj`, `hg`, `svn`, `bzr`, `sl`). Write-protects hooks, executable config files, and admin entries.                               |
+| `vcs-hooks`    | Like `vcs`, with writable hooks. Needs a writable share.                                                                                                  |
+| `secrets`      | Exposes sensitive project files such as `.env`, `*.pem`, and `*.key` inside the share.                                                                    |
+| `mask-secrets` | Hides sensitive project files such as `.env`, `*.pem`, and `*.key`. This is the default.                                                                  |
+| `as=<name>`    | Mounts the share at `/workspace/<name>`. Uses up to 128 characters. Rejects `.`, `..`, `:`, `,`, `/`, `\`, whitespace, control characters, and VCS names. |
 
 `agbox` rejects conflicting options. Examples are `--ro` with `--rw`, `:ro,rw` on one share, `:ro` with `:vcs-hooks`, and `:vcs` on a single-file share.
 
@@ -851,30 +853,35 @@ Pass `--no-snap` to keep edits in `agbox-base` without a new snapshot.
 
 Run `agbox <mode> --help` for the flags of each mode. Run `agbox --help` for the full list.
 
-| Command                                                                                                         | Purpose                                                                                                                                                                                                                |
-| --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agbox setup`                                                                                                   | Checks `msb`, `/dev/kvm`, FUSE, and runs a sandbox smoke test.                                                                                                                                                         |
-| `agbox version`                                                                                                 | Prints the version. `agbox --version` does the same.                                                                                                                                                                   |
-| `agbox completion bash`                                                                                         | Prints the bash completion script to `stdout`.                                                                                                                                                                         |
-| `agbox create-base [--force] [--add <categories>] <opencode\|antigravity\|both>`                                | Creates the base sandbox and saves `agbox:vN`.                                                                                                                                                                         |
-| `agbox edit-base [--add <categories>] [--list] [--shell] [--cmd "shell"] [--no-snap] [categories...]`           | Changes the base sandbox. Saves `agbox:v<N+1>` unless you pass `--no-snap`.                                                                                                                                            |
-| `agbox update [antigravity\|opencode\|both\|status\|clear [antigravity\|opencode\|all]]`                        | Caches checked agent binaries in `$DATA_DIR/agents`.                                                                                                                                                                   |
-| `agbox auth [antigravity\|opencode\|status\|logout [antigravity\|opencode\|all]]`                               | Signs in inside a disposable sandbox and saves credentials.                                                                                                                                                            |
-| `agbox skills [list\|add [--force] <path>\|rm <name>]`                                                          | Manages global skills.                                                                                                                                                                                                 |
-| `agbox rules [list\|add [--force] [--name NAME] <file.md>\|show [<name>]\|rm <name\|--all>]`                    | Manages global rules.                                                                                                                                                                                                  |
-| `agbox profile [list\|create [--size SIZE] <name>\|rm [--force] <name>]`                                        | Manages `ext4` conversation profiles.                                                                                                                                                                                  |
-| `agbox share <list\|add\|set\|rm> <sandbox> [...]`                                                              | Manages `/workspace` shares on a running or suspended sandbox.                                                                                                                                                         |
-| `agbox service <list\|show\|set\|add\|enable\|disable\|start\|stop\|restart\|logs\|rm\|linger> [...]`           | Manages `systemd --user` services (`agbox@.service`) that start at boot and stay active after logout.                                                                                                                  |
-| `agbox remote <serve\|connect\|policy> [...]`                                                                   | Runs the remote command daemon, pairs a host approval broker with a sandbox, or manages policy files.                                                                                                                  |
-| `agbox review [options] [<HOST:PORT>]`                                                                          | Reviews and approves HTTP/HTTPS proxy requests and remote commands in one terminal.                                                                                                                                    |
-| `agbox proxy policy <init\|check\|test> [...]`                                                                  | Creates, checks, or dry-runs HTTP/HTTPS proxy policy files.                                                                                                                                                            |
-| `agbox run [options] [opencode\|antigravity] [path[:opts]...]`                                                  | Restores a sandbox and runs an agent or command.                                                                                                                                                                       |
-| `agbox suspend <sandbox>`                                                                                       | Stops a sandbox, keeps its root disk, and unmounts its shares.                                                                                                                                                         |
-| `agbox resume [-d] [-c] [-s\|--session ID] [--no-auth] [--no-skills] [--no-rules] [--no-agent-cache] <sandbox>` | Checks shares, mounts FUSE, starts the sandbox, and restarts its agent.                                                                                                                                                |
-| `agbox stop <sandbox>`                                                                                          | Deletes a running or suspended sandbox and unmounts its shares.                                                                                                                                                        |
-| `agbox remove [-y]`                                                                                             | Deletes all `agbox` state. See [Delete all state](#delete-all-state-agbox-remove).                                                                                                                                     |
-| `agbox prune [-n\|--dry-run]`                                                                                   | Deletes old unused `agbox:v*` snapshots (keeping the active base snapshot), prunes unused OCI images, and cleans stale run directories.                                                                                |
-| `agbox status`                                                                                                  | Shows base config, `auth`, `cached_agents`, skills, rules, profiles, `services`, `remote` (`default_policy` and live bridges), sandboxes (with feature status), snapshots, and storage (including physical disk size). |
+| Command                                                                                                         | Purpose                                                                                                                                                            |
+| --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `agbox setup`                                                                                                   | Checks `msb`, `/dev/kvm`, FUSE, and runs a sandbox smoke test.                                                                                                     |
+| `agbox version`                                                                                                 | Prints the version. `agbox --version` does the same.                                                                                                               |
+| `agbox completion bash`                                                                                         | Prints the bash completion script to `stdout`.                                                                                                                     |
+| `agbox create-base [--force] [--add <categories>] <opencode\|antigravity\|both>`                                | Creates the base sandbox and saves `agbox:vN`.                                                                                                                     |
+| `agbox edit-base [--add <categories>] [--list] [--shell] [--cmd "shell"] [--no-snap] [categories...]`           | Changes the base sandbox. Saves `agbox:v<N+1>` unless you pass `--no-snap`.                                                                                        |
+| `agbox update [antigravity\|opencode\|both\|status\|clear [antigravity\|opencode\|all]]`                        | Caches checked agent binaries in `$DATA_DIR/agents`.                                                                                                               |
+| `agbox auth [antigravity\|opencode\|status\|logout [antigravity\|opencode\|all]]`                               | Signs in inside a disposable sandbox and saves credentials.                                                                                                        |
+| `agbox skills [list\|add [--force] <path>\|rm <name>]`                                                          | Manages global skills.                                                                                                                                             |
+| `agbox rules [list\|add [--force] [--name NAME] <file.md>\|show [<name>]\|rm <name\|--all>]`                    | Manages global rules.                                                                                                                                              |
+| `agbox profile [list\|create [--size SIZE] <name>\|rm [--force] <name>]`                                        | Manages `ext4` conversation profiles.                                                                                                                              |
+| `agbox share <list\|add\|set\|rm> <sandbox> [...]`                                                              | Manages `/workspace` shares on a running or suspended sandbox.                                                                                                     |
+| `agbox service <list\|show\|set\|add\|enable\|disable\|start\|stop\|restart\|logs\|rm\|linger> [...]`           | Manages `systemd --user` services (`agbox@.service`) that start at boot and stay active after logout.                                                              |
+| `agbox remote <serve\|connect\|policy> [...]`                                                                   | Runs the remote command daemon, pairs a host approval broker with a sandbox, or manages policy files.                                                              |
+| `agbox review [options] [<HOST:PORT>]`                                                                          | Reviews and approves HTTP/HTTPS proxy requests and remote commands in one terminal.                                                                                |
+| `agbox proxy policy <init\|check\|test\|diff\|apply> [...]`                                                     | Creates, checks, dry-runs, diffs, or atomically applies HTTP/HTTPS proxy policy files.                                                                             |
+| `agbox proxy <lock\|unlock> <SANDBOX>`                                                                          | Locks or unlocks live proxy egress for a running sandbox.                                                                                                          |
+| `agbox run [options] [opencode\|antigravity] [path[:opts]...]`                                                  | Restores a sandbox and runs an agent or command.                                                                                                                   |
+| `agbox suspend <sandbox>`                                                                                       | Stops a sandbox, keeps its root disk, and unmounts its shares.                                                                                                     |
+| `agbox resume [-d] [-c] [-s\|--session ID] [--no-auth] [--no-skills] [--no-rules] [--no-agent-cache] <sandbox>` | Checks shares, mounts FUSE, starts the sandbox, and restarts its agent.                                                                                            |
+| `agbox stop <sandbox>`                                                                                          | Deletes a running or suspended sandbox and unmounts its shares.                                                                                                    |
+| `agbox remove [-y]`                                                                                             | Deletes all `agbox` state. See [Delete all state](#delete-all-state-agbox-remove).                                                                                 |
+| `agbox prune [-n\|--dry-run]`                                                                                   | Deletes old unused `agbox:v*` snapshots (keeping the active base snapshot), prunes unused OCI images, and cleans stale run directories.                            |
+| `agbox status [--json]`                                                                                         | Shows base config, `auth`, `cached_agents`, skills, rules, profiles, `services`, `remote`, sandboxes, snapshots, and storage. Pass `--json` for structured output. |
+| `agbox dashboard [--once] [--json]`                                                                             | Opens the terminal dashboard for sandboxes, shares, proxy bridges, and alerts.                                                                                     |
+| `agbox scan [--json] [--fail-high] [<DIR>]`                                                                     | Runs an offline supply-chain, prompt-injection, and sensitive-file scan on a directory.                                                                            |
+| `agbox selftest [--json]`                                                                                       | Runs offline security self-tests against local `agbox` engines.                                                                                                    |
+| `agbox tripwire <status\|rotate\|add <TOKEN>> [--json]`                                                         | Manages decoy credential tokens planted in sandboxes.                                                                                                              |
 
 Every mode (including `version` and `--version`) rejects host `root` unless you pass `--allow-root` or set `AGBOX_ALLOW_ROOT=1`.
 
@@ -882,40 +889,43 @@ Every mode (including `version` and `--version`) rejects host `root` unless you 
 
 Place all options before the agent name and the paths.
 
-| Option                      | Effect                                                                                          |
-| --------------------------- | ----------------------------------------------------------------------------------------------- |
-| `--name NAME`               | Names the sandbox `agbox-NAME` instead of `agbox-run-<pid>`.                                    |
-| `--persist`                 | Keeps the named sandbox on exit and resumes it on a repeat run.                                 |
-| `--profile NAME`            | Mounts the `ext4` profile `agbox-profile-NAME` for conversations.                               |
-| `-c`, `--continue`          | Continues the latest conversation in terminal mode.                                             |
-| `-s ID`, `--session ID`     | Continues conversation `ID`. Alias: `--conversation`.                                           |
-| `--no-auth`                 | Skips saved credentials from `$DATA_DIR/auth`.                                                  |
-| `--no-skills`               | Skips global skills from `$DATA_DIR/skills`.                                                    |
-| `--no-rules`                | Skips global rules from `$DATA_DIR/rules`.                                                      |
-| `--no-agent-cache`          | Skips cached agent binaries from `$DATA_DIR/agents`.                                            |
-| `--remote`                  | Requires the remote FUSE bridge (enabled by default).                                           |
-| `--no-remote`               | Disables the remote FUSE bridge (distinct from `--remote-control`).                             |
-| `--proxy`                   | Requires the in-VM HTTP/HTTPS proxy (enabled by default, fails closed).                         |
-| `--no-proxy`                | Disables the in-VM HTTP/HTTPS proxy.                                                            |
-| `--proxy-policy PATH`       | Uses `PATH` as the host proxy policy or unified policy file.                                    |
-| `--proxy-opt-in`            | Keeps proxy opt-in without global `HTTP_PROXY` or `HTTPS_PROXY` (default with direct network).  |
-| `--share PATH[:OPTS]`       | Shares a host path. Modifiers: `ro`, `rw`, `mask`, `vcs`, `vcs-hooks`, `as=NAME`.               |
-| `--share-hub`               | Requires the `/workspace` FUSE hub for live shares (enabled by default when masking is active). |
-| `--no-share-hub`            | Disables the empty `/workspace` FUSE hub when you pass no paths.                                |
-| `--ro`, `--rw`              | Sets the default share access. Rejects a conflicting modifier.                                  |
-| `--mask-vcs`                | Masks VCS metadata in directory shares. This is the default.                                    |
-| `--vcs`                     | Allows VCS metadata and write-protects hooks.                                                   |
-| `--vcs-hooks`               | Allows VCS metadata and writable hooks on writable shares.                                      |
-| `--no-mask`                 | Disables the FUSE VCS filter and exposes `.git` to the guest.                                   |
-| `--serve`                   | Runs `opencode serve` and binds the web UI to `127.0.0.1`.                                      |
-| `--port N`                  | Uses the fixed loopback port `N` for `--serve`. The default is random.                          |
-| `--probe`                   | With `--serve`: waits for `/doc`, then exits. Do not combine with `-d` or `--persist`.          |
-| `--remote-control`          | Runs `agy` with Remote Control for `antigravity.google.com`.                                    |
-| `-d`, `--detach`            | Keeps `--serve` or `--remote-control` running in the background.                                |
-| `--cmd "shell"`             | Runs one command in the sandbox and exits.                                                      |
-| `--no-net`                  | Disables guest networking.                                                                      |
-| `--net SPEC`                | Sets a network profile or rule. Repeatable. See [Network profiles](#network-profiles).          |
-| `--cpus N`, `--memory SIZE` | Overrides the vCPU count or RAM size for this run.                                              |
+| Option                      | Effect                                                                                                                           |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `--name NAME`               | Names the sandbox `agbox-NAME` instead of `agbox-run-<pid>`.                                                                     |
+| `--persist`                 | Keeps the named sandbox on exit and resumes it on a repeat run.                                                                  |
+| `--profile NAME`            | Mounts the `ext4` profile `agbox-profile-NAME` for conversations.                                                                |
+| `-c`, `--continue`          | Continues the latest conversation in terminal mode.                                                                              |
+| `-s ID`, `--session ID`     | Continues conversation `ID`. Alias: `--conversation`.                                                                            |
+| `--no-auth`                 | Skips saved credentials from `$DATA_DIR/auth`.                                                                                   |
+| `--no-skills`               | Skips global skills from `$DATA_DIR/skills`.                                                                                     |
+| `--no-rules`                | Skips global rules from `$DATA_DIR/rules`.                                                                                       |
+| `--no-agent-cache`          | Skips cached agent binaries from `$DATA_DIR/agents`.                                                                             |
+| `--remote`                  | Requires the remote FUSE bridge (enabled by default).                                                                            |
+| `--no-remote`               | Disables the remote FUSE bridge (distinct from `--remote-control`).                                                              |
+| `--proxy`                   | Requires the in-VM HTTP/HTTPS proxy (enabled by default, fails closed).                                                          |
+| `--no-proxy`                | Disables the in-VM HTTP/HTTPS proxy.                                                                                             |
+| `--proxy-policy PATH`       | Uses `PATH` as the host proxy policy or unified policy file.                                                                     |
+| `--proxy-opt-in`            | Keeps proxy opt-in without global `HTTP_PROXY` or `HTTPS_PROXY` (default with direct network).                                   |
+| `--share PATH[:OPTS]`       | Shares a host path. Modifiers: `ro`, `rw`, `mask`, `vcs`, `vcs-hooks`, `secrets`, `mask-secrets`, `as=NAME`.                     |
+| `--share-hub`               | Requires the `/workspace` FUSE hub for live shares (enabled by default when masking is active).                                  |
+| `--no-share-hub`            | Disables the empty `/workspace` FUSE hub when you pass no paths.                                                                 |
+| `--ro`, `--rw`              | Sets the default share access. Rejects a conflicting modifier.                                                                   |
+| `--mask-vcs`                | Masks VCS metadata in directory shares. This is the default.                                                                     |
+| `--vcs`                     | Allows VCS metadata and write-protects hooks.                                                                                    |
+| `--vcs-hooks`               | Allows VCS metadata and writable hooks on writable shares.                                                                       |
+| `--no-mask`                 | Disables the FUSE VCS filter and exposes `.git` to the guest.                                                                    |
+| `--serve`                   | Runs `opencode serve` and binds the web UI to `127.0.0.1`.                                                                       |
+| `--port N`                  | Uses the fixed loopback port `N` for `--serve`. The default is random.                                                           |
+| `--probe`                   | With `--serve`: waits for `/doc`, then exits. Do not combine with `-d` or `--persist`.                                           |
+| `--remote-control`          | Runs `agy` with Remote Control for `antigravity.google.com`.                                                                     |
+| `-d`, `--detach`            | Keeps `--serve` or `--remote-control` running in the background.                                                                 |
+| `--cmd "shell"`             | Runs one command in the sandbox and exits.                                                                                       |
+| `--setup-cmd "shell"`       | Runs a setup command inside the sandbox before the main command or agent session.                                                |
+| `--lock-net`                | Locks proxy egress after `--setup-cmd` finishes. Requires `--setup-cmd` and proxy-only networking (`--net proxy` or `--no-net`). |
+| `--no-tripwire`             | Disables planting decoy credential files in the sandbox.                                                                         |
+| `--no-net`                  | Disables guest networking.                                                                                                       |
+| `--net SPEC`                | Sets a network profile or rule. Repeatable. See [Network profiles](#network-profiles).                                           |
+| `--cpus N`, `--memory SIZE` | Overrides the vCPU count or RAM size for this run.                                                                               |
 
 Options also accept the `--name=NAME` form. A `--` argument ends option parsing.
 

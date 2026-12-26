@@ -1113,7 +1113,7 @@ func (r *Reloader) CheckReload() ReloadResult {
 	}
 	p, warnings, err := ParseOrUnified(raw)
 	if err != nil {
-		// Retry once after 50 ms to smooth over non-atomic editor truncate-and-write saves.
+		// Retry once after 50 ms to handle non-atomic editor saves.
 		r.sleepFn(50 * time.Millisecond)
 		raw2, rErr := readCheckedPolicyFile(r.path, r.euid)
 		if rErr != nil {

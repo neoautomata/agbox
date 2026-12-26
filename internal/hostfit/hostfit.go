@@ -4,6 +4,8 @@ package hostfit
 
 import (
 	"fmt"
+	"math"
+	"math/bits"
 	"os"
 	"strconv"
 	"strings"
@@ -28,16 +30,21 @@ func ParseSizeBytes(spec string) (uint64, error) {
 	if err != nil || n == 0 {
 		return 0, fmt.Errorf("invalid size %q", spec)
 	}
+	var mult uint64
 	switch unit {
 	case 'M':
-		return n * 1024 * 1024, nil
+		mult = 1024 * 1024
 	case 'G':
-		return n * 1024 * 1024 * 1024, nil
+		mult = 1024 * 1024 * 1024
 	case 'K':
-		return n * 1024, nil
+		mult = 1024
 	default:
 		return 0, fmt.Errorf("unsupported size unit in %q (expected K, M, or G)", spec)
 	}
+	if n > math.MaxUint64/mult {
+		return 0, fmt.Errorf("size %q overflows uint64", spec)
+	}
+	return n * mult, nil
 }
 
 // ParseMemAvailableBytes extracts MemAvailable (or MemFree) in bytes from /proc/meminfo text.
@@ -50,12 +57,12 @@ func ParseMemAvailableBytes(meminfo string) (uint64, bool) {
 			continue
 		}
 		if fields[0] == "MemAvailable:" {
-			if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+			if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil && kb <= math.MaxUint64/1024 {
 				return kb * 1024, true
 			}
 		}
 		if fields[0] == "MemFree:" {
-			if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+			if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil && kb <= math.MaxUint64/1024 {
 				memFree = kb * 1024
 				hasFree = true
 			}
@@ -64,13 +71,29 @@ func ParseMemAvailableBytes(meminfo string) (uint64, bool) {
 	return memFree, hasFree
 }
 
+func ceilMiB(bytes uint64) uint64 {
+	const mib = 1024 * 1024
+	q := bytes / mib
+	if bytes%mib != 0 {
+		q++
+	}
+	return q
+}
+
 // CheckMemoryFit verifies that requestedBytes plus overheadBytes fits in availableBytes.
 func CheckMemoryFit(requestedBytes, availableBytes, overheadBytes uint64) error {
+	if requestedBytes > math.MaxUint64-overheadBytes {
+		reqMiB := requestedBytes / (1024 * 1024)
+		ovMiB := overheadBytes / (1024 * 1024)
+		availMiB := availableBytes / (1024 * 1024)
+		return fmt.Errorf("host memory deficit: sandbox needs %d MiB (+ %d MiB overhead), host has %d MiB available (size overflows uint64)",
+			reqMiB, ovMiB, availMiB)
+	}
 	need := requestedBytes + overheadBytes
 	if need <= availableBytes {
 		return nil
 	}
-	deficitMiB := (need - availableBytes + (1024*1024 - 1)) / (1024 * 1024)
+	deficitMiB := ceilMiB(need - availableBytes)
 	reqMiB := requestedBytes / (1024 * 1024)
 	ovMiB := overheadBytes / (1024 * 1024)
 	availMiB := availableBytes / (1024 * 1024)
@@ -83,7 +106,7 @@ func CheckDiskFit(requiredBytes, availableBytes uint64, label string) error {
 	if requiredBytes <= availableBytes {
 		return nil
 	}
-	deficitMiB := (requiredBytes - availableBytes + (1024*1024 - 1)) / (1024 * 1024)
+	deficitMiB := ceilMiB(requiredBytes - availableBytes)
 	reqMiB := requiredBytes / (1024 * 1024)
 	availMiB := availableBytes / (1024 * 1024)
 	return fmt.Errorf("host disk deficit on %s: needs %d MiB, host has %d MiB free (short by %d MiB)",
@@ -112,8 +135,11 @@ func CheckHostResources(memorySpec, diskPath, diskSpec string) error {
 			return err
 		}
 		var st unix.Statfs_t
-		if sErr := unix.Statfs(diskPath, &st); sErr == nil {
-			availDisk := st.Bavail * uint64(st.Bsize)
+		if sErr := unix.Statfs(diskPath, &st); sErr == nil && st.Bsize > 0 {
+			hi, availDisk := bits.Mul64(st.Bavail, uint64(st.Bsize))
+			if hi != 0 {
+				availDisk = math.MaxUint64
+			}
 			if err := CheckDiskFit(reqDisk, availDisk, diskPath); err != nil {
 				return err
 			}

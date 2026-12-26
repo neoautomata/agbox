@@ -5,10 +5,13 @@ package scanner
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"agbox/internal/hostfit"
 	"agbox/internal/pathsec"
@@ -115,6 +118,9 @@ func ScanDirectory(root string) (ScanReport, error) {
 			}
 			return nil
 		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
 		if report.FilesScanned >= maxScanFiles {
 			return filepath.SkipAll
 		}
@@ -149,12 +155,8 @@ func ScanDirectory(root string) (ScanReport, error) {
 		if !needsContent {
 			return nil
 		}
-		fi, fErr := d.Info()
-		if fErr != nil || fi.Size() > maxScanFileBytes {
-			return nil
-		}
-		raw, rErr := os.ReadFile(path)
-		if rErr != nil {
+		raw, ok := readBoundedRegularFile(path, maxScanFileBytes)
+		if !ok {
 			return nil
 		}
 		text := string(raw)
@@ -179,6 +181,33 @@ func ScanDirectory(root string) (ScanReport, error) {
 		return ScanReport{}, err
 	}
 	return report, nil
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, bool) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, false
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() {
+		// Close errors on a read-only descriptor do not affect read data.
+		_ = f.Close()
+	}()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, false
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, false
+	}
+	if st.Size > maxBytes {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || int64(len(raw)) > maxBytes {
+		return nil, false
+	}
+	return raw, true
 }
 
 func scanPackageJSON(rel string, raw []byte, add func(Finding)) {

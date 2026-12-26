@@ -1553,7 +1553,9 @@ func (a *appRuntime) syncServiceSharesToSandbox(ctx context.Context, spec servic
 				if curLive, lErr := vcsfuse.ListHubShares(sockPath); lErr == nil {
 					if liveMeta, mErr := config.LoadRunMeta(metaPath); mErr == nil && liveMeta.Sandbox == sandbox {
 						liveMeta.Shares = shareRecordsFromHubStatus(curLive, maskMode)
-						_ = config.SaveRunMeta(metaPath, liveMeta)
+						if saveErr := config.SaveRunMeta(metaPath, liveMeta); saveErr != nil {
+							a.warnf("Could not update live run metadata %s: %v", metaPath, saveErr)
+						}
 					}
 				}
 				if changed && a.MSB != nil {

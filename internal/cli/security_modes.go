@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"agbox/internal/config"
@@ -16,6 +18,7 @@ import (
 	"agbox/internal/proxybridge"
 	"agbox/internal/remotebridge"
 	"agbox/internal/scanner"
+	"agbox/internal/service"
 	"agbox/internal/tripwire"
 )
 
@@ -102,7 +105,10 @@ func (a *appRuntime) scanMode(args []string) error {
 		return err
 	}
 	if jsonOut {
-		raw, _ := json.MarshalIndent(rep, "", "  ")
+		raw, mErr := json.MarshalIndent(rep, "", "  ")
+		if mErr != nil {
+			return mErr
+		}
 		a.outf("%s\n", string(raw))
 	} else {
 		a.outf("%s", scanner.FormatScanReport(rep))
@@ -132,7 +138,10 @@ func (a *appRuntime) selfTestMode(args []string) error {
 	}
 	rep := scanner.RunSelfTest()
 	if jsonOut {
-		raw, _ := json.MarshalIndent(rep, "", "  ")
+		raw, mErr := json.MarshalIndent(rep, "", "  ")
+		if mErr != nil {
+			return mErr
+		}
 		a.outf("%s\n", string(raw))
 	} else {
 		a.outf("%s", scanner.FormatSelfTestReport(rep))
@@ -167,15 +176,21 @@ func (a *appRuntime) tripwireMode(args []string) error {
 	tokPath := tripwire.TokensPath(a.Env.DataDir)
 	switch rest[0] {
 	case "status":
+		if len(rest) != 1 {
+			return fmt.Errorf("unexpected extra argument %q", rest[1])
+		}
 		toks, err := tripwire.LoadTokensFile(tokPath)
 		if err != nil {
 			return err
 		}
 		if jsonOut {
-			raw, _ := json.MarshalIndent(map[string]any{
+			raw, mErr := json.MarshalIndent(map[string]any{
 				"tokens_path": tokPath,
 				"token_count": len(toks),
 			}, "", "  ")
+			if mErr != nil {
+				return mErr
+			}
 			a.outf("%s\n", string(raw))
 			return nil
 		}
@@ -183,6 +198,9 @@ func (a *appRuntime) tripwireMode(args []string) error {
 		return nil
 
 	case "rotate":
+		if len(rest) != 1 {
+			return fmt.Errorf("unexpected extra argument %q", rest[1])
+		}
 		id, sec, err := tripwire.GenerateDecoyAWSPair()
 		if err != nil {
 			return err
@@ -191,11 +209,14 @@ func (a *appRuntime) tripwireMode(args []string) error {
 			return err
 		}
 		if jsonOut {
-			raw, _ := json.MarshalIndent(map[string]any{
+			raw, mErr := json.MarshalIndent(map[string]any{
 				"tokens_path": tokPath,
 				"token_count": 2,
 				"rotated":     true,
 			}, "", "  ")
+			if mErr != nil {
+				return mErr
+			}
 			a.outf("%s\n", string(raw))
 			return nil
 		}
@@ -216,6 +237,18 @@ func (a *appRuntime) tripwireMode(args []string) error {
 		}
 		for _, e := range existing {
 			if e == tok {
+				if jsonOut {
+					raw, mErr := json.MarshalIndent(map[string]any{
+						"tokens_path": tokPath,
+						"token_count": len(existing),
+						"added":       false,
+					}, "", "  ")
+					if mErr != nil {
+						return mErr
+					}
+					a.outf("%s\n", string(raw))
+					return nil
+				}
 				a.outf("Tripwire token is already registered in %s.\n", tokPath)
 				return nil
 			}
@@ -223,6 +256,18 @@ func (a *appRuntime) tripwireMode(args []string) error {
 		existing = append(existing, tok)
 		if err := tripwire.SaveTokensFile(tokPath, existing); err != nil {
 			return err
+		}
+		if jsonOut {
+			raw, mErr := json.MarshalIndent(map[string]any{
+				"tokens_path": tokPath,
+				"token_count": len(existing),
+				"added":       true,
+			}, "", "  ")
+			if mErr != nil {
+				return mErr
+			}
+			a.outf("%s\n", string(raw))
+			return nil
 		}
 		a.outf("Added tripwire token to %s (%d active token(s)).\n", tokPath, len(existing))
 		return nil
@@ -256,7 +301,10 @@ func (a *appRuntime) dashboardMode(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		raw, _ := json.MarshalIndent(snap, "", "  ")
+		raw, mErr := json.MarshalIndent(snap, "", "  ")
+		if mErr != nil {
+			return mErr
+		}
 		a.outf("%s\n", string(raw))
 		return nil
 	}
@@ -284,7 +332,11 @@ func (a *appRuntime) dashboardMode(ctx context.Context, args []string) error {
 			return err
 		},
 		StopSandbox: func(sCtx context.Context, sandbox string) error {
-			return a.stop(sCtx, []string{sandbox})
+			stopArgs := []string{sandbox}
+			if allowRoot {
+				stopArgs = []string{"--allow-root", sandbox}
+			}
+			return a.stop(sCtx, stopArgs)
 		},
 		Stdin:           a.Stdin,
 		Stdout:          a.Stdout,
@@ -308,6 +360,35 @@ func (a *appRuntime) buildDashboardSnapshot(ctx context.Context) (dashboard.Snap
 	}
 	if toks, err := tripwire.LoadTokensFile(tripwire.TokensPath(a.Env.DataDir)); err == nil {
 		snap.TripwireTokens = len(toks)
+	}
+	if a.Env.DataDir != "" {
+		if entries, err := os.ReadDir(filepath.Join(a.Env.DataDir, "profiles")); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() {
+					snap.Profiles = append(snap.Profiles, ent.Name())
+				}
+			}
+		}
+		if specs, err := service.ListSpecs(a.Env.DataDir); err == nil {
+			for _, sp := range specs {
+				se := dashboard.ServiceEntry{
+					Name:    sp.Name,
+					Active:  "unknown",
+					Enabled: "unknown",
+				}
+				if a.ServiceCtl != nil {
+					if st, sErr := a.ServiceCtl.Status(ctx, service.UnitName(sp.Name)); sErr == nil {
+						if st.ActiveState != "" {
+							se.Active = st.ActiveState
+						}
+						if st.UnitFile != "" {
+							se.Enabled = st.UnitFile
+						}
+					}
+				}
+				snap.Services = append(snap.Services, se)
+			}
+		}
 	}
 
 	var sandboxes []msb.SandboxInfo
@@ -360,10 +441,30 @@ func (a *appRuntime) buildDashboardSnapshot(ctx context.Context) (dashboard.Snap
 				entry.RemoteAttached = rst.Attached
 			}
 		}
-		if alertRaw, aErr := os.ReadFile(filepath.Join(runDir, "tripwire.alert")); aErr == nil {
+		if alertRaw, aErr := readBoundedRegularFile(filepath.Join(runDir, "tripwire.alert"), 4096); aErr == nil {
 			entry.TripwireAlert = strings.TrimSpace(string(alertRaw))
 		}
 		snap.Sandboxes = append(snap.Sandboxes, entry)
 	}
 	return snap, nil
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() {
+		// Ignore close error on a read-only descriptor.
+		_ = f.Close()
+	}()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return nil, err
+	}
+	if (st.Mode & syscall.S_IFMT) != syscall.S_IFREG {
+		return nil, fmt.Errorf("refusing non-regular file %q", path)
+	}
+	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
