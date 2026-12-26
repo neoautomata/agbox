@@ -237,17 +237,20 @@ type ShareTarget struct {
 	IsDir         bool
 	ReadOnly      bool
 	VCSPolicy     config.VCSPolicy
+	ExposeSecrets bool
 	ExplicitAlias bool
 }
 
 // ShareSpec holds a parsed CLI share argument before filesystem validation.
 type ShareSpec struct {
-	RawPath      string
-	ReadOnly     bool
-	HasAccessOpt bool
-	VCSPolicy    config.VCSPolicy
-	HasVCSOpt    bool
-	GuestAlias   string
+	RawPath       string
+	ReadOnly      bool
+	HasAccessOpt  bool
+	VCSPolicy     config.VCSPolicy
+	HasVCSOpt     bool
+	ExposeSecrets bool
+	HasSecretsOpt bool
+	GuestAlias    string
 }
 
 // ResolveOpts sets default share permissions and conflict locks for ResolveShareSpecs.
@@ -359,8 +362,20 @@ func parseShareSpecWithStat(raw string, lstat func(string) (os.FileInfo, error))
 			}
 			spec.VCSPolicy = config.VCSAllowHooks
 			spec.HasVCSOpt = true
+		case "secrets":
+			if spec.HasSecretsOpt {
+				return ShareSpec{}, fmt.Errorf("conflicting or duplicate secrets modifiers in %q", raw)
+			}
+			spec.ExposeSecrets = true
+			spec.HasSecretsOpt = true
+		case "mask-secrets":
+			if spec.HasSecretsOpt {
+				return ShareSpec{}, fmt.Errorf("conflicting or duplicate secrets modifiers in %q", raw)
+			}
+			spec.ExposeSecrets = false
+			spec.HasSecretsOpt = true
 		default:
-			return ShareSpec{}, fmt.Errorf("unknown share modifier %q in %q (expected ro, rw, mask, vcs, vcs-hooks, or as=<name>)", tok, raw)
+			return ShareSpec{}, fmt.Errorf("unknown share modifier %q in %q (expected ro, rw, mask, vcs, vcs-hooks, secrets, mask-secrets, or as=<name>)", tok, raw)
 		}
 	}
 
@@ -418,6 +433,7 @@ func ResolveShareSpecs(specs []ShareSpec, opts ResolveOpts) ([]ShareTarget, erro
 
 		target.ReadOnly = ro
 		target.VCSPolicy = vcsPol
+		target.ExposeSecrets = spec.ExposeSecrets
 		if spec.GuestAlias != "" {
 			target.GuestName = spec.GuestAlias
 			target.ExplicitAlias = true

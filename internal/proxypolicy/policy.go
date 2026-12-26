@@ -117,6 +117,7 @@ type Policy struct {
 	AllowLoopback   bool               `json:"allow_loopback,omitempty"`
 	Limits          Limits             `json:"limits,omitempty"`
 	AutoRedact      AutoRedactConfig   `json:"auto_redact,omitempty"`
+	CredentialSwaps []CredentialSwap   `json:"credential_swaps,omitempty"`
 	Rules           []Rule             `json:"rules,omitempty"`
 }
 
@@ -424,8 +425,18 @@ func Parse(raw []byte) (*Policy, []string, error) {
 	if len(p.Rules) > MaxPolicyRules {
 		return nil, nil, fmt.Errorf("proxy policy has %d rules (limit %d)", len(p.Rules), MaxPolicyRules)
 	}
+	if len(p.CredentialSwaps) > MaxCredentialSwaps {
+		return nil, nil, fmt.Errorf("proxy policy has %d credential_swaps (limit %d)", len(p.CredentialSwaps), MaxCredentialSwaps)
+	}
 
 	var warnings []string
+	seenSwapIDs := make(map[string]bool, len(p.CredentialSwaps))
+	seenSwapEnvs := make(map[string]bool, len(p.CredentialSwaps))
+	for i := range p.CredentialSwaps {
+		if err := validateAndCompileCredentialSwap(&p.CredentialSwaps[i], i, seenSwapIDs, seenSwapEnvs); err != nil {
+			return nil, nil, err
+		}
+	}
 	seenIDs := make(map[string]bool, len(p.Rules))
 	for i := range p.Rules {
 		w, err := validateAndCompileRule(&p.Rules[i], i, seenIDs)
@@ -601,14 +612,11 @@ func validateAndCompileRule(r *Rule, idx int, seenIDs map[string]bool) ([]string
 	if len(r.Hosts) == 0 {
 		return nil, fmt.Errorf("%s: hosts must contain at least one entry", label)
 	}
-	r.parsedHosts = make([]hostPattern, 0, len(r.Hosts))
-	for _, h := range r.Hosts {
-		hp, err := parseHostPattern(h, r.Action)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", label, err)
-		}
-		r.parsedHosts = append(r.parsedHosts, hp)
+	expandedHosts, err := expandHostPatterns(r.Hosts, r.Action)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", label, err)
 	}
+	r.parsedHosts = expandedHosts
 
 	for i, s := range r.Schemes {
 		low := strings.ToLower(strings.TrimSpace(s))
@@ -765,7 +773,7 @@ func EvaluateConnect(p *Policy, rawHost string, port int, sessionRules []Session
 			continue
 		}
 		hasAllowMatch = true
-		if r.TLSMode == TLSModePassthrough && !hasDenyAny && !hasAskMatch && p.ResponseReview != ResponseReviewAlways {
+		if r.TLSMode == TLSModePassthrough && !hasDenyAny && !hasAskMatch && p.ResponseReview != ResponseReviewAlways && !p.HasCredentialSwapForHost(canonHost) {
 			return Decision{
 				Action:          ActionAllow,
 				RuleID:          r.ID,

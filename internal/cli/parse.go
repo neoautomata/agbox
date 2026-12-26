@@ -112,6 +112,7 @@ func parseSetupArgs(args []string) (setupOpts, error) {
 
 type statusOpts struct {
 	AllowRoot bool
+	JSON      bool
 }
 
 func parseStatusArgs(args []string) (statusOpts, error) {
@@ -122,8 +123,10 @@ func parseStatusArgs(args []string) (statusOpts, error) {
 			return statusOpts{}, errHelp
 		case "--allow-root":
 			opts.AllowRoot = true
+		case "--json":
+			opts.JSON = true
 		default:
-			return statusOpts{}, fmt.Errorf("unknown status option: %s (expected --allow-root)", a)
+			return statusOpts{}, fmt.Errorf("unknown status option: %s (expected --json or --allow-root)", a)
 		}
 	}
 	return opts, nil
@@ -384,6 +387,8 @@ type runOpts struct {
 	Port            int
 	RemoteControl   bool
 	Cmd             string
+	SetupCmd        string
+	LockNet         bool
 	NoNet           bool
 	NetSpecs        []string
 	CPUs            string
@@ -397,6 +402,7 @@ type runOpts struct {
 	NoSkills        bool
 	NoRules         bool
 	NoAgentCache    bool
+	NoTripwire      bool
 	Remote          bool
 	NoRemote        bool
 	Proxy           bool
@@ -432,6 +438,7 @@ func parseRunArgs(args []string, defaultMask config.MaskMode, pathExists func(st
 	sawSession := false
 	sawPort := false
 	sawCmd := false
+	sawSetupCmd := false
 	sawCPUs := false
 	sawMemory := false
 	sawProxyPolicy := false
@@ -529,6 +536,17 @@ func parseRunArgs(args []string, defaultMask config.MaskMode, pathExists func(st
 			}
 			sawCmd = true
 			opts.Cmd = val
+			continue
+		}
+		if val, ok, err := consumeFlagValue(args, &i, "--setup-cmd"); ok {
+			if err != nil || val == "" {
+				return runOpts{}, errors.New("--setup-cmd requires a shell command string")
+			}
+			if sawSetupCmd {
+				return runOpts{}, errors.New("duplicate --setup-cmd flag")
+			}
+			sawSetupCmd = true
+			opts.SetupCmd = val
 			continue
 		}
 		if val, ok, err := consumeFlagValue(args, &i, "--net", "--net-rule"); ok {
@@ -636,6 +654,8 @@ func parseRunArgs(args []string, defaultMask config.MaskMode, pathExists func(st
 			opts.NoRules = true
 		case "--no-agent-cache", "--no-agent-override":
 			opts.NoAgentCache = true
+		case "--no-tripwire":
+			opts.NoTripwire = true
 		case "--remote":
 			opts.Remote = true
 		case "--no-remote":
@@ -646,6 +666,8 @@ func parseRunArgs(args []string, defaultMask config.MaskMode, pathExists func(st
 			opts.NoProxy = true
 		case "--proxy-opt-in":
 			opts.ProxyOptIn = true
+		case "--lock-net":
+			opts.LockNet = true
 		default:
 			if strings.HasPrefix(arg, "-") {
 				return runOpts{}, fmt.Errorf("unknown run option: %s ('agbox run --help')", arg)

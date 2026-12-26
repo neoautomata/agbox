@@ -21,7 +21,9 @@ import (
 	"agbox/internal/pathsec"
 	"agbox/internal/persist"
 	"agbox/internal/proxybridge"
+	"agbox/internal/proxypolicy"
 	"agbox/internal/remotebridge"
+	"agbox/internal/tripwire"
 	"agbox/internal/vcsfuse"
 )
 
@@ -315,10 +317,11 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 			initialHub := make([]vcsfuse.HubShareConfig, len(validated))
 			for idx, sh := range validated {
 				initialHub[idx] = vcsfuse.HubShareConfig{
-					GuestName: sh.GuestName,
-					HostPath:  sh.HostPath,
-					ReadOnly:  sh.ReadOnly,
-					VCSPolicy: sh.VCSPolicy,
+					GuestName:     sh.GuestName,
+					HostPath:      sh.HostPath,
+					ReadOnly:      sh.ReadOnly,
+					VCSPolicy:     sh.VCSPolicy,
+					ExposeSecrets: sh.ExposeSecrets,
 				}
 			}
 			if _, fErr := a.StartHub(wsDir, wsSock, wsPIDFile, initialHub, !willDetach); fErr != nil {
@@ -459,13 +462,20 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 
 	proxyBridge := false
 	proxyPolicyPath := ""
-	explicitProxy := opts.Proxy || opts.ProxyPolicy != "" || opts.ProxyOptIn || msb.HasNetProxySpec(opts.NetSpecs)
+	var credPlaceholders map[string]string
+	explicitProxy := opts.Proxy || opts.ProxyPolicy != "" || opts.ProxyOptIn || msb.HasNetProxySpec(opts.NetSpecs) || opts.LockNet
 	netDisablesDefaultProxy := opts.NoNet || hasNetNoneOrDenySpec(opts.NetSpecs)
 	wantProxy := a.Env.ProxyDefault && !netDisablesDefaultProxy
 	if explicitProxy {
 		wantProxy = true
 	} else if opts.NoProxy {
 		wantProxy = false
+	}
+	if opts.LockNet && opts.SetupCmd == "" {
+		return errors.New("--lock-net requires --setup-cmd")
+	}
+	if opts.LockNet && !wantProxy {
+		return errors.New("--lock-net requires the proxy bridge (omit --no-proxy)")
 	}
 	if wantProxy {
 		allowDisableOnFailure := !explicitProxy && (opts.MaskMode == config.MaskOff || opts.MaskMode == config.MaskAuto)
@@ -485,17 +495,32 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 			if pErr != nil {
 				return pErr
 			}
+			var credBindings []proxybridge.CredentialBinding
+			if proxyPolicyPath != "" {
+				if loadedPol, _, lErr := proxypolicy.LoadCheckedFile(proxyPolicyPath, opts.AllowRoot || a.Env.AllowRoot); lErr == nil && len(loadedPol.CredentialSwaps) > 0 {
+					credBindings, credPlaceholders, pErr = buildCredentialSwapBindings(loadedPol.CredentialSwaps, a.Getenv)
+					if pErr != nil {
+						return pErr
+					}
+				}
+			}
 			proxyDir := filepath.Join(runFilterDir, "proxy")
 			proxySock := filepath.Join(runFilterDir, "proxy.sock")
 			if err := config.EnsurePrivateDir(proxyDir); err != nil {
 				return err
 			}
 			netModeLabel := describeProxyNetMode(opts.NoNet, opts.NetSpecs)
-			if _, fErr := a.StartProxyBridge(proxyDir, proxySock, proxyPolicyPath, netModeLabel, !willDetach); fErr != nil {
+			var startErr error
+			if len(credBindings) > 0 && a.StartProxyBridgeWithCreds != nil {
+				_, startErr = a.StartProxyBridgeWithCreds(proxyDir, proxySock, proxyPolicyPath, netModeLabel, !willDetach, credBindings)
+			} else {
+				_, startErr = a.StartProxyBridge(proxyDir, proxySock, proxyPolicyPath, netModeLabel, !willDetach)
+			}
+			if startErr != nil {
 				if !allowDisableOnFailure {
-					return fmt.Errorf("proxy FUSE bridge failed for /home/agent/.agbox-proxy (%w). Fix FUSE or pass --no-proxy", fErr)
+					return fmt.Errorf("proxy FUSE bridge failed for /home/agent/.agbox-proxy (%w). Fix FUSE or pass --no-proxy", startErr)
 				}
-				a.warnf("Proxy FUSE bridge failed (%v). Disabling proxy bridge for this run.", fErr)
+				a.warnf("Proxy FUSE bridge failed (%v). Disabling proxy bridge for this run.", startErr)
 			} else {
 				proxyBridge = true
 				volumes = append(volumes, msb.VolumeSpec{
@@ -510,6 +535,11 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 
 	cpus := defaultStr(opts.CPUs, a.Env.CPUs)
 	memory := defaultStr(opts.Memory, a.Env.Memory)
+	if a.CheckHostFit != nil {
+		if fErr := a.CheckHostFit(memory, a.Env.DataDir, ""); fErr != nil {
+			return fErr
+		}
+	}
 	proxyOptIn := effectiveProxyOptIn(opts.NoNet, opts.NetSpecs, opts.ProxyOptIn)
 	meta.WorkspaceHub = workspaceHub
 	meta.RemoteBridge = remoteBridge
@@ -580,6 +610,11 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 	if opts.Profile != "" {
 		rootScripts = append(rootScripts, persist.BuildGuestProfileMountScript())
 	}
+	if !opts.NoTripwire && a.Env.DataDir != "" {
+		if twToks, twErr := tripwire.EnsureHostDecoyTokens(a.Env.DataDir); twErr == nil && len(twToks) >= 2 {
+			rootScripts = append(rootScripts, tripwire.BuildGuestDecoySetupScript(twToks[0], twToks[1]))
+		}
+	}
 	if err := a.runCoalescedGuestRootSetup(runCtx, runSandbox, rootScripts); err != nil {
 		return err
 	}
@@ -592,8 +627,37 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 			return err
 		}
 	}
-	if err := a.pushKeys(runCtx, runSandbox); err != nil {
+	if err := a.pushKeysWithPlaceholders(runCtx, runSandbox, credPlaceholders); err != nil {
 		return err
+	}
+
+	if opts.SetupCmd != "" {
+		a.logf("Running setup command inside %s...", runSandbox)
+		workDir := sessionWorkDir(meta.Shares)
+		setupInner := fmt.Sprintf("%s cd %s && exec sh -c %s", msb.KeyLoaderPrefix, msb.ShellQuote(workDir), msb.ShellQuote(opts.SetupCmd))
+		setupArgs := msb.BuildExecArgs(msb.ExecCmdOpts{
+			Sandbox: runSandbox,
+			User:    config.GuestUser,
+			Stream:  true,
+			NoStdin: true,
+			Env:     msb.GuestEnvFlags(),
+			Command: []string{"sh", "-c", setupInner},
+		})
+		res, sErr := a.MSB.Run(runCtx, msb.CommandRequest{
+			Args:   setupArgs,
+			Stdout: a.Stdout,
+			Stderr: a.Stderr,
+		})
+		if sErr != nil {
+			return formatMSBError("run --setup-cmd", res, sErr)
+		}
+		if opts.LockNet && proxyBridge {
+			proxySock := filepath.Join(runFilterDir, "proxy.sock")
+			if _, lErr := proxybridge.LockEgress(proxySock); lErr != nil {
+				return fmt.Errorf("lock proxy egress after setup: %w", lErr)
+			}
+			a.logf("Locked proxy egress for %s after setup command.", runSandbox)
+		}
 	}
 
 	detachedMarker := filepath.Join(runFilterDir, "detached")
@@ -640,8 +704,68 @@ func (a *appRuntime) ensureGuestUser(ctx context.Context, sandbox string) error 
 	return a.provisionGuestUser(ctx, sandbox)
 }
 
+func buildCredentialSwapBindings(swaps []proxypolicy.CredentialSwap, getenv func(string) string) ([]proxybridge.CredentialBinding, map[string]string, error) {
+	if len(swaps) == 0 || getenv == nil {
+		return nil, nil, nil
+	}
+	var bindings []proxybridge.CredentialBinding
+	placeholders := make(map[string]string)
+	for _, sw := range swaps {
+		val := getenv(sw.EnvVar)
+		if val == "" {
+			if sw.Required {
+				return nil, nil, fmt.Errorf("required credential swap env var %q is not set", sw.EnvVar)
+			}
+			continue
+		}
+		ph, err := proxybridge.GeneratePlaceholder()
+		if err != nil {
+			return nil, nil, err
+		}
+		bindings = append(bindings, proxybridge.CredentialBinding{
+			ID:          sw.ID,
+			EnvVar:      sw.EnvVar,
+			Placeholder: ph,
+			Secret:      val,
+			Hosts:       sw.Hosts,
+			Header:      sw.Header,
+			Format:      sw.Format,
+		})
+		placeholders[sw.EnvVar] = ph
+	}
+	return bindings, placeholders, nil
+}
+
 func (a *appRuntime) pushKeys(ctx context.Context, sandbox string) error {
-	script, count := msb.FormatEnvExports(a.Getenv, msb.DefaultPassthroughEnvVars)
+	return a.pushKeysWithPlaceholders(ctx, sandbox, nil)
+}
+
+func (a *appRuntime) pushKeysWithPlaceholders(ctx context.Context, sandbox string, placeholders map[string]string) error {
+	lookup := a.Getenv
+	if len(placeholders) > 0 {
+		orig := a.Getenv
+		lookup = func(k string) string {
+			if ph, ok := placeholders[k]; ok {
+				return ph
+			}
+			if orig != nil {
+				return orig(k)
+			}
+			return ""
+		}
+	}
+	vars := append([]string(nil), msb.DefaultPassthroughEnvVars...)
+	seen := make(map[string]bool, len(vars))
+	for _, v := range vars {
+		seen[v] = true
+	}
+	for k := range placeholders {
+		if !seen[k] {
+			vars = append(vars, k)
+			seen[k] = true
+		}
+	}
+	script, count := msb.FormatEnvExports(lookup, vars)
 	writeCmd := fmt.Sprintf(
 		"[ ! -L /home/agent ] || { echo 'agbox rejects symlinked /home/agent' >&2; exit 1; }; rm -f %s && umask 077 && cat > %s && chmod 0600 %s",
 		config.GuestKeysFile, config.GuestKeysFile, config.GuestKeysFile,

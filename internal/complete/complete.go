@@ -74,6 +74,10 @@ var allModes = []string{
 	"remove",
 	"prune",
 	"status",
+	"dashboard",
+	"scan",
+	"selftest",
+	"tripwire",
 	"help",
 }
 
@@ -93,9 +97,10 @@ var (
 	runFlags = []string{
 		"--name", "--persist", "--profile",
 		"-c", "--continue", "-s", "--session", "--conversation",
-		"--no-auth", "--no-skills", "--no-rules", "--no-agent-cache",
+		"--no-auth", "--no-skills", "--no-rules", "--no-agent-cache", "--no-tripwire",
 		"--remote", "--no-remote",
 		"--proxy", "--no-proxy", "--proxy-policy", "--proxy-opt-in",
+		"--setup-cmd", "--lock-net",
 		"--allow-root", "--share", "--share-hub", "--no-share-hub",
 		"--ro", "--rw", "--mask-vcs", "--vcs", "--vcs-hooks", "--no-mask",
 		"--serve", "--port", "--probe", "--remote-control", "-d", "--detach",

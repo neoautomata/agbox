@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1070,6 +1071,18 @@ func (a *appRuntime) status(ctx context.Context, args []string) error {
 	}
 	if err := a.verifyUser(opts.AllowRoot); err != nil {
 		return err
+	}
+	if opts.JSON {
+		if mErr := a.ensureMSB(); mErr != nil {
+			a.warnf("Could not initialize msb for status: %v", mErr)
+		}
+		snap, sErr := a.buildDashboardSnapshot(ctx)
+		if sErr != nil {
+			return sErr
+		}
+		raw, _ := json.MarshalIndent(snap, "", "  ")
+		a.outf("%s\n", string(raw))
+		return nil
 	}
 
 	c := a.outPalette()

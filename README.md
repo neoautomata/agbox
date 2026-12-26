@@ -149,7 +149,7 @@ By default, `agbox run` enables the host proxy bridge (`127.0.0.1:18080` in the 
 By default, `agbox run` mounts an empty `/workspace` Workspace Hub (`vcsfuse`) when VCS masking is active so you can attach shares live with `agbox share add`. Pass `--no-share-hub` to skip the empty hub when you pass zero paths. By default, `agbox run` also mounts the in-memory remote bridge (`/home/agent/.agbox-remote`) unless you pass `--no-remote` or set `AGBOX_REMOTE=0`. Under `--no-mask` or `AGBOX_MASK_VCS=auto`, `agbox` warns and disables the remote bridge when FUSE fails unless you pass `--remote`.
 
 1. **Workspace Hub.** An embedded FUSE Workspace Hub mounts each share at `/workspace/<name>` with `nosuid,nodev`. All host access uses `openat2` with `RESOLVE_BENEATH` and `RESOLVE_NO_SYMLINKS`.
-1. **VCS masking.** The default policy is `:mask`. It hides 22 VCS directory names and control files (`ENOENT`). It blocks writes to them at every depth (`EPERM`). Matching is case-insensitive.
+1. **VCS and secret-file masking.** The default policy is `:mask`. It hides 22 VCS directory names and control files (`ENOENT`), and hides sensitive project files such as `.env`, `.env.*`, `*.pem`, `*.key`, and `terraform.tfstate` (while keeping `.env.example` visible). Pass `:secrets` to expose sensitive project files inside a share. Matching is case-insensitive.
 1. **VCS hooks.** The `:vcs` policy exposes VCS metadata. It write-protects hooks and executable config files (`EPERM`). Writable hooks need `:vcs-hooks` on a writable share.
 1. **Path checks.** `pathsec.ValidateShare` resolves symlinks and rejects missing paths, overlapping paths, and control characters. Paths outside `$HOME` fail unless you set `AGBOX_ALLOW_OUTSIDE_HOME=1`.
 1. **Blocklist.** `agbox` rejects shares of VCS paths, credentials, agent state, shell configs, `DATA_DIR`, `MSB_HOME`, and system paths. It also rejects their parent directories, including `$HOME`.
@@ -210,22 +210,26 @@ agbox/
 │   ├── cli/           Argument parsers and mode execution. Main is the only export.
 │   ├── complete/      Shell completion engine and bash script generator.
 │   ├── config/        Environment settings, state files, run metadata, snapshot numbers.
+│   ├── dashboard/     Unified terminal dashboard and structured JSON status snapshots.
+│   ├── hostfit/       Pre-flight host RAM and disk fit checks before VM launch.
 │   ├── mounttab/      /proc/self/mountinfo parser and verified FUSE unmount.
 │   ├── msb/           Argument builders, network rules, categories, Runner interface.
-│   ├── pathsec/       Path validation, share parsing, blocklists, alias checks.
+│   ├── pathsec/       Path validation, share parsing, blocklists, sensitive-file matcher, alias checks.
 │   ├── persist/       Credential capture, agent cache, skills, rules, profiles.
-│   ├── proxybridge/   In-memory proxy FUSE bridge, ephemeral CA, MITM proxy, proxy.sock.
+│   ├── proxybridge/   In-memory proxy FUSE bridge, ephemeral CA, MITM proxy, credential swap, egress lock.
 │   ├── proxyclient/   Stateless guest TCP-to-FUSE forwarder (agbox-proxy on 127.0.0.1:18080).
-│   ├── proxypolicy/   Strict JSON HTTP/HTTPS proxy policy evaluator and fail-closed hot-reloader.
+│   ├── proxypolicy/   Strict JSON HTTP/HTTPS proxy policy evaluator, egress presets, policy diffs.
 │   ├── remotebridge/  In-memory FUSE virtual bridge and remote.sock control server.
 │   ├── remotebroker/  Host interactive approval broker, editor, and redacted audit log.
 │   ├── remoteclient/  In-VM agbox-remote CLI client.
 │   ├── remotedaemon/  Remote target daemon (agbox remote serve) with process isolation.
 │   ├── remotepolicy/  Strict JSON policy evaluator and fail-closed hot-reloader.
 │   ├── remoteproto/   Wire framing, TLS 1.3 mTLS, Vaudenay SAS, sanitizer, secret redactor.
+│   ├── scanner/       Offline security self-test and pre-share supply-chain and injection scanner.
 │   ├── service/       Template unit for systemd --user, mode 0600 specs, env-file parser.
 │   ├── termcolor/     TTY-aware ANSI color helpers respecting NO_COLOR and TERM=dumb.
-│   └── vcsfuse/       Workspace Hub, VCS and hook filter, control socket.
+│   ├── tripwire/      Subtle decoy credential generator and Aho-Corasick exfiltration matcher.
+│   └── vcsfuse/       Workspace Hub, VCS and sensitive-file filter, control socket.
 ├── AGBOX_ENV_RULES.md Default guest rules that install.sh and agbox setup install.
 ├── install.sh         Idempotent host check, static build, and atomic install (--remote-only supported).
 ├── test.sh            End-to-end verification harness.

@@ -55,8 +55,8 @@ Modes:
   agbox review [--allow-root] [options] [<HOST:PORT>]
       Review and approve HTTP/HTTPS proxy requests and remote commands in one terminal.
 
-  agbox proxy [--allow-root] policy <init|check|test> [...]
-      Create, validate, or dry-run HTTP/HTTPS proxy policy files.
+  agbox proxy [--allow-root] <policy|lock|unlock> [...]
+      Manage HTTP/HTTPS proxy policy files (init, check, test, diff, apply) and live egress lock.
 
   agbox run [options] [opencode|antigravity] [path[:opts]...]
       Restore a sandbox and mask VCS files and directories.
@@ -93,6 +93,9 @@ Modes:
         --remote-control     Run 'agy' with Remote Control for https://antigravity.google.com
         -d, --detach         Keep --remote-control or --serve running in the background
         --cmd "shell"        Run one command in the sandbox and exit
+        --setup-cmd "shell"  Run a setup command before the main command or agent session
+        --lock-net           Lock proxy egress immediately after --setup-cmd finishes
+        --no-tripwire        Disable planting subtle decoy credential files in the sandbox
         --no-net             Disable guest network access
         --net SPEC           Set network profile (public|none|proxy|private|host|all) or rule
         --cpus N             Override vCPU count for this run
@@ -115,8 +118,20 @@ Modes:
       Delete old unused agbox:v* snapshots, prune unused OCI images, and clean stale run directories.
       Keep the active base snapshot, agbox-base, persistent sandboxes, profiles, auth, skills, rules, and services.
 
-  agbox status [--allow-root]
+  agbox status [--allow-root] [--json]
       Show base settings, persistence, services, remote bridges, sandboxes, snapshots, and disk usage.
+
+  agbox dashboard [--allow-root] [--once] [--json]
+      Open the unified terminal dashboard for sandboxes, shares, proxy bridges, and alerts.
+
+  agbox scan [--allow-root] [--json] [--fail-high] [<DIR>]
+      Run an offline supply-chain, prompt-injection, and sensitive-file scan on a directory.
+
+  agbox selftest [--allow-root] [--json]
+      Run offline security self-tests against local agbox engines.
+
+  agbox tripwire [--allow-root] <status|rotate|add <TOKEN>> [--json]
+      Manage host decoy credential tokens planted in sandboxes.
 `
 }
 

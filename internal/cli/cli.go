@@ -30,6 +30,7 @@ import (
 
 	"agbox/internal/complete"
 	"agbox/internal/config"
+	"agbox/internal/hostfit"
 	"agbox/internal/mounttab"
 	"agbox/internal/msb"
 	"agbox/internal/proxybridge"
@@ -170,37 +171,39 @@ func defaultStr(v, fallback string) string {
 }
 
 type appRuntime struct {
-	Env                  config.Env
-	ExePath              string
-	MSB                  msb.Runner
-	MountCtl             mounttab.Controller
-	ServiceCtl           service.Controller
-	ServicePollInterval  time.Duration
-	ServiceFailThreshold int
-	NotifySystemd        func(state string)
-	CurrentUser          func() (string, error)
-	Stdin                io.Reader
-	Stdout               io.Writer
-	Stderr               io.Writer
-	Getenv               func(string) string
-	IsTTY                func() bool
-	GetEUID              func() int
-	GetEGID              func() int
-	SupportsXattr        func(path string, isDir bool) bool
-	TruncateFile         func(path string, size int64) error
-	FindHostTool         func(name string) (string, bool)
-	RunHostCmd           func(ctx context.Context, name string, args ...string) ([]byte, error)
-	Now                  func() time.Time
-	CheckKVM             func() error
-	CheckFUSE            func() error
-	PID                  int
-	StartFilter          func(srcDir, mntDir, pidFile string, dieWithParent bool) (int, error)
-	StartHub             func(mntDir, sockPath, pidFile string, initial []vcsfuse.HubShareConfig, dieWithParent bool) (int, error)
-	StartRemoteBridge    func(mntDir, sockPath, pidFile string, dieWithParent bool) (int, error)
-	StartProxyBridge     func(mntDir, sockPath, policyPath, netMode string, dieWithParent bool) (int, error)
-	WaitServeUI          func(ctx context.Context, port int, sandbox string) bool
-	ProbeServeUI         func(ctx context.Context, port int) bool
-	serveProbeClient     *http.Client
+	Env                       config.Env
+	ExePath                   string
+	MSB                       msb.Runner
+	MountCtl                  mounttab.Controller
+	ServiceCtl                service.Controller
+	ServicePollInterval       time.Duration
+	ServiceFailThreshold      int
+	NotifySystemd             func(state string)
+	CurrentUser               func() (string, error)
+	Stdin                     io.Reader
+	Stdout                    io.Writer
+	Stderr                    io.Writer
+	Getenv                    func(string) string
+	IsTTY                     func() bool
+	GetEUID                   func() int
+	GetEGID                   func() int
+	SupportsXattr             func(path string, isDir bool) bool
+	TruncateFile              func(path string, size int64) error
+	FindHostTool              func(name string) (string, bool)
+	RunHostCmd                func(ctx context.Context, name string, args ...string) ([]byte, error)
+	Now                       func() time.Time
+	CheckKVM                  func() error
+	CheckFUSE                 func() error
+	CheckHostFit              func(memorySpec, diskPath, diskSpec string) error
+	PID                       int
+	StartFilter               func(srcDir, mntDir, pidFile string, dieWithParent bool) (int, error)
+	StartHub                  func(mntDir, sockPath, pidFile string, initial []vcsfuse.HubShareConfig, dieWithParent bool) (int, error)
+	StartRemoteBridge         func(mntDir, sockPath, pidFile string, dieWithParent bool) (int, error)
+	StartProxyBridge          func(mntDir, sockPath, policyPath, netMode string, dieWithParent bool) (int, error)
+	StartProxyBridgeWithCreds func(mntDir, sockPath, policyPath, netMode string, dieWithParent bool, creds []proxybridge.CredentialBinding) (int, error)
+	WaitServeUI               func(ctx context.Context, port int, sandbox string) bool
+	ProbeServeUI              func(ctx context.Context, port int) bool
+	serveProbeClient          *http.Client
 }
 
 func newApp() (*appRuntime, error) {
@@ -260,6 +263,7 @@ func newApp() (*appRuntime, error) {
 	app.CheckFUSE = func() error {
 		return vcsfuse.CheckHostSupport(app.Env.DataDir)
 	}
+	app.CheckHostFit = hostfit.CheckHostResources
 	app.StartFilter = func(srcDir, mntDir, pidFile string, dieWithParent bool) (int, error) {
 		return vcsfuse.StartSubprocess(app.ExePath, srcDir, mntDir, pidFile, dieWithParent)
 	}
@@ -279,6 +283,13 @@ func newApp() (*appRuntime, error) {
 	}
 	app.StartProxyBridge = func(mntDir, sockPath, policyPath, netMode string, dieWithParent bool) (int, error) {
 		info, err := proxybridge.StartDaemon(app.ExePath, mntDir, sockPath, policyPath, netMode, dieWithParent)
+		if err != nil {
+			return 0, err
+		}
+		return info.PID, nil
+	}
+	app.StartProxyBridgeWithCreds = func(mntDir, sockPath, policyPath, netMode string, dieWithParent bool, creds []proxybridge.CredentialBinding) (int, error) {
+		info, err := proxybridge.StartDaemonWithCreds(app.ExePath, mntDir, sockPath, policyPath, netMode, dieWithParent, creds)
 		if err != nil {
 			return 0, err
 		}
@@ -840,8 +851,32 @@ func (a *appRuntime) dispatchParsed(ctx context.Context, globalOpts globalOpts) 
 		}
 	case "status":
 		err = a.status(ctx, rest)
+	case "scan":
+		err = a.scanMode(rest)
+		if errors.Is(err, errHelp) {
+			a.out(scanUsageText())
+			return 0
+		}
+	case "selftest":
+		err = a.selfTestMode(rest)
+		if errors.Is(err, errHelp) {
+			a.out(selfTestUsageText())
+			return 0
+		}
+	case "tripwire":
+		err = a.tripwireMode(rest)
+		if errors.Is(err, errHelp) {
+			a.out(tripwireUsageText())
+			return 0
+		}
+	case "dashboard":
+		err = a.dashboardMode(ctx, rest)
+		if errors.Is(err, errHelp) {
+			a.out(dashboardUsageText())
+			return 0
+		}
 	default:
-		a.errf("[agbox] ERROR: unknown mode %q (try: setup version completion create-base edit-base update auth skills rules profile share service remote review proxy run suspend resume stop remove prune status)\n", mode)
+		a.errf("[agbox] ERROR: unknown mode %q (try: setup version completion create-base edit-base update auth skills rules profile share service remote review proxy run suspend resume stop remove prune status scan selftest tripwire dashboard)\n", mode)
 		return 1
 	}
 

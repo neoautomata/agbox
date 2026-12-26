@@ -40,10 +40,11 @@ const (
 
 // HubShareConfig describes one directory or single-file share in WorkspaceHub.
 type HubShareConfig struct {
-	GuestName string           `json:"guest_name"`
-	HostPath  string           `json:"host_path"`
-	ReadOnly  bool             `json:"read_only"`
-	VCSPolicy config.VCSPolicy `json:"vcs_policy"`
+	GuestName     string           `json:"guest_name"`
+	HostPath      string           `json:"host_path"`
+	ReadOnly      bool             `json:"read_only"`
+	VCSPolicy     config.VCSPolicy `json:"vcs_policy"`
+	ExposeSecrets bool             `json:"expose_secrets,omitempty"`
 }
 
 // HubShareStatus reports the live state of one share in WorkspaceHub.
@@ -53,6 +54,7 @@ type HubShareStatus struct {
 	IsFile          bool             `json:"is_file"`
 	ReadOnly        bool             `json:"read_only"`
 	VCSPolicy       config.VCSPolicy `json:"vcs_policy"`
+	ExposeSecrets   bool             `json:"expose_secrets,omitempty"`
 	OpenWritableFDs int              `json:"open_writable_fds"`
 }
 
@@ -546,6 +548,7 @@ func (h *WorkspaceHub) validateAndPrepareSlot(cfg HubShareConfig) (*shareSlot, f
 		return nil, nil, syscall.Stat_t{}, syscall.Timespec{}, fmt.Errorf("stat directory share %q: %w", resolvedHost, sErr)
 	}
 	slot := newShareSlotWithIDMap(slotID, guestName, resolvedHost, false, "", pr, h.hidden, cfg.ReadOnly, policy, h.idMap)
+	slot.setExposeSecrets(cfg.ExposeSecrets)
 	slot.initDev = uint64(st.Dev)
 	slot.initIno = st.Ino
 	node := buildRootFilteredNode(pr, slot)

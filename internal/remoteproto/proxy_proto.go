@@ -28,6 +28,8 @@ type ProxyStatus struct {
 	SessionAllows  int    `json:"session_allows"`
 	SessionDenies  int    `json:"session_denies"`
 	PolicyWarnings int    `json:"policy_warnings,omitempty"`
+	Locked         bool   `json:"locked,omitempty"`
+	CredSwapCount  int    `json:"cred_swap_count,omitempty"`
 }
 
 // ProxyAskPayload carries one HTTP or HTTPS request awaiting operator review.

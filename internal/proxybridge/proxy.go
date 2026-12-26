@@ -266,7 +266,11 @@ func (b *Bridge) handleConnect(conn net.Conn, req *http.Request) {
 		return
 	}
 
-	if dec.Action == proxypolicy.ActionAllow && dec.TLSMode == proxypolicy.TLSModePassthrough {
+	if dec.Action == proxypolicy.ActionAllow && dec.TLSMode == proxypolicy.TLSModePassthrough && !b.credSwap.HasHost(canonHost) {
+		streamID := b.registerActiveStream("https", canonHost, port, func() {
+			_ = conn.Close()
+		})
+		defer b.unregisterActiveStream(streamID)
 		b.handlePassthroughTunnel(conn, canonHost, port, dec, p)
 		return
 	}
@@ -300,6 +304,11 @@ func (b *Bridge) handleConnect(conn net.Conn, req *http.Request) {
 	}
 	// Ignore deadline reset error because later reads surface any closed connection.
 	_ = tlsConn.SetDeadline(time.Time{})
+
+	streamID := b.registerActiveStream("https", canonHost, port, func() {
+		_ = tlsConn.Close()
+	})
+	defer b.unregisterActiveStream(streamID)
 
 	// Serve sequential HTTP/1.1 requests inside the MITM tunnel (no pipelining).
 	tlsBR := bufio.NewReaderSize(tlsConn, 8*1024)
@@ -482,7 +491,11 @@ func (b *Bridge) handlePlainHTTP(conn net.Conn, br *bufio.Reader, req *http.Requ
 				return
 			}
 		}
+		streamID := b.registerActiveStream("http", canonHost, port, func() {
+			_ = conn.Close()
+		})
 		keepAlive := b.processHTTPRequest(conn, "http", canonHost, port, req)
+		b.unregisterActiveStream(streamID)
 		if !keepAlive {
 			return
 		}
@@ -555,6 +568,11 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 			return false
 		}
 		bodyBytes = limited
+	}
+
+	if b.scanRequestTripwire(req.Method, canonHost, rawPath, req.URL.RawQuery, req.Header, bodyBytes) {
+		writeSimpleHTTPResponse(conn, http.StatusForbidden, proxyDenyBody)
+		return false
 	}
 
 	evalIn := proxypolicy.EvalInput{
@@ -640,11 +658,14 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 		outReq.ContentLength = int64(len(bodyBytes))
 	}
 	copyFilteredHeaders(outReq.Header, req.Header)
-	if reviewResp || p.AutoRedact.AutoRedactEnabled() {
-		// Avoid uninspectable compressed payloads when response review or auto-redaction applies.
-		if reviewResp {
-			outReq.Header.Del("Accept-Encoding")
-		}
+	credSwapped, csErr := b.credSwap.ApplyRequest(scheme, canonHost, rawPath, req.URL.RawQuery, outReq.Header, bodyBytes)
+	if csErr != nil {
+		writeSimpleHTTPResponse(conn, http.StatusForbidden, proxyDenyBody)
+		return false
+	}
+	if reviewResp || credSwapped || b.credSwap.HasHost(canonHost) {
+		// Avoid uninspectable compressed payloads when response review or credential swap applies.
+		outReq.Header.Del("Accept-Encoding")
 	}
 
 	transport := b.getUpstreamTransport(canonHost, dialIP, port, time.Duration(p.Limits.RequestTimeoutSec)*time.Second)
@@ -675,6 +696,31 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 	}
 
 	if !reviewResp {
+		if credSwapped || b.credSwap.HasHost(canonHost) {
+			ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+			if credSwapped && ce != "" && ce != "identity" && bodyAllowedForStatus(resp.StatusCode) && req.Method != http.MethodHead {
+				writeSimpleHTTPResponse(conn, http.StatusBadGateway, "agbox-proxy: compressed response rejected on credentialed request\n")
+				return false
+			}
+			maxRespBytes := p.Limits.MaxReviewResponseBytes
+			if maxRespBytes <= 0 {
+				maxRespBytes = proxypolicy.DefaultMaxReviewResponseBytes
+			}
+			respBody, wasEncoded, rErr := readInspectableResponseBody(resp, maxRespBytes)
+			if rErr != nil {
+				writeSimpleHTTPResponse(conn, http.StatusBadGateway, "agbox-proxy: credentialed response exceeds inspection limits\n")
+				return false
+			}
+			scrubbed, mod, sErr := b.credSwap.ScrubResponse(resp.Header, respBody)
+			if sErr != nil {
+				writeSimpleHTTPResponse(conn, http.StatusBadGateway, "agbox-proxy: upstream response leaked credential in header name\n")
+				return false
+			}
+			if err := writeBufferedHTTPResponse(conn, req.Method, resp, scrubbed, wasEncoded || mod); err != nil {
+				return false
+			}
+			return !req.Close && !resp.Close
+		}
 		if err := writeStreamingHTTPResponse(conn, req.Method, resp); err != nil {
 			return false
 		}
@@ -718,6 +764,15 @@ func (b *Bridge) processHTTPRequest(conn net.Conn, scheme, canonHost string, por
 	if err != nil {
 		writeSimpleHTTPResponse(conn, http.StatusBadGateway, "agbox-proxy: response cannot be inspected within review limits\n")
 		return false
+	}
+
+	if credSwapped || b.credSwap.HasHost(canonHost) {
+		var sErr error
+		respBody, _, sErr = b.credSwap.ScrubResponse(resp.Header, respBody)
+		if sErr != nil {
+			writeSimpleHTTPResponse(conn, http.StatusBadGateway, "agbox-proxy: upstream response leaked credential in header name\n")
+			return false
+		}
 	}
 
 	redactedCount := 0

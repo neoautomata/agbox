@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"agbox/internal/proxypolicy"
 	"agbox/internal/remotebridge"
 	"agbox/internal/remoteproto"
+	"agbox/internal/tripwire"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -81,15 +83,19 @@ Use ` + "`AGBOX_PROXY_URL`" + ` (` + "`http://127.0.0.1:18080`" + `) to route HT
 
 // Options configures one proxy bridge daemon instance.
 type Options struct {
-	MountPoint      string
-	SockPath        string
-	PolicyPath      string
-	NetMode         string
-	GuestUID        uint32
-	GuestGID        uint32
-	SelfExePath     string
-	UpstreamRootCAs *x509.CertPool
-	LookupIP        func(ctx context.Context, host string) ([]netip.Addr, error)
+	MountPoint         string
+	SockPath           string
+	PolicyPath         string
+	NetMode            string
+	GuestUID           uint32
+	GuestGID           uint32
+	SelfExePath        string
+	UpstreamRootCAs    *x509.CertPool
+	LookupIP           func(ctx context.Context, host string) ([]netip.Addr, error)
+	CredentialBindings []CredentialBinding
+	TripwireTokens     []string
+	TripwireAlertPath  string
+	OnTripwire         func(location string)
 }
 
 // DaemonInfo identifies a running proxy bridge background process.
@@ -151,12 +157,22 @@ type pendingRespReview struct {
 	replyCh chan *remoteproto.ProxyResponseDecisionPayload
 }
 
+type activeProxyStream struct {
+	id        uint64
+	scheme    string
+	canonHost string
+	port      int
+	closeFn   func()
+}
+
 // Bridge owns the in-memory proxy FUSE filesystem, multiplexed stream engine,
 // ephemeral CA, policy reloader, and proxy.sock control server.
 type Bridge struct {
 	opts     Options
 	ca       *EphemeralCA
 	reloader *proxypolicy.Reloader
+	credSwap *CredentialSwapper
+	tripwire *tripwire.Matcher
 
 	exeFile *os.File
 	exeSize uint64
@@ -172,16 +188,19 @@ type Bridge struct {
 	server    *fuse.Server
 	closeOnce sync.Once
 	fuseExit  atomic.Bool
+	locked    atomic.Bool
 
-	reqSeq atomic.Uint64
+	reqSeq    atomic.Uint64
+	streamSeq atomic.Uint64
 
-	mu           sync.Mutex
-	broker       *brokerSession
-	sessionRules []proxypolicy.SessionRule
-	confirmedIPs map[string]bool
-	pendingAsks  map[string]*pendingAsk
-	pendingPrivs map[string]*pendingPrivateIP
-	pendingRevs  map[string]*pendingRespReview
+	mu            sync.Mutex
+	broker        *brokerSession
+	sessionRules  []proxypolicy.SessionRule
+	confirmedIPs  map[string]bool
+	pendingAsks   map[string]*pendingAsk
+	pendingPrivs  map[string]*pendingPrivateIP
+	pendingRevs   map[string]*pendingRespReview
+	activeStreams map[uint64]*activeProxyStream
 
 	muxMu      sync.Mutex
 	mux        *MuxSession
@@ -231,6 +250,19 @@ func NewBridge(opts Options) (*Bridge, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load proxy policy: %w", err)
 	}
+	credSwap, err := NewCredentialSwapper(opts.CredentialBindings)
+	if err != nil {
+		return nil, fmt.Errorf("init credential swaps: %w", err)
+	}
+	twTokens := opts.TripwireTokens
+	if len(twTokens) == 0 && opts.SockPath != "" {
+		// Automatically load host tripwire tokens from DATA_DIR when present.
+		candidate := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(opts.SockPath))), tripwire.TokensFileName)
+		if loaded, lErr := tripwire.LoadTokensFile(candidate); lErr == nil && len(loaded) > 0 {
+			twTokens = loaded
+		}
+	}
+	twMatcher := tripwire.NewMatcher(twTokens)
 
 	var exeFile *os.File
 	var exeSize uint64
@@ -245,19 +277,22 @@ func NewBridge(opts Options) (*Bridge, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Bridge{
-		opts:         opts,
-		ca:           ca,
-		reloader:     rel,
-		exeFile:      exeFile,
-		exeSize:      exeSize,
-		ctx:          ctx,
-		cancel:       cancel,
-		confirmedIPs: make(map[string]bool),
-		pendingAsks:  make(map[string]*pendingAsk),
-		pendingPrivs: make(map[string]*pendingPrivateIP),
-		pendingRevs:  make(map[string]*pendingRespReview),
-		dnsCache:     make(map[string]dnsCacheEntry),
-		upTransports: make(map[upstreamTransportKey]*http.Transport),
+		opts:          opts,
+		ca:            ca,
+		reloader:      rel,
+		credSwap:      credSwap,
+		tripwire:      twMatcher,
+		exeFile:       exeFile,
+		exeSize:       exeSize,
+		ctx:           ctx,
+		cancel:        cancel,
+		confirmedIPs:  make(map[string]bool),
+		pendingAsks:   make(map[string]*pendingAsk),
+		pendingPrivs:  make(map[string]*pendingPrivateIP),
+		pendingRevs:   make(map[string]*pendingRespReview),
+		activeStreams: make(map[uint64]*activeProxyStream),
+		dnsCache:      make(map[string]dnsCacheEntry),
+		upTransports:  make(map[upstreamTransportKey]*http.Transport),
 	}
 	b.resetMuxLocked(nil)
 	return b, nil
@@ -405,10 +440,162 @@ func (b *Bridge) closeUpstreamTransports() {
 	}
 }
 
+func (b *Bridge) registerActiveStream(scheme, canonHost string, port int, closeFn func()) uint64 {
+	id := b.streamSeq.Add(1)
+	b.mu.Lock()
+	b.activeStreams[id] = &activeProxyStream{
+		id:        id,
+		scheme:    scheme,
+		canonHost: canonHost,
+		port:      port,
+		closeFn:   closeFn,
+	}
+	b.mu.Unlock()
+	return id
+}
+
+func (b *Bridge) unregisterActiveStream(id uint64) {
+	b.mu.Lock()
+	delete(b.activeStreams, id)
+	b.mu.Unlock()
+}
+
+// SetLocked toggles emergency egress lockdown. When locked, all proxy traffic is
+// denied immediately and all active streams are closed.
+func (b *Bridge) SetLocked(locked bool) {
+	b.locked.Store(locked)
+	if locked {
+		b.mu.Lock()
+		b.denyAllPendingLocked()
+		toClose := make([]func(), 0, len(b.activeStreams))
+		for id, st := range b.activeStreams {
+			if st.closeFn != nil {
+				toClose = append(toClose, st.closeFn)
+			}
+			delete(b.activeStreams, id)
+		}
+		b.mu.Unlock()
+		for _, fn := range toClose {
+			fn()
+		}
+		b.closeUpstreamTransports()
+	}
+}
+
+func (b *Bridge) triggerTripwire(location string) {
+	b.SetLocked(true)
+	alertPath := b.opts.TripwireAlertPath
+	if alertPath == "" && b.opts.SockPath != "" {
+		alertPath = filepath.Join(filepath.Dir(b.opts.SockPath), "tripwire.alert")
+	}
+	if alertPath != "" {
+		msg := fmt.Sprintf("time=%s location=%s\n", time.Now().UTC().Format(time.RFC3339), location)
+		_ = writeRegularNoFollow(alertPath, []byte(msg), 0o600)
+	}
+	if b.opts.OnTripwire != nil {
+		b.opts.OnTripwire(location)
+	}
+}
+
+func (b *Bridge) scanRequestTripwire(method, canonHost, rawPath, rawQuery string, hdr http.Header, body []byte) bool {
+	if b.tripwire == nil || b.tripwire.Count() == 0 {
+		return false
+	}
+	if _, hit := b.tripwire.FindString(rawPath); hit {
+		b.triggerTripwire(fmt.Sprintf("proxy request path %s %s", method, canonHost))
+		return true
+	}
+	if _, hit := b.tripwire.FindString(rawQuery); hit {
+		b.triggerTripwire(fmt.Sprintf("proxy request query %s %s", method, canonHost))
+		return true
+	}
+	for k, vals := range hdr {
+		if _, hit := b.tripwire.FindString(k); hit {
+			b.triggerTripwire(fmt.Sprintf("proxy request header %s %s", method, canonHost))
+			return true
+		}
+		for _, v := range vals {
+			if _, hit := b.tripwire.FindString(v); hit {
+				b.triggerTripwire(fmt.Sprintf("proxy request header %s %s", method, canonHost))
+				return true
+			}
+		}
+	}
+	if _, hit := b.tripwire.FindBytes(body); hit {
+		b.triggerTripwire(fmt.Sprintf("proxy request body %s %s", method, canonHost))
+		return true
+	}
+	return false
+}
+
+// IsLocked reports whether egress lockdown is active.
+func (b *Bridge) IsLocked() bool {
+	return b.locked.Load()
+}
+
+// RevokeDisallowedStreams re-checks the current policy and closes active streams
+// that the updated policy or lockdown now denies. It returns the closed count.
+func (b *Bridge) RevokeDisallowedStreams() int {
+	b.reloader.CheckReload()
+	p, denyAll, _ := b.reloader.Current()
+	if b.locked.Load() {
+		denyAll = true
+	}
+	b.mu.Lock()
+	sess := make([]proxypolicy.SessionRule, len(b.sessionRules))
+	copy(sess, b.sessionRules)
+	b.mu.Unlock()
+	return b.revokeDisallowedStreams(p, denyAll, sess)
+}
+
+func (b *Bridge) revokeDisallowedStreams(p *proxypolicy.Policy, denyAll bool, sess []proxypolicy.SessionRule) int {
+	b.mu.Lock()
+	var toClose []func()
+	for id, st := range b.activeStreams {
+		disallowed := denyAll
+		if !disallowed {
+			if st.scheme == "https" {
+				dec := proxypolicy.EvaluateConnect(p, st.canonHost, st.port, sess)
+				if dec.Action == proxypolicy.ActionDeny {
+					disallowed = true
+				}
+			} else {
+				dec := proxypolicy.Evaluate(p, proxypolicy.EvalInput{
+					Scheme: st.scheme,
+					Method: http.MethodGet,
+					Host:   st.canonHost,
+					Port:   st.port,
+					Path:   "/",
+				}, sess)
+				if dec.Action == proxypolicy.ActionDeny {
+					disallowed = true
+				}
+			}
+		}
+		if disallowed {
+			if st.closeFn != nil {
+				toClose = append(toClose, st.closeFn)
+			}
+			delete(b.activeStreams, id)
+		}
+	}
+	b.mu.Unlock()
+	for _, fn := range toClose {
+		fn()
+	}
+	if len(toClose) > 0 {
+		b.closeUpstreamTransports()
+	}
+	return len(toClose)
+}
+
 func (b *Bridge) snapshotPolicyAndSession() (*proxypolicy.Policy, bool, []proxypolicy.SessionRule) {
 	b.reloader.CheckReload()
 	// Ignore reloader warning slice because Status reports policy warnings separately.
 	p, denyAll, _ := b.reloader.Current()
+	if b.locked.Load() {
+		denyAll = true
+	}
 	b.mu.Lock()
 	sess := make([]proxypolicy.SessionRule, len(b.sessionRules))
 	copy(sess, b.sessionRules)
@@ -468,6 +655,8 @@ func (b *Bridge) Status() remoteproto.ProxyStatus {
 		SessionAllows:  allows,
 		SessionDenies:  denies,
 		PolicyWarnings: len(res.Warnings),
+		Locked:         b.locked.Load(),
+		CredSwapCount:  b.credSwap.Count(),
 	}
 }
 
@@ -779,6 +968,27 @@ func (b *Bridge) handleControlConn(conn *net.UnixConn, wantUID int) {
 		_, _ = remoteproto.WriteFrame(conn, "proxy_status", st, proxyStatusQueryMax)
 		return
 
+	case "lock":
+		b.SetLocked(true)
+		st := b.Status()
+		_ = conn.SetWriteDeadline(time.Now().Add(proxyStatusQueryTimeout))
+		_, _ = remoteproto.WriteFrame(conn, "proxy_status", st, proxyStatusQueryMax)
+		return
+
+	case "unlock":
+		b.SetLocked(false)
+		st := b.Status()
+		_ = conn.SetWriteDeadline(time.Now().Add(proxyStatusQueryTimeout))
+		_, _ = remoteproto.WriteFrame(conn, "proxy_status", st, proxyStatusQueryMax)
+		return
+
+	case "reload":
+		b.RevokeDisallowedStreams()
+		st := b.Status()
+		_ = conn.SetWriteDeadline(time.Now().Add(proxyStatusQueryTimeout))
+		_, _ = remoteproto.WriteFrame(conn, "proxy_status", st, proxyStatusQueryMax)
+		return
+
 	case "attach":
 		// Ignore deadline reset error because later stream reads surface any closed connection.
 		_ = conn.SetReadDeadline(time.Time{})
@@ -857,6 +1067,8 @@ func (b *Bridge) StatusLockedNoReloader() remoteproto.ProxyStatus {
 		Pending:       len(b.pendingAsks) + len(b.pendingPrivs) + len(b.pendingRevs),
 		SessionAllows: allows,
 		SessionDenies: denies,
+		Locked:        b.locked.Load(),
+		CredSwapCount: b.credSwap.Count(),
 	}
 }
 
@@ -1430,17 +1642,36 @@ func DialControl(sockPath string) (*net.UnixConn, error) {
 
 // QueryStatus queries the live status of one sandbox's proxy bridge over proxy.sock.
 func QueryStatus(sockPath string) (*remoteproto.ProxyStatus, error) {
+	return sendControlOp(sockPath, "status")
+}
+
+// LockEgress locks all proxy egress immediately and closes active streams.
+func LockEgress(sockPath string) (*remoteproto.ProxyStatus, error) {
+	return sendControlOp(sockPath, "lock")
+}
+
+// UnlockEgress lifts emergency proxy egress lockdown.
+func UnlockEgress(sockPath string) (*remoteproto.ProxyStatus, error) {
+	return sendControlOp(sockPath, "unlock")
+}
+
+// ReloadPolicy reloads the proxy policy file and revokes disallowed active streams.
+func ReloadPolicy(sockPath string) (*remoteproto.ProxyStatus, error) {
+	return sendControlOp(sockPath, "reload")
+}
+
+func sendControlOp(sockPath, op string) (*remoteproto.ProxyStatus, error) {
 	conn, err := DialControl(sockPath)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		// Ignore close error after status query completes.
+		// Ignore close error after control operation completes.
 		_ = conn.Close()
 	}()
 	// Ignore deadline error because WriteFrame and ReadFrame surface any socket error.
 	_ = conn.SetDeadline(time.Now().Add(proxyStatusQueryTimeout))
-	if _, err := remoteproto.WriteFrame(conn, "proxy", &remoteproto.ProxyBridgeMessage{Op: "status"}, proxyStatusQueryMax); err != nil {
+	if _, err := remoteproto.WriteFrame(conn, "proxy", &remoteproto.ProxyBridgeMessage{Op: op}, proxyStatusQueryMax); err != nil {
 		return nil, err
 	}
 	typ, payload, _, err := remoteproto.ReadFrame(conn, proxyStatusQueryMax)
@@ -1459,6 +1690,11 @@ func QueryStatus(sockPath string) (*remoteproto.ProxyStatus, error) {
 
 // StartDaemon spawns `agbox __filter -proxy` in the background and waits until mounted and ready.
 func StartDaemon(exePath, mountDir, sockPath, policyPath, netMode string, dieWithParent bool) (*DaemonInfo, error) {
+	return StartDaemonWithCreds(exePath, mountDir, sockPath, policyPath, netMode, dieWithParent, nil)
+}
+
+// StartDaemonWithCreds spawns `agbox __filter -proxy`, streaming optional credential bindings over stdin.
+func StartDaemonWithCreds(exePath, mountDir, sockPath, policyPath, netMode string, dieWithParent bool, creds []CredentialBinding) (*DaemonInfo, error) {
 	selfExe := exePath
 	if selfExe == "" {
 		var err error
@@ -1491,8 +1727,22 @@ func StartDaemon(exePath, mountDir, sockPath, policyPath, netMode string, dieWit
 	if netMode != "" {
 		args = append(args, "-net-mode", netMode)
 	}
+	var credStdin []byte
+	if len(creds) > 0 {
+		var mErr error
+		credStdin, mErr = json.Marshal(creds)
+		if mErr != nil {
+			_ = ef.Close()
+			return nil, fmt.Errorf("encode credential swap payload: %w", mErr)
+		}
+		args = append(args, "-cred-stdin")
+	}
 	cmd := exec.Command(selfExe, args...)
-	cmd.Stdin = nil
+	if len(credStdin) > 0 {
+		cmd.Stdin = bytes.NewReader(credStdin)
+	} else {
+		cmd.Stdin = nil
+	}
 	cmd.Stdout = nil
 	cmd.Stderr = ef
 	sysAttr := &syscall.SysProcAttr{}
@@ -1676,8 +1926,18 @@ func RunMain(args []string) int {
 	netMode := fsFlags.String("net-mode", "", "Sandbox network mode label")
 	guestUID := fsFlags.Uint("guest-uid", 1000, "Guest UID")
 	guestGID := fsFlags.Uint("guest-gid", 1000, "Guest GID")
+	credStdin := fsFlags.Bool("cred-stdin", false, "Read JSON credential swap bindings from stdin")
 	if err := fsFlags.Parse(args); err != nil {
 		return 2
+	}
+	var credBindings []CredentialBinding
+	if *credStdin {
+		var cErr error
+		credBindings, cErr = readCredentialBindingsStdin(os.Stdin)
+		if cErr != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "read credential swaps: %v\n", cErr)
+			return 1
+		}
 	}
 	if *mnt == "" || *sock == "" {
 		// Ignore stderr write error because the process exits with status 2 immediately.
@@ -1691,13 +1951,14 @@ func RunMain(args []string) int {
 		return 1
 	}
 	b, err := NewBridge(Options{
-		MountPoint:  *mnt,
-		SockPath:    *sock,
-		PolicyPath:  *policyPath,
-		NetMode:     *netMode,
-		GuestUID:    uint32(*guestUID),
-		GuestGID:    uint32(*guestGID),
-		SelfExePath: selfExe,
+		MountPoint:         *mnt,
+		SockPath:           *sock,
+		PolicyPath:         *policyPath,
+		NetMode:            *netMode,
+		GuestUID:           uint32(*guestUID),
+		GuestGID:           uint32(*guestGID),
+		SelfExePath:        selfExe,
+		CredentialBindings: credBindings,
 	})
 	if err != nil {
 		// Ignore stderr write error because the process exits with status 1 immediately.

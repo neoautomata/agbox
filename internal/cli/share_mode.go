@@ -230,10 +230,11 @@ func (a *appRuntime) addSandboxShare(ctx context.Context, opts shareOpts, runnin
 	if running {
 		sockPath := filepath.Join(runFilterDir, "ws.sock")
 		st, hErr := vcsfuse.AddHubShare(sockPath, vcsfuse.HubShareConfig{
-			GuestName: newTarget.GuestName,
-			HostPath:  newTarget.HostPath,
-			ReadOnly:  newTarget.ReadOnly,
-			VCSPolicy: newTarget.VCSPolicy,
+			GuestName:     newTarget.GuestName,
+			HostPath:      newTarget.HostPath,
+			ReadOnly:      newTarget.ReadOnly,
+			VCSPolicy:     newTarget.VCSPolicy,
+			ExposeSecrets: newTarget.ExposeSecrets,
 		})
 		if hErr != nil {
 			return hErr

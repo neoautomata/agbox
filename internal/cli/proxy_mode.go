@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -14,6 +15,7 @@ import (
 
 	"agbox/internal/config"
 	"agbox/internal/msb"
+	"agbox/internal/proxybridge"
 	"agbox/internal/proxypolicy"
 	"agbox/internal/remotebroker"
 	"agbox/internal/remoteproto"
@@ -43,9 +45,10 @@ Options:
 }
 
 func proxyUsageText() string {
-	return `Usage: agbox proxy [--allow-root] policy <init|check|test> [options]
+	return `Usage: agbox proxy [--allow-root] <policy|lock|unlock> [options]
 
-Manage HTTP/HTTPS proxy policy files (default: $DATA_DIR/proxy-policy.json).
+Manage HTTP/HTTPS proxy policy files (default: $DATA_DIR/proxy-policy.json)
+and live sandbox proxy egress lockdown.
 
 Subcommands:
   agbox proxy policy init [-o|--output <PATH>] [-f|--force]
@@ -56,6 +59,18 @@ Subcommands:
 
   agbox proxy policy test [--policy <PATH>] [--method <METHOD>] <URL>
       Dry-run one HTTP or HTTPS URL against the proxy policy.
+
+  agbox proxy policy diff [--json] <OLD_PATH> <NEW_PATH>
+      Compare two proxy policy files and report access impact.
+
+  agbox proxy policy apply [--dry-run] [--yes] [--target <PATH>] [--sandbox <NAME>] [--json] <NEW_PATH>
+      Preview and atomically apply a proxy policy, revoking disallowed active streams.
+
+  agbox proxy lock <SANDBOX>
+      Lock proxy egress immediately for a running sandbox and close active streams.
+
+  agbox proxy unlock <SANDBOX>
+      Lift emergency proxy egress lockdown for a running sandbox.
 `
 }
 
@@ -285,14 +300,20 @@ func (a *appRuntime) proxyMode(args []string) error {
 	if len(rest) == 0 {
 		return errHelp
 	}
-	if rest[0] != "policy" {
-		return fmt.Errorf("unknown proxy subcommand %q (expected policy)", rest[0])
+	switch rest[0] {
+	case "policy":
+		tail := rest[1:]
+		if allowRoot {
+			tail = append([]string{"--allow-root"}, tail...)
+		}
+		return a.proxyPolicy(tail)
+	case "lock":
+		return a.proxyLockToggle(rest[1:], allowRoot, true)
+	case "unlock":
+		return a.proxyLockToggle(rest[1:], allowRoot, false)
+	default:
+		return fmt.Errorf("unknown proxy subcommand %q (expected policy, lock, or unlock)", rest[0])
 	}
-	tail := rest[1:]
-	if allowRoot {
-		tail = append([]string{"--allow-root"}, tail...)
-	}
-	return a.proxyPolicy(tail)
 }
 
 func (a *appRuntime) proxyPolicy(args []string) error {
@@ -529,9 +550,214 @@ func (a *appRuntime) proxyPolicy(args []string) error {
 		a.outf("Decision: %s (reason=%s, review_response=%v, tls_mode=%s)\n", dec.Action, dec.Reason, dec.ReviewResponse, dec.TLSMode)
 		return nil
 
+	case "diff":
+		jsonOut := false
+		var paths []string
+		for i := 0; i < len(tail); i++ {
+			switch tail[i] {
+			case "-h", "--help":
+				return errHelp
+			case "--allow-root":
+				allowRoot = true
+			case "--json":
+				jsonOut = true
+			default:
+				if strings.HasPrefix(tail[i], "-") {
+					return fmt.Errorf("unknown proxy policy diff option %q", tail[i])
+				}
+				paths = append(paths, tail[i])
+			}
+		}
+		if err := a.verifyUser(allowRoot); err != nil {
+			return err
+		}
+		if len(paths) != 2 {
+			return errors.New("proxy policy diff requires <OLD_PATH> and <NEW_PATH>")
+		}
+		oldP, _, err := proxypolicy.LoadCheckedFile(paths[0], allowRoot)
+		if err != nil {
+			return fmt.Errorf("load old policy %s: %w", paths[0], err)
+		}
+		newP, _, err := proxypolicy.LoadCheckedFile(paths[1], allowRoot)
+		if err != nil {
+			return fmt.Errorf("load new policy %s: %w", paths[1], err)
+		}
+		diff := proxypolicy.DiffPolicies(oldP, newP)
+		if jsonOut {
+			enc, _ := json.MarshalIndent(diff, "", "  ")
+			a.outf("%s\n", string(enc))
+			return nil
+		}
+		a.outf("%s", proxypolicy.FormatDiff(diff))
+		return nil
+
+	case "apply":
+		dryRun := false
+		yes := false
+		jsonOut := false
+		targetPath := defaultPath
+		sandboxName := ""
+		var newPath string
+		for i := 0; i < len(tail); i++ {
+			if val, ok, err := consumeFlagValue(tail, &i, "--target"); ok {
+				if err != nil || strings.TrimSpace(val) == "" {
+					return errors.New("--target requires a file path")
+				}
+				targetPath = strings.TrimSpace(val)
+				continue
+			}
+			if val, ok, err := consumeFlagValue(tail, &i, "--sandbox"); ok {
+				if err != nil || strings.TrimSpace(val) == "" {
+					return errors.New("--sandbox requires a sandbox name")
+				}
+				norm := strings.TrimSpace(val)
+				if !strings.HasPrefix(norm, sandboxPrefix) {
+					norm = sandboxPrefix + norm
+				}
+				validSB, vErr := validateTargetRunSandbox(norm, "reload proxy policy on")
+				if vErr != nil {
+					return vErr
+				}
+				sandboxName = validSB
+				continue
+			}
+			switch tail[i] {
+			case "-h", "--help":
+				return errHelp
+			case "--allow-root":
+				allowRoot = true
+			case "-n", "--dry-run":
+				dryRun = true
+			case "-y", "--yes":
+				yes = true
+			case "--json":
+				jsonOut = true
+			default:
+				if strings.HasPrefix(tail[i], "-") {
+					return fmt.Errorf("unknown proxy policy apply option %q", tail[i])
+				}
+				if newPath != "" {
+					return fmt.Errorf("unexpected extra argument %q", tail[i])
+				}
+				newPath = tail[i]
+			}
+		}
+		if err := a.verifyUser(allowRoot); err != nil {
+			return err
+		}
+		if newPath == "" {
+			return errors.New("proxy policy apply requires <NEW_PATH>")
+		}
+		newP, warnings, err := proxypolicy.LoadCheckedFile(newPath, allowRoot)
+		if err != nil {
+			return fmt.Errorf("load new policy %s: %w", newPath, err)
+		}
+		for _, w := range warnings {
+			a.warnf("%s", w)
+		}
+		var oldP *proxypolicy.Policy
+		if _, stErr := os.Lstat(targetPath); stErr == nil {
+			oldP, _, err = proxypolicy.LoadCheckedFile(targetPath, allowRoot)
+			if err != nil {
+				return fmt.Errorf("load target policy %s: %w", targetPath, err)
+			}
+		} else {
+			oldP = proxypolicy.DefaultPolicy()
+		}
+		diff := proxypolicy.DiffPolicies(oldP, newP)
+		if dryRun {
+			if jsonOut {
+				enc, _ := json.MarshalIndent(diff, "", "  ")
+				a.outf("%s\n", string(enc))
+				return nil
+			}
+			a.outf("%s", proxypolicy.FormatDiff(diff))
+			return nil
+		}
+		if diff.ExpandsAccess && !yes {
+			return errors.New("policy change expands access. Pass --yes to confirm or --dry-run to preview")
+		}
+		rawBytes, err := os.ReadFile(newPath)
+		if err != nil {
+			return fmt.Errorf("read policy %s: %w", newPath, err)
+		}
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
+			return fmt.Errorf("create target directory: %w", err)
+		}
+		if err := writePolicyFileAtomic(targetPath, rawBytes); err != nil {
+			return fmt.Errorf("write target policy %s: %w", targetPath, err)
+		}
+		if sandboxName != "" {
+			dirID, dErr := runDirIDFromSandbox(sandboxName)
+			if dErr == nil {
+				sockPath := filepath.Join(a.Env.DataDir, "run", dirID, "proxy.sock")
+				if _, rErr := proxybridge.ReloadPolicy(sockPath); rErr != nil {
+					a.warnf("Policy saved, but live reload on %s failed: %v", sandboxName, rErr)
+				}
+			}
+		}
+		if jsonOut {
+			enc, _ := json.MarshalIndent(diff, "", "  ")
+			a.outf("%s\n", string(enc))
+			return nil
+		}
+		a.outf("%s", proxypolicy.FormatDiff(diff))
+		a.outf("Applied proxy policy to %s.\n", targetPath)
+		return nil
+
 	default:
-		return fmt.Errorf("unknown proxy policy subcommand %q (expected init, check, or test)", sub)
+		return fmt.Errorf("unknown proxy policy subcommand %q (expected init, check, test, diff, or apply)", sub)
 	}
+}
+
+func (a *appRuntime) proxyLockToggle(args []string, allowRoot bool, lock bool) error {
+	var sandbox string
+	for _, arg := range args {
+		switch arg {
+		case "-h", "--help":
+			return errHelp
+		case "--allow-root":
+			allowRoot = true
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return fmt.Errorf("unknown proxy lock option %q", arg)
+			}
+			if sandbox != "" {
+				return fmt.Errorf("unexpected extra argument %q", arg)
+			}
+			sandbox = arg
+		}
+	}
+	if err := a.verifyUser(allowRoot); err != nil {
+		return err
+	}
+	if sandbox == "" {
+		return errors.New("proxy lock/unlock requires a <SANDBOX> name")
+	}
+	if !strings.HasPrefix(sandbox, sandboxPrefix) {
+		sandbox = sandboxPrefix + sandbox
+	}
+	validSB, err := validateTargetRunSandbox(sandbox, "toggle proxy lock on")
+	if err != nil {
+		return err
+	}
+	dirID, err := runDirIDFromSandbox(validSB)
+	if err != nil {
+		return err
+	}
+	sockPath := filepath.Join(a.Env.DataDir, "run", dirID, "proxy.sock")
+	if lock {
+		if _, err := proxybridge.LockEgress(sockPath); err != nil {
+			return fmt.Errorf("lock proxy egress for %s: %w", validSB, err)
+		}
+		a.outf("Locked proxy egress for %s.\n", validSB)
+		return nil
+	}
+	if _, err := proxybridge.UnlockEgress(sockPath); err != nil {
+		return fmt.Errorf("unlock proxy egress for %s: %w", validSB, err)
+	}
+	a.outf("Unlocked proxy egress for %s.\n", validSB)
+	return nil
 }
 
 // resolveProxyPolicyPath determines the single-source-of-truth proxy policy file for agbox run.

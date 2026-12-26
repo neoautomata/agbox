@@ -603,9 +603,10 @@ type shareSlot struct {
 	hidden    map[string]struct{}
 	idMap     guestIDMap
 
-	readOnly  atomic.Bool
-	vcsPolicy atomic.Uint32
-	revoked   atomic.Bool
+	readOnly      atomic.Bool
+	vcsPolicy     atomic.Uint32
+	exposeSecrets atomic.Bool
+	revoked       atomic.Bool
 
 	renameMu sync.RWMutex
 
@@ -657,6 +658,16 @@ func (s *shareSlot) getVCSPolicy() config.VCSPolicy {
 func (s *shareSlot) setVCSPolicy(p config.VCSPolicy) {
 	if s != nil {
 		s.vcsPolicy.Store(vcsPolicyToUint32(p))
+	}
+}
+
+func (s *shareSlot) isExposeSecrets() bool {
+	return s != nil && s.exposeSecrets.Load()
+}
+
+func (s *shareSlot) setExposeSecrets(expose bool) {
+	if s != nil {
+		s.exposeSecrets.Store(expose)
 	}
 }
 
@@ -1222,7 +1233,14 @@ func (n *filteredNode) isReadOnly() bool {
 	return n.slot != nil && n.slot.isReadOnly()
 }
 
+func (n *filteredNode) isExposeSecrets() bool {
+	return n.slot != nil && n.slot.isExposeSecrets()
+}
+
 func (n *filteredNode) isHidden(name string) bool {
+	if !n.isExposeSecrets() && pathsec.IsSensitiveProjectFile(name) {
+		return true
+	}
 	if n.vcsPolicy() != config.VCSMask {
 		return false
 	}
@@ -3042,6 +3060,9 @@ func (d *filteredDir) Lookup(ctx context.Context, name string, out *fuse.EntryOu
 }
 
 func (d *filteredDir) isEntryHidden(name string) bool {
+	if (d.slot == nil || !d.slot.isExposeSecrets()) && pathsec.IsSensitiveProjectFile(name) {
+		return true
+	}
 	if d.slot != nil {
 		if d.slot.getVCSPolicy() != config.VCSMask {
 			return false
