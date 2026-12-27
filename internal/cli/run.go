@@ -100,20 +100,35 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 	if err := config.EnsurePrivateDir(a.Env.DataDir); err != nil {
 		return fmt.Errorf("prepare data dir: %w", err)
 	}
-	baseState, err := a.requireBase(ctx)
-	if err != nil {
-		return err
-	}
-
 	runSandbox := formatRunSandboxName(opts.Name, a.PID)
 	dirID, err := runDirIDFromSandbox(runSandbox)
 	if err != nil {
 		return err
 	}
 
-	lsRes, err := a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"ls"}})
-	if err != nil {
-		return formatMSBError("list sandboxes", lsRes, err)
+	// Run independent read-only msb queries (snap ls and ls) in parallel.
+	var (
+		baseState config.State
+		baseErr   error
+		lsRes     msb.CommandResult
+		lsErr     error
+		preWG     sync.WaitGroup
+	)
+	preWG.Add(2)
+	go func() {
+		defer preWG.Done()
+		baseState, baseErr = a.requireBase(ctx)
+	}()
+	go func() {
+		defer preWG.Done()
+		lsRes, lsErr = a.MSB.Run(ctx, msb.CommandRequest{Args: []string{"ls"}})
+	}()
+	preWG.Wait()
+	if baseErr != nil {
+		return baseErr
+	}
+	if lsErr != nil {
+		return formatMSBError("list sandboxes", lsRes, lsErr)
 	}
 	sandboxes := msb.ParseSandboxList(lsRes.Stdout)
 	sandboxes = a.reapOrphanRunsWithList(ctx, sandboxes)
@@ -295,6 +310,28 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 	var shareRecords []config.ShareRecord
 	workspaceHub := false
 
+	// Validate all FUSE daemon prerequisites synchronously so errors fail fast,
+	// then start ready daemons concurrently to overlap startup latency.
+	type fuseLaunch struct {
+		ready bool
+		fn    func() error
+		err   error
+	}
+	var (
+		hubLaunch    fuseLaunch
+		remoteLaunch fuseLaunch
+		proxyLaunch  fuseLaunch
+
+		wsDir, wsSock, wsPIDFile             string
+		remoteDir, remoteSock, remotePIDFile string
+		proxyDir, proxySock                  string
+		proxyPolicyPath                      string
+		netModeLabel                         string
+		credPlaceholders                     map[string]string
+		remoteAllowDisable                   bool
+		proxyAllowDisable                    bool
+	)
+
 	wantHub := useMask && (len(validated) > 0 || !opts.NoShareHub)
 	if wantHub {
 		if !dataDirSupportsFilter(a.Env.DataDir) {
@@ -308,9 +345,9 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 			}
 			a.warnf("FUSE Workspace Hub starter is nil. Mounting shares directly without VCS masking (AGBOX_MASK_VCS=auto).")
 		} else {
-			wsDir := filepath.Join(runFilterDir, "ws")
-			wsSock := filepath.Join(runFilterDir, "ws.sock")
-			wsPIDFile := filepath.Join(runFilterDir, "ws.pid")
+			wsDir = filepath.Join(runFilterDir, "ws")
+			wsSock = filepath.Join(runFilterDir, "ws.sock")
+			wsPIDFile = filepath.Join(runFilterDir, "ws.pid")
 			if err := config.EnsurePrivateDir(wsDir); err != nil {
 				return err
 			}
@@ -324,32 +361,154 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 					ExposeSecrets: sh.ExposeSecrets,
 				}
 			}
-			if _, fErr := a.StartHub(wsDir, wsSock, wsPIDFile, initialHub, !willDetach); fErr != nil {
-				if opts.MaskMode == config.MaskStrict || opts.ShareHub {
-					return fmt.Errorf("FUSE Workspace Hub failed for /workspace (%w). Fix FUSE or pass --no-mask", fErr)
+			hubLaunch = fuseLaunch{
+				ready: true,
+				fn: func() error {
+					_, fErr := a.StartHub(wsDir, wsSock, wsPIDFile, initialHub, !willDetach)
+					return fErr
+				},
+			}
+		}
+	}
+
+	explicitRemote := opts.Remote
+	wantRemote := a.Env.RemoteDefault
+	if opts.Remote {
+		wantRemote = true
+	} else if opts.NoRemote {
+		wantRemote = false
+	}
+	if wantRemote {
+		remoteAllowDisable = !explicitRemote && (opts.MaskMode == config.MaskOff || opts.MaskMode == config.MaskAuto)
+		if !dataDirSupportsRemoteBridge(a.Env.DataDir) {
+			if !remoteAllowDisable {
+				return fmt.Errorf("DATA_DIR (%s) contains unsupported characters for the remote FUSE bridge", a.Env.DataDir)
+			}
+			a.warnf("DATA_DIR (%s) contains characters unsupported by the remote FUSE bridge. Disabling remote bridge for this run.", a.Env.DataDir)
+		} else if a.StartRemoteBridge == nil {
+			if !remoteAllowDisable {
+				return errors.New("remote FUSE bridge starter is not configured")
+			}
+			a.warnf("Remote FUSE bridge starter is nil. Disabling remote bridge for this run.")
+		} else {
+			remoteDir = filepath.Join(runFilterDir, "remote")
+			remoteSock = filepath.Join(runFilterDir, "remote.sock")
+			remotePIDFile = filepath.Join(runFilterDir, "remote.pid")
+			if err := config.EnsurePrivateDir(remoteDir); err != nil {
+				return err
+			}
+			remoteLaunch = fuseLaunch{
+				ready: true,
+				fn: func() error {
+					_, fErr := a.StartRemoteBridge(remoteDir, remoteSock, remotePIDFile, !willDetach)
+					return fErr
+				},
+			}
+		}
+	}
+
+	explicitProxy := opts.Proxy || opts.ProxyPolicy != "" || opts.ProxyOptIn || msb.HasNetProxySpec(opts.NetSpecs) || opts.LockNet
+	netDisablesDefaultProxy := opts.NoNet || hasNetNoneOrDenySpec(opts.NetSpecs)
+	wantProxy := a.Env.ProxyDefault && !netDisablesDefaultProxy
+	if opts.NoProxy {
+		wantProxy = false
+	} else if explicitProxy {
+		wantProxy = true
+	}
+	if wantProxy {
+		proxyAllowDisable = !explicitProxy && (opts.MaskMode == config.MaskOff || opts.MaskMode == config.MaskAuto)
+		if !dataDirSupportsRemoteBridge(a.Env.DataDir) {
+			if !proxyAllowDisable {
+				return fmt.Errorf("DATA_DIR (%s) contains unsupported characters for the proxy FUSE bridge", a.Env.DataDir)
+			}
+			a.warnf("DATA_DIR (%s) contains characters unsupported by the proxy FUSE bridge. Disabling proxy bridge for this run.", a.Env.DataDir)
+		} else if a.StartProxyBridge == nil {
+			if !proxyAllowDisable {
+				return errors.New("proxy FUSE bridge starter is not configured")
+			}
+			a.warnf("Proxy FUSE bridge starter is nil. Disabling proxy bridge for this run.")
+		} else {
+			var pErr error
+			proxyPolicyPath, pErr = resolveProxyPolicyPath(opts.ProxyPolicy, a.Env.DataDir, opts.AllowRoot || a.Env.AllowRoot)
+			if pErr != nil {
+				return pErr
+			}
+			var credBindings []proxybridge.CredentialBinding
+			if proxyPolicyPath != "" {
+				loadedPol, _, lErr := proxypolicy.LoadCheckedFile(proxyPolicyPath, opts.AllowRoot || a.Env.AllowRoot)
+				if lErr != nil {
+					return fmt.Errorf("load proxy policy %s: %w", proxyPolicyPath, lErr)
 				}
-				a.warnf("FUSE Workspace Hub failed (%v). Mounting shares directly without VCS masking (AGBOX_MASK_VCS=auto).", fErr)
-			} else {
-				workspaceHub = true
-				volumes = append(volumes, msb.VolumeSpec{
-					HostPath:  wsDir,
-					GuestPath: msb.GuestWorkspace,
-					ReadOnly:  false,
-					StatVirt:  "off",
+				if len(loadedPol.CredentialSwaps) > 0 {
+					credBindings, credPlaceholders, pErr = buildCredentialSwapBindings(loadedPol.CredentialSwaps, a.Getenv)
+					if pErr != nil {
+						return pErr
+					}
+				}
+			}
+			if len(credBindings) > 0 && a.StartProxyBridgeWithCreds == nil {
+				return errors.New("proxy FUSE bridge starter with credentials is not configured")
+			}
+			proxyDir = filepath.Join(runFilterDir, "proxy")
+			proxySock = filepath.Join(runFilterDir, "proxy.sock")
+			if err := config.EnsurePrivateDir(proxyDir); err != nil {
+				return err
+			}
+			netModeLabel = describeProxyNetMode(opts.NoNet, opts.NetSpecs)
+			proxyLaunch = fuseLaunch{
+				ready: true,
+				fn: func() error {
+					if len(credBindings) > 0 {
+						_, startErr := a.StartProxyBridgeWithCreds(proxyDir, proxySock, proxyPolicyPath, netModeLabel, !willDetach, credBindings)
+						return startErr
+					}
+					_, startErr := a.StartProxyBridge(proxyDir, proxySock, proxyPolicyPath, netModeLabel, !willDetach)
+					return startErr
+				},
+			}
+		}
+	}
+
+	var fuseWG sync.WaitGroup
+	for _, launch := range []*fuseLaunch{&hubLaunch, &remoteLaunch, &proxyLaunch} {
+		if !launch.ready {
+			continue
+		}
+		l := launch
+		fuseWG.Add(1)
+		go func() {
+			defer fuseWG.Done()
+			l.err = l.fn()
+		}()
+	}
+	fuseWG.Wait()
+
+	if hubLaunch.ready {
+		if hubLaunch.err != nil {
+			if opts.MaskMode == config.MaskStrict || opts.ShareHub {
+				return fmt.Errorf("FUSE Workspace Hub failed for /workspace (%w). Fix FUSE or pass --no-mask", hubLaunch.err)
+			}
+			a.warnf("FUSE Workspace Hub failed (%v). Mounting shares directly without VCS masking (AGBOX_MASK_VCS=auto).", hubLaunch.err)
+		} else {
+			workspaceHub = true
+			volumes = append(volumes, msb.VolumeSpec{
+				HostPath:  wsDir,
+				GuestPath: msb.GuestWorkspace,
+				ReadOnly:  false,
+				StatVirt:  "off",
+			})
+			for idx, sh := range validated {
+				shareRecords = append(shareRecords, config.ShareRecord{
+					Index:         idx,
+					HostPath:      sh.HostPath,
+					GuestName:     sh.GuestName,
+					IsDir:         sh.IsDir,
+					Masked:        sh.IsDir && sh.VCSPolicy == config.VCSMask,
+					AccessMode:    shareAccessMode(sh.ReadOnly),
+					ReadOnly:      sh.ReadOnly,
+					VCSPolicy:     sh.VCSPolicy,
+					ExposeSecrets: sh.ExposeSecrets,
 				})
-				for idx, sh := range validated {
-					shareRecords = append(shareRecords, config.ShareRecord{
-						Index:         idx,
-						HostPath:      sh.HostPath,
-						GuestName:     sh.GuestName,
-						IsDir:         sh.IsDir,
-						Masked:        sh.IsDir && sh.VCSPolicy == config.VCSMask,
-						AccessMode:    shareAccessMode(sh.ReadOnly),
-						ReadOnly:      sh.ReadOnly,
-						VCSPolicy:     sh.VCSPolicy,
-						ExposeSecrets: sh.ExposeSecrets,
-					})
-				}
 			}
 		}
 	}
@@ -419,120 +578,38 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 	}
 
 	remoteBridge := false
-	explicitRemote := opts.Remote
-	wantRemote := a.Env.RemoteDefault
-	if opts.Remote {
-		wantRemote = true
-	} else if opts.NoRemote {
-		wantRemote = false
-	}
-	if wantRemote {
-		allowDisableOnFailure := !explicitRemote && (opts.MaskMode == config.MaskOff || opts.MaskMode == config.MaskAuto)
-		if !dataDirSupportsRemoteBridge(a.Env.DataDir) {
-			if !allowDisableOnFailure {
-				return fmt.Errorf("DATA_DIR (%s) contains unsupported characters for the remote FUSE bridge", a.Env.DataDir)
+	if remoteLaunch.ready {
+		if remoteLaunch.err != nil {
+			if !remoteAllowDisable {
+				return fmt.Errorf("remote FUSE bridge failed for /home/agent/.agbox-remote (%w). Fix FUSE or pass --no-remote", remoteLaunch.err)
 			}
-			a.warnf("DATA_DIR (%s) contains characters unsupported by the remote FUSE bridge. Disabling remote bridge for this run.", a.Env.DataDir)
-		} else if a.StartRemoteBridge == nil {
-			if !allowDisableOnFailure {
-				return errors.New("remote FUSE bridge starter is not configured")
-			}
-			a.warnf("Remote FUSE bridge starter is nil. Disabling remote bridge for this run.")
+			a.warnf("Remote FUSE bridge failed (%v). Disabling remote bridge for this run.", remoteLaunch.err)
 		} else {
-			remoteDir := filepath.Join(runFilterDir, "remote")
-			remoteSock := filepath.Join(runFilterDir, "remote.sock")
-			remotePIDFile := filepath.Join(runFilterDir, "remote.pid")
-			if err := config.EnsurePrivateDir(remoteDir); err != nil {
-				return err
-			}
-			if _, fErr := a.StartRemoteBridge(remoteDir, remoteSock, remotePIDFile, !willDetach); fErr != nil {
-				if !allowDisableOnFailure {
-					return fmt.Errorf("remote FUSE bridge failed for /home/agent/.agbox-remote (%w). Fix FUSE or pass --no-remote", fErr)
-				}
-				a.warnf("Remote FUSE bridge failed (%v). Disabling remote bridge for this run.", fErr)
-			} else {
-				remoteBridge = true
-				volumes = append(volumes, msb.VolumeSpec{
-					HostPath:  remoteDir,
-					GuestPath: remotebridge.GuestMountPath,
-					ReadOnly:  false,
-					StatVirt:  "off",
-				})
-			}
+			remoteBridge = true
+			volumes = append(volumes, msb.VolumeSpec{
+				HostPath:  remoteDir,
+				GuestPath: remotebridge.GuestMountPath,
+				ReadOnly:  false,
+				StatVirt:  "off",
+			})
 		}
 	}
 
 	proxyBridge := false
-	proxyPolicyPath := ""
-	var credPlaceholders map[string]string
-	explicitProxy := opts.Proxy || opts.ProxyPolicy != "" || opts.ProxyOptIn || msb.HasNetProxySpec(opts.NetSpecs) || opts.LockNet
-	netDisablesDefaultProxy := opts.NoNet || hasNetNoneOrDenySpec(opts.NetSpecs)
-	wantProxy := a.Env.ProxyDefault && !netDisablesDefaultProxy
-	if opts.NoProxy {
-		wantProxy = false
-	} else if explicitProxy {
-		wantProxy = true
-	}
-	if wantProxy {
-		allowDisableOnFailure := !explicitProxy && (opts.MaskMode == config.MaskOff || opts.MaskMode == config.MaskAuto)
-		if !dataDirSupportsRemoteBridge(a.Env.DataDir) {
-			if !allowDisableOnFailure {
-				return fmt.Errorf("DATA_DIR (%s) contains unsupported characters for the proxy FUSE bridge", a.Env.DataDir)
+	if proxyLaunch.ready {
+		if proxyLaunch.err != nil {
+			if !proxyAllowDisable {
+				return fmt.Errorf("proxy FUSE bridge failed for /home/agent/.agbox-proxy (%w). Fix FUSE or pass --no-proxy", proxyLaunch.err)
 			}
-			a.warnf("DATA_DIR (%s) contains characters unsupported by the proxy FUSE bridge. Disabling proxy bridge for this run.", a.Env.DataDir)
-		} else if a.StartProxyBridge == nil {
-			if !allowDisableOnFailure {
-				return errors.New("proxy FUSE bridge starter is not configured")
-			}
-			a.warnf("Proxy FUSE bridge starter is nil. Disabling proxy bridge for this run.")
+			a.warnf("Proxy FUSE bridge failed (%v). Disabling proxy bridge for this run.", proxyLaunch.err)
 		} else {
-			var pErr error
-			proxyPolicyPath, pErr = resolveProxyPolicyPath(opts.ProxyPolicy, a.Env.DataDir, opts.AllowRoot || a.Env.AllowRoot)
-			if pErr != nil {
-				return pErr
-			}
-			var credBindings []proxybridge.CredentialBinding
-			if proxyPolicyPath != "" {
-				loadedPol, _, lErr := proxypolicy.LoadCheckedFile(proxyPolicyPath, opts.AllowRoot || a.Env.AllowRoot)
-				if lErr != nil {
-					return fmt.Errorf("load proxy policy %s: %w", proxyPolicyPath, lErr)
-				}
-				if len(loadedPol.CredentialSwaps) > 0 {
-					credBindings, credPlaceholders, pErr = buildCredentialSwapBindings(loadedPol.CredentialSwaps, a.Getenv)
-					if pErr != nil {
-						return pErr
-					}
-				}
-			}
-			proxyDir := filepath.Join(runFilterDir, "proxy")
-			proxySock := filepath.Join(runFilterDir, "proxy.sock")
-			if err := config.EnsurePrivateDir(proxyDir); err != nil {
-				return err
-			}
-			netModeLabel := describeProxyNetMode(opts.NoNet, opts.NetSpecs)
-			var startErr error
-			if len(credBindings) > 0 {
-				if a.StartProxyBridgeWithCreds == nil {
-					return errors.New("proxy FUSE bridge starter with credentials is not configured")
-				}
-				_, startErr = a.StartProxyBridgeWithCreds(proxyDir, proxySock, proxyPolicyPath, netModeLabel, !willDetach, credBindings)
-			} else {
-				_, startErr = a.StartProxyBridge(proxyDir, proxySock, proxyPolicyPath, netModeLabel, !willDetach)
-			}
-			if startErr != nil {
-				if !allowDisableOnFailure {
-					return fmt.Errorf("proxy FUSE bridge failed for /home/agent/.agbox-proxy (%w). Fix FUSE or pass --no-proxy", startErr)
-				}
-				a.warnf("Proxy FUSE bridge failed (%v). Disabling proxy bridge for this run.", startErr)
-			} else {
-				proxyBridge = true
-				volumes = append(volumes, msb.VolumeSpec{
-					HostPath:  proxyDir,
-					GuestPath: proxybridge.GuestMountPath,
-					ReadOnly:  false,
-					StatVirt:  "off",
-				})
-			}
+			proxyBridge = true
+			volumes = append(volumes, msb.VolumeSpec{
+				HostPath:  proxyDir,
+				GuestPath: proxybridge.GuestMountPath,
+				ReadOnly:  false,
+				StatVirt:  "off",
+			})
 		}
 	}
 
@@ -589,10 +666,7 @@ func (a *appRuntime) runWithOpts(ctx context.Context, opts runOpts) error {
 		return formatMSBError("restore snapshot", res, err)
 	}
 
-	if err := a.ensureGuestUser(runCtx, runSandbox); err != nil {
-		return err
-	}
-	var rootScripts []string
+	rootScripts := []string{msb.EnsureGuestUserScript()}
 	if mountAgents {
 		rootScripts = append(rootScripts, persist.BuildGuestAgentsMountScript())
 	}

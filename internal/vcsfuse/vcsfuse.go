@@ -1754,6 +1754,11 @@ func (f *safeFile) Flush(ctx context.Context) syscall.Errno {
 }
 
 func (f *safeFile) Fsync(ctx context.Context, flags uint32) syscall.Errno {
+	if flags&1 != 0 {
+		return f.withFDRead(func(fd int) syscall.Errno {
+			return fs.ToErrno(unix.Fdatasync(fd))
+		})
+	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	if errno := f.checkAccessLocked(false); errno != 0 {
@@ -1958,7 +1963,11 @@ func (n *filteredNode) Lookup(ctx context.Context, name string, out *fuse.EntryO
 		return nil, fs.ToErrno(err)
 	}
 	out.FromStat(&st)
-	n.applyAttrMask(&out.Attr, joinRelPath(parentRel, name))
+	var childRel string
+	if n.vcsPolicy() == config.VCSAllow {
+		childRel = joinRelPath(parentRel, name)
+	}
+	n.applyAttrMask(&out.Attr, childRel)
 	return n.newChildInode(ctx, &st, &btime), 0
 }
 
@@ -2152,7 +2161,11 @@ func (n *filteredNode) Mkdir(ctx context.Context, name string, mode uint32, out 
 		return nil, fs.ToErrno(err)
 	}
 	out.FromStat(&st)
-	n.applyAttrMask(&out.Attr, joinRelPath(parentRel, name))
+	var childRel string
+	if n.vcsPolicy() == config.VCSAllow {
+		childRel = joinRelPath(parentRel, name)
+	}
+	n.applyAttrMask(&out.Attr, childRel)
 	return n.newChildInode(ctx, &st, &btime), 0
 }
 
@@ -2185,7 +2198,11 @@ func (n *filteredNode) Mknod(ctx context.Context, name string, mode uint32, _ ui
 		return nil, fs.ToErrno(err)
 	}
 	out.FromStat(&st)
-	n.applyAttrMask(&out.Attr, joinRelPath(parentRel, name))
+	var childRel string
+	if n.vcsPolicy() == config.VCSAllow {
+		childRel = joinRelPath(parentRel, name)
+	}
+	n.applyAttrMask(&out.Attr, childRel)
 	return n.newChildInode(ctx, &st, &btime), 0
 }
 
@@ -2979,7 +2996,7 @@ func (n *filteredNode) OpendirHandle(ctx context.Context, _ uint32) (fs.FileHand
 var _ fs.FileLookuper = (*filteredDir)(nil)
 
 type filteredDir struct {
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	node       *filteredNode
 	lookupFD   int
 	slot       *shareSlot
@@ -3042,24 +3059,24 @@ func (d *filteredDir) Lookup(ctx context.Context, name string, out *fuse.EntryOu
 	if d.isEntryHidden(name) {
 		return nil, syscall.ENOENT
 	}
-	d.mu.Lock()
+	d.mu.RLock()
 	if d.revokedErr != 0 {
 		errno := d.revokedErr
-		d.mu.Unlock()
+		d.mu.RUnlock()
 		return nil, errno
 	}
 	if d.slot != nil && (d.slot.isRevoked() || (d.isVCS.Load() && d.slot.getVCSPolicy() == config.VCSMask)) {
-		d.mu.Unlock()
+		d.mu.RUnlock()
 		return nil, syscall.ESTALE
 	}
 	if d.lookupFD < 0 || d.node == nil {
-		d.mu.Unlock()
+		d.mu.RUnlock()
 		return nil, syscall.EBADF
 	}
 	var st syscall.Stat_t
 	var btime syscall.Timespec
 	err := statAtNoFollow(d.lookupFD, name, &st, &btime)
-	d.mu.Unlock()
+	d.mu.RUnlock()
 	if err != nil {
 		return nil, fs.ToErrno(err)
 	}
@@ -3283,12 +3300,14 @@ func mountWithIDMap(srcDir, mntDir string, hiddenEntries []string, mapGuestIDs b
 		EntryTimeout:    &sec,
 		NegativeTimeout: &sec,
 		MountOptions: fuse.MountOptions{
-			FsName:        resolvedSrc,
-			Name:          "agboxfilter",
-			Options:       []string{"nosuid", "nodev"},
-			DirectMount:   pr.euid == 0,
-			MaxWrite:      fuseMaxWrite,
-			MaxBackground: fuseMaxBackground,
+			FsName:               resolvedSrc,
+			Name:                 "agboxfilter",
+			Options:              []string{"nosuid", "nodev"},
+			DirectMount:          pr.euid == 0,
+			MaxWrite:             fuseMaxWrite,
+			MaxReadAhead:         fuseMaxReadAhead,
+			MaxBackground:        fuseMaxBackground,
+			IgnoreSecurityLabels: true,
 		},
 	}
 

@@ -28,12 +28,13 @@ const (
 // EphemeralCA holds an in-memory per-sandbox ECDSA P-256 Root CA and
 // a shared per-sandbox ECDSA leaf keypair for fast, DoS-resistant MITM leaf minting.
 type EphemeralCA struct {
-	caCert  *x509.Certificate
-	caKey   *ecdsa.PrivateKey
-	caPEM   []byte
-	leafKey *ecdsa.PrivateKey
+	caCert    *x509.Certificate
+	caKey     *ecdsa.PrivateKey
+	caPEM     []byte
+	leafKey   *ecdsa.PrivateKey
+	ticketKey [32]byte
 
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	cache      map[string]*cachedLeaf
 	order      []string
 	inFlight   map[string]*leafMintCall
@@ -89,16 +90,26 @@ func NewEphemeralCA() (*EphemeralCA, error) {
 		return nil, fmt.Errorf("parse ephemeral CA certificate: %w", err)
 	}
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	var ticketKey [32]byte
+	if _, err := rand.Read(ticketKey[:]); err != nil {
+		return nil, fmt.Errorf("generate TLS ticket key: %w", err)
+	}
 	return &EphemeralCA{
 		caCert:     parsed,
 		caKey:      caKey,
 		caPEM:      caPEM,
 		leafKey:    leafKey,
+		ticketKey:  ticketKey,
 		cache:      make(map[string]*cachedLeaf, leafCertCacheMax),
 		inFlight:   make(map[string]*leafMintCall),
 		tokens:     leafMintBurst,
 		lastRefill: now,
 	}, nil
+}
+
+// SessionTicketKey returns the per-sandbox ephemeral TLS session ticket key.
+func (c *EphemeralCA) SessionTicketKey() [32]byte {
+	return c.ticketKey
 }
 
 // CertPEM returns the public PEM certificate bytes safe to expose to the guest.
@@ -128,6 +139,21 @@ func (c *EphemeralCA) LeafCertForHost(canonicalHost string) (*tls.Certificate, e
 		return nil, errors.New("canonical host must not be empty")
 	}
 	now := time.Now().UTC()
+
+	c.mu.RLock()
+	if entry, ok := c.cache[canonicalHost]; ok && now.Add(leafCertRenewWindow).Before(entry.notAfter) {
+		cert := entry.cert
+		atTail := len(c.order) > 0 && c.order[len(c.order)-1] == canonicalHost
+		c.mu.RUnlock()
+		if atTail {
+			return cert, nil
+		}
+		c.mu.Lock()
+		c.touchLRULocked(canonicalHost)
+		c.mu.Unlock()
+		return cert, nil
+	}
+	c.mu.RUnlock()
 
 	c.mu.Lock()
 	if entry, ok := c.cache[canonicalHost]; ok && now.Add(leafCertRenewWindow).Before(entry.notAfter) {

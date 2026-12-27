@@ -1828,3 +1828,42 @@ func TestBuildCategoriesScriptParallelBuildEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestGuestCacheEnvDefaultsAndEnsureUserScript(t *testing.T) {
+	prov := ProvisionGuestUserScript()
+	for _, want := range []string{
+		`export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/home/agent/.cache}"`,
+		`export GOCACHE="${GOCACHE:-/home/agent/.cache/go-build}"`,
+		`export GOMODCACHE="${GOMODCACHE:-/home/agent/go/pkg/mod}"`,
+		`export GOLANGCI_LINT_CACHE="${GOLANGCI_LINT_CACHE:-/home/agent/.cache/golangci-lint}"`,
+		`export GRADLE_USER_HOME="${GRADLE_USER_HOME:-/home/agent/.gradle}"`,
+		`export npm_config_cache="${npm_config_cache:-/home/agent/.cache/npm}"`,
+		`export PIP_CACHE_DIR="${PIP_CACHE_DIR:-/home/agent/.cache/pip}"`,
+		`export UV_CACHE_DIR="${UV_CACHE_DIR:-/home/agent/.cache/uv}"`,
+		`export RUFF_CACHE_DIR="${RUFF_CACHE_DIR:-/home/agent/.cache/ruff}"`,
+		`export MYPY_CACHE_DIR="${MYPY_CACHE_DIR:-/home/agent/.cache/mypy}"`,
+	} {
+		if !strings.Contains(prov, want) {
+			t.Errorf("ProvisionGuestUserScript missing %q", want)
+		}
+	}
+
+	ensure := EnsureGuestUserScript()
+	if !strings.Contains(ensure, "if ! id -u agent >/dev/null 2>&1; then") {
+		t.Error("EnsureGuestUserScript must guard provisioning with id -u agent check")
+	}
+	cmd := exec.Command("bash", "-n")
+	cmd.Stdin = strings.NewReader(ensure)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("EnsureGuestUserScript bash -n failed: %v (%s)", err, string(out))
+	}
+
+	rustCats, err := ResolveCategories([]string{"rust"})
+	if err != nil {
+		t.Fatalf("ResolveCategories(rust): %v", err)
+	}
+	rustScript := BuildCategoriesScript(rustCats)
+	if !strings.Contains(rustScript, "/etc/agbox-env.d/15-sccache.sh") || !strings.Contains(rustScript, `RUSTC_WRAPPER="${RUSTC_WRAPPER:-/usr/bin/sccache}"`) {
+		t.Error("rust category script must configure sccache RUSTC_WRAPPER env snippet")
+	}
+}

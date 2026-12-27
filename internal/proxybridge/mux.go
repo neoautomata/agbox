@@ -73,6 +73,7 @@ type MuxSession struct {
 	// Outbound rx queue of encoded frames waiting to be read by peer.
 	rxCond  *sync.Cond
 	rxQueue [][]byte
+	rxHead  int
 	rxBytes int64
 
 	// Incoming streams opened by peer.
@@ -109,6 +110,7 @@ func (s *MuxSession) Close() {
 	}
 	s.streams = make(map[uint32]*MuxStream)
 	s.rxQueue = nil
+	s.rxHead = 0
 	s.rxBytes = 0
 	close(s.doneCh)
 	s.rxCond.Broadcast()
@@ -177,10 +179,17 @@ func (s *MuxSession) FeedTx(data []byte) error {
 		s.mu.Unlock()
 		return net.ErrClosed
 	}
-	s.txParseBuf = append(s.txParseBuf, data...)
+	// Parse directly from data when no partial frame is buffered to avoid an extra copy.
+	buf := data
+	usingParseBuf := false
+	if len(s.txParseBuf) > 0 {
+		s.txParseBuf = append(s.txParseBuf, data...)
+		buf = s.txParseBuf
+		usingParseBuf = true
+	}
 	off := 0
-	for !s.closed && len(s.txParseBuf)-off >= MuxHeaderBytes {
-		hdr := s.txParseBuf[off : off+MuxHeaderBytes]
+	for !s.closed && len(buf)-off >= MuxHeaderBytes {
+		hdr := buf[off : off+MuxHeaderBytes]
 		streamID := binary.BigEndian.Uint32(hdr[0:4])
 		frameType := hdr[4]
 		payloadLen := binary.BigEndian.Uint32(hdr[5:9])
@@ -191,13 +200,13 @@ func (s *MuxSession) FeedTx(data []byte) error {
 			return fmt.Errorf("mux frame payload %d exceeds limit %d", payloadLen, MuxMaxFramePayload)
 		}
 		total := MuxHeaderBytes + int(payloadLen)
-		if len(s.txParseBuf)-off < total {
+		if len(buf)-off < total {
 			break
 		}
 		var payload []byte
 		if payloadLen > 0 {
-			payload = make([]byte, payloadLen)
-			copy(payload, s.txParseBuf[off+MuxHeaderBytes:off+total])
+			// dispatchFrameLocked consumes payload synchronously before returning.
+			payload = buf[off+MuxHeaderBytes : off+total]
 		}
 		off += total
 
@@ -213,13 +222,17 @@ func (s *MuxSession) FeedTx(data []byte) error {
 			return net.ErrClosed
 		}
 	}
-	if off > 0 {
-		if off == len(s.txParseBuf) {
-			s.txParseBuf = s.txParseBuf[:0]
-		} else {
-			rem := copy(s.txParseBuf, s.txParseBuf[off:])
-			s.txParseBuf = s.txParseBuf[:rem]
+	if usingParseBuf {
+		if off > 0 {
+			if off == len(s.txParseBuf) {
+				s.txParseBuf = s.txParseBuf[:0]
+			} else {
+				rem := copy(s.txParseBuf, s.txParseBuf[off:])
+				s.txParseBuf = s.txParseBuf[:rem]
+			}
 		}
+	} else if off < len(data) {
+		s.txParseBuf = append(s.txParseBuf[:0], data[off:]...)
 	}
 	s.mu.Unlock()
 	return nil
@@ -300,9 +313,13 @@ func (s *MuxSession) dispatchFrameLocked(streamID uint32, frameType uint8, paylo
 }
 
 func (s *MuxSession) enqueueFrame(streamID uint32, frameType uint8, payload []byte) error {
+	frame, err := EncodeMuxFrame(streamID, frameType, payload)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.enqueueFrameLocked(streamID, frameType, payload)
+	return s.enqueueEncodedLocked(frame)
 }
 
 func (s *MuxSession) enqueueFrameLocked(streamID uint32, frameType uint8, payload []byte) error {
@@ -312,6 +329,13 @@ func (s *MuxSession) enqueueFrameLocked(streamID uint32, frameType uint8, payloa
 	frame, err := EncodeMuxFrame(streamID, frameType, payload)
 	if err != nil {
 		return err
+	}
+	return s.enqueueEncodedLocked(frame)
+}
+
+func (s *MuxSession) enqueueEncodedLocked(frame []byte) error {
+	if s.closed {
+		return net.ErrClosed
 	}
 	if s.globalBytes.Add(int64(len(frame))) > MuxGlobalMemoryCap {
 		s.globalBytes.Add(-int64(len(frame)))
@@ -335,10 +359,10 @@ func (s *MuxSession) ReadRx(dst []byte, waitDur time.Duration) (int, error) {
 	defer s.mu.Unlock()
 
 	if waitDur < 0 {
-		for len(s.rxQueue) == 0 && !s.closed {
+		for s.rxHead >= len(s.rxQueue) && !s.closed {
 			s.rxCond.Wait()
 		}
-	} else if len(s.rxQueue) == 0 && !s.closed && waitDur > 0 {
+	} else if s.rxHead >= len(s.rxQueue) && !s.closed && waitDur > 0 {
 		timer := time.AfterFunc(waitDur, func() {
 			s.mu.Lock()
 			s.rxCond.Broadcast()
@@ -348,10 +372,10 @@ func (s *MuxSession) ReadRx(dst []byte, waitDur time.Duration) (int, error) {
 		timer.Stop()
 	}
 
-	if s.closed && len(s.rxQueue) == 0 {
+	if s.closed && s.rxHead >= len(s.rxQueue) {
 		return 0, io.EOF
 	}
-	if len(s.rxQueue) == 0 {
+	if s.rxHead >= len(s.rxQueue) {
 		if len(dst) >= MuxHeaderBytes {
 			// Empty keepalive payload never exceeds MuxMaxFramePayload, so encoding cannot fail.
 			ka, _ := EncodeMuxFrame(0, MuxFrameKeepalive, nil)
@@ -362,21 +386,27 @@ func (s *MuxSession) ReadRx(dst []byte, waitDur time.Duration) (int, error) {
 	}
 
 	written := 0
-	for len(s.rxQueue) > 0 && written < len(dst) {
-		head := s.rxQueue[0]
+	for s.rxHead < len(s.rxQueue) && written < len(dst) {
+		head := s.rxQueue[s.rxHead]
 		n := copy(dst[written:], head)
 		written += n
 		s.rxBytes -= int64(n)
 		s.globalBytes.Add(-int64(n))
 		if n < len(head) {
-			s.rxQueue[0] = head[n:]
+			s.rxQueue[s.rxHead] = head[n:]
 			break
 		}
-		s.rxQueue[0] = nil
-		s.rxQueue = s.rxQueue[1:]
+		s.rxQueue[s.rxHead] = nil
+		s.rxHead++
 	}
-	if len(s.rxQueue) == 0 {
+	if s.rxHead >= len(s.rxQueue) {
 		s.rxQueue = s.rxQueue[:0]
+		s.rxHead = 0
+	} else if s.rxHead >= 64 && s.rxHead*2 >= len(s.rxQueue) {
+		rem := copy(s.rxQueue, s.rxQueue[s.rxHead:])
+		clear(s.rxQueue[rem:])
+		s.rxQueue = s.rxQueue[:rem]
+		s.rxHead = 0
 	}
 	return written, nil
 }

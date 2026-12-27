@@ -35,7 +35,8 @@ const (
 	hubSubtreeTimeout  = time.Second
 	hubNegativeTimeout = time.Second
 	fuseMaxWrite       = 1 << 20
-	fuseMaxBackground  = 64
+	fuseMaxReadAhead   = 1 << 20
+	fuseMaxBackground  = 128
 )
 
 // HubShareConfig describes one directory or single-file share in WorkspaceHub.
@@ -1141,12 +1142,14 @@ func mountWorkspaceHubWithOptions(mntDir, sockPath string, initial []HubShareCon
 		EntryTimeout:    &subtreeTTL,
 		NegativeTimeout: &negTTL,
 		MountOptions: fuse.MountOptions{
-			FsName:        "agbox-workspace-hub",
-			Name:          "agboxhub",
-			Options:       []string{"nosuid", "nodev"},
-			DirectMount:   hub.euid == 0,
-			MaxWrite:      fuseMaxWrite,
-			MaxBackground: fuseMaxBackground,
+			FsName:               "agbox-workspace-hub",
+			Name:                 "agboxhub",
+			Options:              []string{"nosuid", "nodev"},
+			DirectMount:          hub.euid == 0,
+			MaxWrite:             fuseMaxWrite,
+			MaxReadAhead:         fuseMaxReadAhead,
+			MaxBackground:        fuseMaxBackground,
+			IgnoreSecurityLabels: true,
 		},
 	}
 

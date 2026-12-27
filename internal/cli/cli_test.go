@@ -245,6 +245,7 @@ type recordedCall struct {
 }
 
 type fakeMSBRunner struct {
+	mu           sync.Mutex
 	calls        []recordedCall
 	sandboxes    string
 	snapshots    string
@@ -356,6 +357,7 @@ func (f *fakeMSBRunner) Run(ctx context.Context, req msb.CommandRequest) (msb.Co
 		}
 		stdinStr = string(raw)
 	}
+	f.mu.Lock()
 	f.calls = append(f.calls, recordedCall{
 		Args:   slices.Clone(req.Args),
 		Stdin:  stdinStr,
@@ -377,27 +379,33 @@ func (f *fakeMSBRunner) Run(ctx context.Context, req msb.CommandRequest) (msb.Co
 			}
 		}
 		if execCommandRequiresRoot(cmdStr) && effectiveUser != "root" {
+			f.mu.Unlock()
 			return msb.CommandResult{
 				Stderr:   "mount: must be superuser",
 				ExitCode: 1,
 			}, fmt.Errorf("guest command requires root (got user=%s)", effectiveUser)
 		}
 	}
+	ctxHandler := f.ctxHandler
+	handler := f.handler
+	sandboxes := f.sandboxes
+	snapshots := f.snapshots
+	f.mu.Unlock()
 
-	if f.ctxHandler != nil {
-		return f.ctxHandler(ctx, req)
+	if ctxHandler != nil {
+		return ctxHandler(ctx, req)
 	}
-	if f.handler != nil {
-		return f.handler(req)
+	if handler != nil {
+		return handler(req)
 	}
 	if len(req.Args) >= 1 && req.Args[0] == "--version" {
 		return msb.CommandResult{Stdout: "msb 0.7.14\n"}, nil
 	}
 	if len(req.Args) >= 1 && req.Args[0] == "ls" {
-		return msb.CommandResult{Stdout: f.sandboxes}, nil
+		return msb.CommandResult{Stdout: sandboxes}, nil
 	}
 	if len(req.Args) >= 2 && req.Args[0] == "snap" && req.Args[1] == "ls" {
-		return msb.CommandResult{Stdout: f.snapshots}, nil
+		return msb.CommandResult{Stdout: snapshots}, nil
 	}
 	if len(req.Args) >= 1 && req.Args[0] == "exec" && slices.Contains(req.Args, "echo SMOKE-OK; id -u") {
 		return msb.CommandResult{Stdout: "SMOKE-OK\n0\n"}, nil

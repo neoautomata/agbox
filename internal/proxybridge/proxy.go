@@ -239,6 +239,29 @@ func parseHostPortStrict(hostPort string, defaultPort int) (string, int, error) 
 	return canon, port, nil
 }
 
+// mitmServerTLSConfig builds a per-CONNECT TLS config that enforces SNI
+// pinning and shares the sandbox ephemeral session ticket key for resumption.
+func (b *Bridge) mitmServerTLSConfig(canonHost string, leafCert *tls.Certificate) *tls.Config {
+	tlsCfg := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{*leafCert},
+		NextProtos:   []string{"http/1.1"},
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if hello.ServerName != "" {
+				sniHost, _, sniErr := proxypolicy.CanonicalizeHost(hello.ServerName)
+				if sniErr != nil || sniHost != canonHost {
+					return nil, errors.New("TLS SNI does not match CONNECT host")
+				}
+			}
+			return nil, nil
+		},
+	}
+	if b != nil && b.ca != nil {
+		tlsCfg.SetSessionTicketKeys([][32]byte{b.ca.SessionTicketKey()})
+	}
+	return tlsCfg
+}
+
 func (b *Bridge) handleConnect(conn net.Conn, req *http.Request) {
 	target := req.Host
 	if target == "" {
@@ -284,20 +307,7 @@ func (b *Bridge) handleConnect(conn net.Conn, req *http.Request) {
 	if err != nil {
 		return
 	}
-	tlsCfg := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{*leafCert},
-		NextProtos:   []string{"http/1.1"},
-		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			if hello.ServerName != "" {
-				sniHost, _, sniErr := proxypolicy.CanonicalizeHost(hello.ServerName)
-				if sniErr != nil || sniHost != canonHost {
-					return nil, errors.New("TLS SNI does not match CONNECT host")
-				}
-			}
-			return nil, nil
-		},
-	}
+	tlsCfg := b.mitmServerTLSConfig(canonHost, leafCert)
 	tlsConn := tls.Server(conn, tlsCfg)
 	// Ignore deadline error because Handshake surfaces any connection failure.
 	_ = tlsConn.SetDeadline(time.Now().Add(proxyReadHeaderTimeout))

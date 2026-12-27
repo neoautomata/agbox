@@ -1825,3 +1825,81 @@ func TestMuxStreamCloseWriteHalfClose(t *testing.T) {
 		t.Fatalf("server error: %v", err)
 	}
 }
+
+func TestMITMSessionResumptionEnforcesSNIPinning(t *testing.T) {
+	ca, err := NewEphemeralCA()
+	if err != nil {
+		t.Fatalf("NewEphemeralCA: %v", err)
+	}
+	const canonHost = "api.example.com"
+	leafCert, err := ca.LeafCertForHost(canonHost)
+	if err != nil {
+		t.Fatalf("LeafCertForHost: %v", err)
+	}
+	bridge := &Bridge{ca: ca}
+	clientCache := tls.NewLRUClientSessionCache(16)
+
+	handshake := func(sni string) (bool, error) {
+		cConn, sConn := net.Pipe()
+		srvTLS := tls.Server(sConn, bridge.mitmServerTLSConfig(canonHost, leafCert))
+		cliTLS := tls.Client(cConn, &tls.Config{
+			ServerName:         sni,
+			InsecureSkipVerify: true, // Unit test uses ephemeral test CA.
+			ClientSessionCache: clientCache,
+			MinVersion:         tls.VersionTLS12,
+		})
+
+		srvErrCh := make(chan error, 1)
+		go func() {
+			_ = srvTLS.SetDeadline(time.Now().Add(5 * time.Second))
+			if err := srvTLS.Handshake(); err != nil {
+				_ = sConn.Close()
+				srvErrCh <- err
+				return
+			}
+			var buf [1]byte
+			if _, err := srvTLS.Read(buf[:]); err == nil {
+				_, _ = srvTLS.Write(buf[:])
+			}
+			_ = sConn.Close()
+			srvErrCh <- nil
+		}()
+
+		_ = cliTLS.SetDeadline(time.Now().Add(5 * time.Second))
+		cErr := cliTLS.Handshake()
+		didResume := false
+		if cErr == nil {
+			didResume = cliTLS.ConnectionState().DidResume
+			if _, wErr := cliTLS.Write([]byte{'x'}); wErr != nil {
+				cErr = wErr
+			} else {
+				var ack [1]byte
+				if _, rErr := cliTLS.Read(ack[:]); rErr != nil {
+					cErr = rErr
+				}
+			}
+		}
+		_ = cConn.Close()
+		sErr := <-srvErrCh
+		if cErr != nil {
+			return didResume, cErr
+		}
+		return didResume, sErr
+	}
+
+	if resumed, err := handshake(canonHost); err != nil {
+		t.Fatalf("initial handshake failed: %v", err)
+	} else if resumed {
+		t.Fatal("initial handshake must not resume")
+	}
+
+	if resumed, err := handshake(canonHost); err != nil {
+		t.Fatalf("second handshake failed: %v", err)
+	} else if !resumed {
+		t.Fatal("expected second handshake to resume TLS session")
+	}
+
+	if _, err := handshake("evil.example.com"); err == nil {
+		t.Fatal("expected SNI mismatch to fail even with shared session ticket key")
+	}
+}

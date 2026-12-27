@@ -1311,6 +1311,11 @@ su - "agent" -c "sudo -n true"
 `
 }
 
+// EnsureGuestUserScript checks whether the agent user exists and provisions it only when missing.
+func EnsureGuestUserScript() string {
+	return "if ! id -u agent >/dev/null 2>&1; then\n" + ProvisionGuestUserScript() + "fi\n"
+}
+
 // ProvisionAgyRetryHookScript installs the Antigravity high-traffic Stop retry hook.
 // It creates the script and hooks.json only when absent so user files stay intact.
 func ProvisionAgyRetryHookScript() string {

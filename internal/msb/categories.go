@@ -276,6 +276,16 @@ func ensureGuestPathProfileSnippet() string {
 cat > /etc/profile.d/agbox-path.sh <<'EOF'
 export PATH="%s"
 export PYTHONDONTWRITEBYTECODE="${PYTHONDONTWRITEBYTECODE:-1}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/home/agent/.cache}"
+export GOCACHE="${GOCACHE:-/home/agent/.cache/go-build}"
+export GOMODCACHE="${GOMODCACHE:-/home/agent/go/pkg/mod}"
+export GOLANGCI_LINT_CACHE="${GOLANGCI_LINT_CACHE:-/home/agent/.cache/golangci-lint}"
+export GRADLE_USER_HOME="${GRADLE_USER_HOME:-/home/agent/.gradle}"
+export npm_config_cache="${npm_config_cache:-/home/agent/.cache/npm}"
+export PIP_CACHE_DIR="${PIP_CACHE_DIR:-/home/agent/.cache/pip}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-/home/agent/.cache/uv}"
+export RUFF_CACHE_DIR="${RUFF_CACHE_DIR:-/home/agent/.cache/ruff}"
+export MYPY_CACHE_DIR="${MYPY_CACHE_DIR:-/home/agent/.cache/mypy}"
 for _agbox_env in /etc/agbox-env.d/*.sh; do
   [ -f "$_agbox_env" ] && . "$_agbox_env"
 done
@@ -287,6 +297,17 @@ grep -q 'agbox-path.sh' /home/agent/.bashrc 2>/dev/null || \
 grep -q 'agbox-path.sh' /home/agent/.profile 2>/dev/null || \
   echo '[ -f /etc/profile.d/agbox-path.sh ] && . /etc/profile.d/agbox-path.sh' >> /home/agent/.profile
 `, guestDefaultPath)
+}
+
+func ensureSccacheEnvSnippet() string {
+	return `mkdir -p /etc/agbox-env.d
+cat > /etc/agbox-env.d/15-sccache.sh <<'EOF'
+if [ -x /usr/bin/sccache ]; then
+  export RUSTC_WRAPPER="${RUSTC_WRAPPER:-/usr/bin/sccache}"
+fi
+EOF
+chmod 0644 /etc/agbox-env.d/15-sccache.sh
+`
 }
 
 func ensureCcacheEnvSnippet() string {
@@ -392,7 +413,7 @@ su - agent -c '
   echo "[agbox]   -> Adding rustup components (clippy, rustfmt, rust-analyzer, rust-src)..."
   rustup component add clippy rustfmt rust-analyzer rust-src
 ` + cargoAuditToolsSnippet() + `'
-`
+` + ensureSccacheEnvSnippet()
 }
 
 func cargoAuditToolsSnippet() string {

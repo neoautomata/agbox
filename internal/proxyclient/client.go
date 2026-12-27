@@ -12,11 +12,23 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
 	"agbox/internal/proxybridge"
 )
+
+// muxPumpBufSize fits multiple full 64 KiB mux frames (65,545 bytes each) in one
+// FUSE read or write call so frames do not split across round-trips.
+const muxPumpBufSize = 256 * 1024
+
+var tcpCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 64*1024)
+		return &buf
+	},
+}
 
 // RunMain is the entrypoint for the guest-side agbox-proxy binary.
 func RunMain(args []string) int {
@@ -80,7 +92,7 @@ func Run(listenAddr, bridgeDir string) error {
 
 	// Pump outbound mux frames to FUSE mux/tx without idle keepalives.
 	go func() {
-		buf := make([]byte, 64*1024)
+		buf := make([]byte, muxPumpBufSize)
 		for {
 			n, rErr := sess.ReadRx(buf, -1)
 			if n > 0 {
@@ -102,7 +114,7 @@ func Run(listenAddr, bridgeDir string) error {
 
 	// Pump inbound FUSE mux/rx frames into mux session.
 	go func() {
-		buf := make([]byte, 64*1024)
+		buf := make([]byte, muxPumpBufSize)
 		for {
 			n, rErr := rxFile.Read(buf)
 			if n > 0 {
@@ -174,17 +186,19 @@ func forwardTCPToMuxWithDeadline(conn net.Conn, sess *proxybridge.MuxSession, te
 	s2cDone := make(chan struct{})
 	go func() {
 		defer close(c2sDone)
-		buf := make([]byte, 64*1024)
+		bufPtr := tcpCopyBufPool.Get().(*[]byte)
+		defer tcpCopyBufPool.Put(bufPtr)
 		// Ignore copy error because peer shutdown or reset ends the stream.
-		_, _ = io.CopyBuffer(st, conn, buf)
+		_, _ = io.CopyBuffer(st, conn, *bufPtr)
 		// Ignore CloseWrite error because the mux stream may already be closed.
 		_ = st.CloseWrite()
 	}()
 	go func() {
 		defer close(s2cDone)
-		buf := make([]byte, 64*1024)
+		bufPtr := tcpCopyBufPool.Get().(*[]byte)
+		defer tcpCopyBufPool.Put(bufPtr)
 		// Ignore copy error because peer shutdown or reset ends the stream.
-		_, _ = io.CopyBuffer(conn, st, buf)
+		_, _ = io.CopyBuffer(conn, st, *bufPtr)
 		if tc, ok := conn.(*net.TCPConn); ok {
 			// Ignore CloseWrite error because the TCP peer may already be closed.
 			_ = tc.CloseWrite()
